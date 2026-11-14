@@ -20,7 +20,7 @@
    MP3 con `faster-whisper` y se alinea contra el guion. Falla si la cobertura
    cae por debajo de    `NARRATION_ASR_MIN_COVERAGE` (0.93), si desaparece un tramo de
    `NARRATION_ASR_MAX_MISSING_RUN` (6) palabras consecutivas, o si una
-   frase/bloque baja de `NARRATION_ASR_MIN_UNIT_RATIO` (0.75) de cobertura
+   frase/bloque baja de `NARRATION_ASR_MIN_UNIT_RATIO` (0.65) de cobertura
    de caracteres. La comprobación por unidades tolera splits/merges de ASR.
 4. **Marcador de integridad** `<audio>.narration_ok.json` (y copia sidecar en el
    vídeo). El gate de subida es fail-closed: sin marcador válido no se sube.

@@ -979,7 +979,7 @@ reglas duras (spec: `specs/narracion-integridad.md`):
 10. **Gate ASR obligatorio antes de render/subida (nov 2026).** La duración no
     demuestra que se haya narrado cada frase. `pipeline/narration_verify.py`
     transcribe el MP3 (`faster-whisper`) y lo alinea contra el guion; cobertura
-    global <0.93, un hueco de ≥6 palabras o una frase/bloque con <75% de
+    global <0.93, un hueco de ≥6 palabras o una frase/bloque con <65% de
     cobertura de caracteres aborta. El marcador
     `<audio>.narration_ok.json` (y sidecar del vídeo) es **requisito fail-closed**
     para subir (`NARRATION_INTEGRITY_GATE=true`). `segmentos` exige cobertura

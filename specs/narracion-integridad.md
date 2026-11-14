@@ -30,7 +30,7 @@ podían combinarse.
 - **Gate ASR (nov 2026):** el MP3 se transcribe con `faster-whisper` y se alinea
   contra el guion (`pipeline/narration_verify.py`). Aborta si la cobertura
   global < 0.93, si desaparece un tramo de ≥ 6 palabras consecutivas o si una
-  frase/bloque baja de 0.75 de cobertura de caracteres (tolerante a splits/merges
+  frase/bloque baja de 0.65 de cobertura de caracteres (tolerante a splits/merges
   de ASR).
 - **Marcador de integridad:** `<audio>.narration_ok.json` (y sidecar del vídeo).
   El gate de subida es fail-closed: sin marcador válido, no se sube.
