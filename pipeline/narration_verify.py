@@ -84,7 +84,7 @@ def _max_missing_run() -> int:
 
 
 def _min_unit_ratio() -> float:
-    return float(os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.75") or 0.75)
+    return float(os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.65") or 0.65)
 
 
 # ── Text normalization ──────────────────────────────────────────

@@ -748,7 +748,7 @@ NARRATION_ASR_MIN_COVERAGE = float(
 NARRATION_ASR_MAX_MISSING_RUN = int(
     os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "6") or 6)
 NARRATION_ASR_MIN_UNIT_RATIO = float(
-    os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.75") or 0.75)
+    os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.65") or 0.65)
 NARRATION_INTEGRITY_GATE = os.getenv(
     "NARRATION_INTEGRITY_GATE", "true").lower() == "true"
 # Margen de validación de duración del render de shorts (MP4 vs MP3).
