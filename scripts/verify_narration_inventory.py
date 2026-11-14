@@ -118,8 +118,26 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None,
                 audio, expected,
                 context=f"inventario video #{row['id']}",
                 video_path=video,
-                write=apply,
+                write=False,
             )
+            # Fast screen with the base model; borderline failures are
+            # re-checked with the accurate model used by the live gate.
+            if not report.get("ok") and nv._model_name() != "small":
+                print("    … base dudó; re-verificando con small", flush=True)
+                os.environ["NARRATION_ASR_MODEL"] = "small"
+                nv.reset_model()
+                try:
+                    report = nv.verify_audio(
+                        audio, expected,
+                        context=f"inventario video #{row['id']} (small)",
+                        video_path=video,
+                        write=False,
+                    )
+                finally:
+                    os.environ["NARRATION_ASR_MODEL"] = "base"
+                    nv.reset_model()
+            if report.get("ok") and apply:
+                nv.write_marker(audio, report, video_path=video)
         except nv.NarrationVerificationUnavailable as exc:
             print(f"  [error] ASR no disponible: {exc}")
             stats["failed"] += 1

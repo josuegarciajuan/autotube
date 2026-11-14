@@ -302,6 +302,12 @@ def compare_units(expected: Any, heard_words: list[str]) -> dict:
 _WHISPER = None
 
 
+def reset_model() -> None:
+    """Drop the loaded model (used to escalate base → small per video)."""
+    global _WHISPER
+    _WHISPER = None
+
+
 def _get_whisper():
     global _WHISPER
     if _WHISPER is not None:
