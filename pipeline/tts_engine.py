@@ -159,6 +159,20 @@ class TTSEngine:
             max_segments=self.max_segments, expressive=self.expressive,
         )
 
+    @staticmethod
+    def _timestamps_cover_text(clean_text: str, word_ts: list[dict]) -> tuple[bool, float]:
+        """True when Edge ``WordBoundary`` words cover the sent text in order.
+
+        Edge can return a partial stream (fewer boundaries) while still
+        emitting a plausible MP3.  That is exactly how a mid-segment sentence
+        disappears from the narration.  Require 100% ordered coverage.
+        """
+        from pipeline.narration_verify import expected_words, normalize_words, ordered_coverage
+        expected = expected_words(clean_text)
+        heard = normalize_words(" ".join(str(t.get("word", "")) for t in (word_ts or [])))
+        coverage = ordered_coverage(expected, heard)
+        return coverage >= 0.999, coverage
+
     def _synthesize_with_retry(
         self,
         clean_text: str,
@@ -171,12 +185,24 @@ class TTSEngine:
 
         Un rechazo del proveedor (401/403/handshake) NO se reintenta por segmento:
         se propaga `TTSEngineAbort` para que el orquestador cambie de motor ya.
+        Un stream con timestamps incompletos se trata igual que un fallo de
+        síntesis: se reintenta con prosodia por defecto y, si persiste, aborta.
         """
+        def _checked(stream_fn):
+            audio_data, word_ts = stream_fn()
+            ok, coverage = self._timestamps_cover_text(clean_text, word_ts)
+            if not ok:
+                raise RuntimeError(
+                    "TTS word timestamps do not cover the text "
+                    f"({coverage:.1%} ordered coverage)"
+                )
+            return audio_data, word_ts
+
         try:
-            return _run_async_with_timeout(
+            return _checked(lambda: _run_async_with_timeout(
                 self._stream_sync(clean_text, rate=rate, pitch=pitch, volume=volume),
                 timeout=timeout,
-            )
+            ))
         except Exception as exc:
             if _looks_like_provider_rejection(exc):
                 logger.error(
@@ -186,10 +212,10 @@ class TTSEngine:
                 raise TTSEngineAbort(str(exc)) from exc
             logger.error("Segment synthesis failed: %s — retrying with defaults", exc)
             try:
-                return _run_async_with_timeout(
+                return _checked(lambda: _run_async_with_timeout(
                     self._stream_sync(clean_text),
                     timeout=timeout,
-                )
+                ))
             except Exception as exc2:
                 if _looks_like_provider_rejection(exc2):
                     logger.error(

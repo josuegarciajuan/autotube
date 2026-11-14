@@ -1811,6 +1811,23 @@ class PipelineOrchestrator:
                 guion = script.get("guion", "")
                 audio_path, timestamps = self.tts.generate(guion)
 
+            # ── Acoustic-textual gate (nov 2026) ──────────────────
+            # Duration/timestamps do not prove that every sentence reached the
+            # audio. Transcribe the real MP3 and compare against the script
+            # before spending render/upload time on it.
+            try:
+                from pipeline import narration_verify as _nv
+                if _nv.enabled():
+                    _nv.verify_audio_or_raise(
+                        audio_path,
+                        bloques if bloques else script.get("guion", ""),
+                        context=f"{self.canal} TTS",
+                    )
+            except RuntimeError:
+                raise
+            except Exception as _nv_exc:  # noqa: BLE001
+                logger.warning("[%s] Narration ASR gate skipped: %s", self.canal, _nv_exc)
+
             audio_dur = int(timestamps[-1]["end_ms"]/1000) if timestamps and "end_ms" in timestamps[-1] else len(timestamps) if timestamps else 0
             self._emit_progress(38, "tts", f"Audio generado: {audio_dur}s de narracion")
 
@@ -1958,6 +1975,19 @@ class PipelineOrchestrator:
             raise
 
         timestamps = res.get("timestamps") or []
+        # ── Acoustic-textual gate for the delegated path too ──
+        from pipeline import narration_verify as _nv
+        if _nv.enabled():
+            try:
+                _nv.verify_audio_or_raise(
+                    res["audio_path"], bloques,
+                    context=f"{self.canal} TTS (pool)",
+                )
+            except RuntimeError:
+                raise
+            except Exception as _nv_exc:  # noqa: BLE001
+                logger.warning("[%s] Narration ASR gate (pool) skipped: %s",
+                               self.canal, _nv_exc)
         audio_dur = int(timestamps[-1]["end_ms"] / 1000) if timestamps and "end_ms" in timestamps[-1] else len(timestamps)
         self._emit_progress(38, "tts", f"Audio generado (flota): {audio_dur}s")
         duration_ms = int((time.time() - start) * 1000)

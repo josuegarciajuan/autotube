@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Verify narration integrity of the pending inventory (nov 2026).
+
+The duration-only gate cannot prove that every sentence reached the audio.
+This script transcribes each pending long-form with faster-whisper, compares it
+with the stored script, and writes the integrity marker used by the upload
+gate.  Shorts rendered before the ASR gate have no stored script, so they are
+quarantined (cancelled) instead of published unverified.
+
+Usage:
+    python3 scripts/verify_narration_inventory.py                # dry-run
+    python3 scripts/verify_narration_inventory.py --apply         # write markers / quarantine
+    python3 scripts/verify_narration_inventory.py --apply --limit 5
+    python3 scripts/verify_narration_inventory.py --longform-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from config.settings import DATABASE_PATH  # noqa: E402
+from pipeline import narration_verify as nv  # noqa: E402
+from pipeline.audio_utils import media_duration  # noqa: E402
+
+LONGFORM_STATUSES = ("awaiting_upload", "uploaded_private", "validation_failed")
+SHORT_STATUSES = ("generated", "ready")
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DATABASE_PATH), timeout=60)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _expected_text(script_row) -> str:
+    if script_row is None:
+        return ""
+    raw = script_row["bloques_json"]
+    if raw:
+        try:
+            blocks = json.loads(raw)
+            if isinstance(blocks, list):
+                text = " ".join(
+                    str(b.get("texto", "")) for b in blocks if isinstance(b, dict)
+                ).strip()
+                if text:
+                    return text
+        except Exception:  # noqa: BLE001
+            pass
+    return str(script_row["guion"] or "")
+
+
+def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -> dict:
+    placeholders = ",".join("?" for _ in LONGFORM_STATUSES)
+    rows = conn.execute(
+        f"""SELECT v.id, v.canal, v.status, v.video_path, v.audio_path,
+                   s.guion, s.bloques_json
+              FROM videos v
+              LEFT JOIN scripts s ON s.id = v.script_id
+             WHERE v.status IN ({placeholders})
+               AND v.audio_path IS NOT NULL AND v.audio_path <> ''
+             ORDER BY v.created_at ASC""",
+        LONGFORM_STATUSES,
+    ).fetchall()
+    stats = {"checked": 0, "ok": 0, "failed": 0, "skipped": 0, "already": 0}
+    for row in rows:
+        if limit is not None and stats["checked"] >= limit:
+            break
+        audio = Path(str(row["audio_path"]))
+        video = Path(str(row["video_path"])) if row["video_path"] else None
+        if not audio.exists():
+            print(f"  [skip] video #{row['id']} {row['canal']}: audio no existe")
+            stats["skipped"] += 1
+            continue
+        if nv.has_valid_audio_marker(audio):
+            print(f"  [ok/prev] video #{row['id']} {row['canal']}: marcador válido")
+            stats["already"] += 1
+            continue
+        expected = _expected_text(row)
+        if not expected.strip():
+            print(f"  [skip] video #{row['id']} {row['canal']}: sin guion guardado")
+            stats["skipped"] += 1
+            continue
+        print(f"  [asr] video #{row['id']} {row['canal']} "
+              f"{(video.name if video else audio.name)} …", flush=True)
+        try:
+            report = nv.verify_audio(
+                audio, expected,
+                context=f"inventario video #{row['id']}",
+                video_path=video,
+                write=apply,
+            )
+        except nv.NarrationVerificationUnavailable as exc:
+            print(f"  [error] ASR no disponible: {exc}")
+            stats["failed"] += 1
+            continue
+        stats["checked"] += 1
+        if report.get("ok"):
+            stats["ok"] += 1
+            print(f"    ✓ cobertura={report['coverage']:.3f}")
+        else:
+            stats["failed"] += 1
+            print(f"    ✗ {report.get('reason')} | "
+                  f"faltan: {'; '.join(report.get('missing_spans', [])[:2])[:180]}")
+            if apply:
+                conn.execute(
+                    "UPDATE videos SET status='validation_failed', "
+                    "progress_phase='upload', error_message=? WHERE id=?",
+                    (f"narración incompleta (ASR): {report.get('reason')}",
+                     row["id"]),
+                )
+                conn.commit()
+    return stats
+
+
+def _short_audio_candidates(video: Path) -> list[Path]:
+    name = video.name
+    out: list[Path] = []
+    if name.startswith("sched_short_"):
+        out.append(video.with_name("sched_audio_" + name[len("sched_short_"):]
+                                   .rsplit(".", 1)[0] + ".mp3"))
+    elif name.startswith("native_short_"):
+        tail = name[len("native_short_"):].rsplit(".", 1)[0]
+        out.append(video.with_name("pipeline_audio_" + tail + ".mp3"))
+        out.append(video.with_name("native_audio_" + tail + ".mp3"))
+    return out
+
+
+def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> dict:
+    placeholders = ",".join("?" for _ in SHORT_STATUSES)
+    rows = conn.execute(
+        f"""SELECT s.id, s.type, s.title, s.file_path, s.source_video_id,
+                   c.slug
+              FROM shorts s LEFT JOIN channels c ON c.id = s.channel_id
+             WHERE s.status IN ({placeholders})
+               AND s.file_path IS NOT NULL AND s.file_path <> ''
+             ORDER BY s.created_at ASC""",
+        SHORT_STATUSES,
+    ).fetchall()
+    stats = {"checked": 0, "marked": 0, "quarantined": 0, "skipped": 0}
+    for row in rows:
+        if limit is not None and stats["checked"] >= limit:
+            break
+        video = Path(str(row["file_path"]))
+        if not video.exists():
+            stats["skipped"] += 1
+            continue
+        stats["checked"] += 1
+        if nv.has_valid_video_marker(video):
+            stats["marked"] += 1
+            continue
+
+        if row["type"] == "clip" and row["source_video_id"]:
+            src = conn.execute(
+                "SELECT audio_path FROM videos WHERE id=?", (row["source_video_id"],)
+            ).fetchone()
+            src_audio = Path(str(src["audio_path"])) if src and src["audio_path"] else None
+            if src_audio and nv.has_valid_audio_marker(src_audio):
+                if apply:
+                    nv.mark_video_validated(video, context="clip heredado verificado")
+                stats["marked"] += 1
+                continue
+
+        # TTS shorts rendered pre-ASR: no stored script → cannot prove textual
+        # completeness. Quarantine instead of publishing an unverified short.
+        audio = next((p for p in _short_audio_candidates(video) if p.exists()), None)
+        print(f"  [quarantine] short #{row['id']} {row['slug']} ({row['type']}): "
+              f"sin guion verificable (audio={'sí' if audio else 'no'})")
+        if apply:
+            conn.execute(
+                "UPDATE shorts SET status='cancelled', "
+                "error_message='narración no verificable (render pre-ASR)' "
+                "WHERE id=?",
+                (row["id"],),
+            )
+            conn.commit()
+        stats["quarantined"] += 1
+    return stats
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apply", action="store_true",
+                    help="escribir marcadores y cuarentena (por defecto dry-run)")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--longform-only", action="store_true")
+    ap.add_argument("--shorts-only", action="store_true")
+    args = ap.parse_args()
+
+    print(f"DB: {DATABASE_PATH}")
+    print(f"Modo: {'APPLY' if args.apply else 'DRY-RUN'} | ASR={nv._model_name()}")
+    conn = _connect()
+    started = time.time()
+    try:
+        lf = None
+        sh = None
+        if not args.shorts_only:
+            print("\n── Long-form pendientes ──")
+            lf = verify_longforms(conn, args.apply, args.limit)
+        if not args.longform_only:
+            print("\n── Shorts en cola ──")
+            sh = verify_shorts(conn, args.apply, args.limit)
+    finally:
+        conn.close()
+
+    print(f"\nHecho en {time.time() - started:.1f}s")
+    if lf is not None:
+        print(f"  long-form: {lf}")
+    if sh is not None:
+        print(f"  shorts:    {sh}")
+    failed = (lf or {}).get("failed", 0)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

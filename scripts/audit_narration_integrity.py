@@ -170,10 +170,70 @@ def audit_longform(conn: sqlite3.Connection, cutoff: str) -> list[dict]:
     return issues
 
 
+def audit_longform_asr(conn: sqlite3.Connection, cutoff: str) -> list[dict]:
+    """Transcribe long-form narration and compare it with the stored script.
+
+    Read-only: it never writes markers.  Catches mid-audio omissions that
+    duration checks cannot see.
+    """
+    from pipeline import narration_verify as nv
+
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        """SELECT v.id, v.canal, v.titulo_final, v.audio_path,
+                  s.guion, s.bloques_json
+             FROM videos v
+             LEFT JOIN scripts s ON s.id = v.script_id
+            WHERE v.audio_path IS NOT NULL AND v.audio_path <> ''
+              AND v.created_at >= ?
+            ORDER BY v.id DESC""",
+        (cutoff,),
+    ).fetchall()
+    issues: list[dict] = []
+    for r in rows:
+        audio = Path(str(r["audio_path"]))
+        if not audio.exists():
+            continue
+        expected = ""
+        if r["bloques_json"]:
+            try:
+                blocks = json.loads(r["bloques_json"])
+                if isinstance(blocks, list):
+                    expected = " ".join(
+                        str(b.get("texto", "")) for b in blocks
+                        if isinstance(b, dict))
+            except Exception:  # noqa: BLE001
+                expected = ""
+        expected = expected or str(r["guion"] or "")
+        if not expected.strip():
+            continue
+        try:
+            heard = nv.transcribe_words(audio)
+            report = nv.compare_words(nv.expected_words(expected), heard)
+        except nv.NarrationVerificationUnavailable as exc:
+            issues.append({
+                "kind": "longform-asr", "id": r["id"], "channel": r["canal"],
+                "title": r["titulo_final"], "problems": [f"ASR no disponible: {exc}"],
+            })
+            continue
+        if not report["ok"]:
+            issues.append({
+                "kind": "longform-asr", "id": r["id"], "channel": r["canal"],
+                "title": r["titulo_final"],
+                "problems": [
+                    f"ASR narration incomplete: {report['reason']} "
+                    f"missing={'; '.join(report['missing_spans'][:2])[:160]}"
+                ],
+            })
+    return issues
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--strict", action="store_true", help="exit 1 if issues found")
+    ap.add_argument("--asr", action="store_true",
+                    help="transcribir y comparar contra el guion (lento)")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
@@ -183,6 +243,8 @@ def main() -> int:
     conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True)
     try:
         issues = audit_shorts(conn, cutoff) + audit_longform(conn, cutoff)
+        if args.asr:
+            issues += audit_longform_asr(conn, cutoff)
     finally:
         conn.close()
 

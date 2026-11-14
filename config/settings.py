@@ -732,6 +732,23 @@ TTS_FAIL_ON_BLOCK_ERROR = os.getenv(
 # Margen máximo de audio "de cola" tolerado en long-form (silencio final real).
 LONGFORM_MAX_TRAILING_AUDIO_SEC = float(
     os.getenv("LONGFORM_MAX_TRAILING_AUDIO_SEC", "2.0") or 2.0)
+
+# ── Verificación acústico-textual (ASR) — nov 2026 ───────────────
+# La duración no basta: un bloque TTS omitido puede dejar un MP3 con la
+# longitud esperada pero sin una frase. `pipeline/narration_verify.py`
+# transcribe y compara contra el guion; el marcador resultante es requisito
+# para subir (gate fail-closed).
+NARRATION_ASR_VERIFY = os.getenv(
+    "NARRATION_ASR_VERIFY", "true").lower() == "true"
+NARRATION_ASR_REQUIRED = os.getenv(
+    "NARRATION_ASR_REQUIRED", "true").lower() == "true"
+NARRATION_ASR_MODEL = os.getenv("NARRATION_ASR_MODEL", "small")
+NARRATION_ASR_MIN_COVERAGE = float(
+    os.getenv("NARRATION_ASR_MIN_COVERAGE", "0.93") or 0.93)
+NARRATION_ASR_MAX_MISSING_RUN = int(
+    os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "3") or 3)
+NARRATION_INTEGRITY_GATE = os.getenv(
+    "NARRATION_INTEGRITY_GATE", "true").lower() == "true"
 # Margen de validación de duración del render de shorts (MP4 vs MP3).
 SHORTS_RENDER_DURATION_SLACK_SEC = float(
     os.getenv("SHORTS_RENDER_DURATION_SLACK_SEC", "1.5") or 1.5)

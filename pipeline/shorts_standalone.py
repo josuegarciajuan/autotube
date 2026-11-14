@@ -342,6 +342,15 @@ def run_standalone_short(
             render_path, max_duration_sec=_max_duration,
             expected_duration_sec=tts_result.get("duration_sec"),
         )
+        try:
+            from pipeline.narration_verify import link_marker_to_video
+            if not link_marker_to_video(audio_path, render_path):
+                logger.error(
+                    "[standalone] No valid narration marker for %s — upload will be held",
+                    render_path,
+                )
+        except Exception as _mk_exc:
+            logger.warning("[standalone] Could not link narration marker: %s", _mk_exc)
 
         # ── Cola unificada (ago 2026): generate_only → status='generated' ──
         # El standalone renderizado se mueve a la cola de shorts (SIN subir);

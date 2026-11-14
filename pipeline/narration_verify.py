@@ -1,0 +1,463 @@
+"""Acoustic-textual narration integrity verification (nov 2026).
+
+Duration checks alone cannot detect a TTS block that was silently omitted or
+half-rendered: the MP3 can have the expected length and still be missing a
+sentence in the middle.  This module closes that gap:
+
+1. ``ordered_coverage`` verifies that a word-timestamp stream covers every
+   word of the text that was sent to the TTS engine (Edge ``WordBoundary``).
+2. ``verify_audio`` transcribes the rendered MP3 with faster-whisper and aligns
+   it against the expected script.  Long contiguous gaps or low coverage abort
+   the job before rendering/uploading.
+3. A sidecar marker (``<audio>.narration_ok.json``) records the successful
+   verification so the upload gate can fail closed without re-running ASR.
+
+Design rules:
+- Never guess: a missing package/model is an explicit
+  ``NarrationVerificationUnavailable`` (callers decide fail-closed).
+- ASR is lenient with recognition noise (substitutions) but strict with
+  *omissions*: a missing run of ``max_missing_run`` consecutive expected words
+  is a failure.
+- Numbers are normalized to spoken Spanish before comparing so "1935" and
+  "mil novecientos treinta y cinco" are equivalent.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import os
+import re
+import unicodedata
+from pathlib import Path
+from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
+
+
+class NarrationVerificationUnavailable(RuntimeError):
+    """faster-whisper (or its model) is not available."""
+
+
+# ── Settings ────────────────────────────────────────────────────
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        try:
+            from config import settings as _settings
+            return bool(getattr(_settings, name, default))
+        except Exception:  # noqa: BLE001
+            return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def enabled() -> bool:
+    """Run ASR verification after TTS/render."""
+    return _env_bool("NARRATION_ASR_VERIFY", True)
+
+
+def required() -> bool:
+    """If ASR is unavailable, abort instead of continuing unverified."""
+    return _env_bool("NARRATION_ASR_REQUIRED", True)
+
+
+def upload_gate_enabled() -> bool:
+    """Require a valid integrity marker before dispatching an upload."""
+    return _env_bool("NARRATION_INTEGRITY_GATE", True)
+
+
+def _model_name() -> str:
+    return os.getenv("NARRATION_ASR_MODEL", "small") or "small"
+
+
+def _min_coverage() -> float:
+    return float(os.getenv("NARRATION_ASR_MIN_COVERAGE", "0.93") or 0.93)
+
+
+def _max_missing_run() -> int:
+    # 3 consecutive expected words is already an omitted phrase; ASR noise
+    # rarely deletes that many in a row.
+    return int(os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "3") or 3)
+
+
+# ── Text normalization ──────────────────────────────────────────
+
+_NUM_RE = re.compile(r"\d")
+
+
+def normalize_words(text: str) -> list[str]:
+    """Lowercase, accent-folded word list (punctuation removed)."""
+    low = unicodedata.normalize("NFKD", str(text or "").lower())
+    low = "".join(ch for ch in low if not unicodedata.combining(ch))
+    low = re.sub(r"[^a-z0-9ñ ]+", " ", low)
+    return [w for w in low.split() if w]
+
+
+def _spoken_numbers(text: str) -> str:
+    """Convert digits to spoken Spanish so ASR output and script match."""
+    if not _NUM_RE.search(str(text or "")):
+        return str(text or "")
+    try:
+        from pipeline.text_normalizer import normalize_numbers
+        return normalize_numbers(str(text))
+    except Exception:  # noqa: BLE001 — comparison still works with digits
+        return str(text or "")
+
+
+def _strip_tts_markers(text: str) -> str:
+    """Mirror the TTS cleaning so expected text excludes stage directions.
+
+    Blocks may carry ``[ESCENA: ...]`` / ``[PAUSA: ...]`` markers or a
+    ``Narrador:`` prefix.  The TTS never speaks those, so the ASR comparison
+    must not expect them either.
+    """
+    cleaned = re.sub(
+        r"\[(?:ESCENA|PAUSA)\s*:.*?\]", " ", text or "",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(r"\bNarrador\s*:\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("[", " ").replace("]", " ")
+    cleaned = re.sub(r"\b(?:ESCENA|PAUSA)\b", " ", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def expected_words(text_or_blocks: Any) -> list[str]:
+    """Normalize a raw text or a ``bloques`` list into comparable words."""
+    if isinstance(text_or_blocks, (list, tuple)):
+        text = " ".join(
+            str(b.get("texto", "") if isinstance(b, dict) else b)
+            for b in text_or_blocks
+        )
+    else:
+        text = str(text_or_blocks or "")
+    return normalize_words(_spoken_numbers(_strip_tts_markers(text)))
+
+
+def ordered_coverage(expected: Iterable[str], heard: Iterable[str]) -> float:
+    """Fraction of ``expected`` words found in order inside ``heard``.
+
+    Used for Edge ``WordBoundary`` validation: extra boundaries are tolerated,
+    a missing expected word is not.
+    """
+    exp = list(expected)
+    if not exp:
+        return 1.0
+    i = 0
+    for word in heard:
+        if i < len(exp) and word == exp[i]:
+            i += 1
+    return i / len(exp)
+
+
+def compare_words(expected: list[str], heard: list[str]) -> dict:
+    """Align expected vs heard words and report missing spans."""
+    if not expected:
+        return {
+            "ok": False, "coverage": 0.0, "max_missing_run": 0,
+            "missing_total": 0, "missing_spans": [], "reason": "no expected text",
+        }
+    matcher = difflib.SequenceMatcher(a=expected, b=heard, autojunk=False)
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    coverage = matched / len(expected)
+    missing_spans: list[str] = []
+    max_run = 0
+    total = 0
+    for tag, i1, i2, _j1, _j2 in matcher.get_opcodes():
+        if tag in ("delete", "replace"):
+            span = expected[i1:i2]
+            if not span:
+                continue
+            total += len(span)
+            max_run = max(max_run, len(span))
+            missing_spans.append(" ".join(span))
+    ok = (
+        coverage >= _min_coverage()
+        and max_run <= _max_missing_run()
+    )
+    reason = ""
+    if not ok:
+        if coverage < _min_coverage():
+            reason = f"coverage {coverage:.3f} < {_min_coverage():.3f}"
+        else:
+            reason = (
+                f"missing run of {max_run} consecutive words "
+                f"(max {_max_missing_run()})"
+            )
+    return {
+        "ok": ok,
+        "coverage": round(coverage, 4),
+        "max_missing_run": max_run,
+        "missing_total": total,
+        "missing_spans": missing_spans[:12],
+        "reason": reason,
+    }
+
+
+# ── ASR ─────────────────────────────────────────────────────────
+
+_WHISPER = None
+
+
+def _get_whisper():
+    global _WHISPER
+    if _WHISPER is not None:
+        return _WHISPER
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as exc:  # noqa: BLE001
+        raise NarrationVerificationUnavailable(
+            f"faster-whisper no disponible: {exc}"
+        ) from exc
+    try:
+        _WHISPER = WhisperModel(
+            _model_name(), device="cpu", compute_type="int8",
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise NarrationVerificationUnavailable(
+            f"no se pudo cargar el modelo ASR '{_model_name()}': {exc}"
+        ) from exc
+    return _WHISPER
+
+
+def _transcript_cache_path(audio_path: Path) -> Path:
+    return audio_path.with_suffix(audio_path.suffix + ".asr.json")
+
+
+def transcribe_words(audio_path, *, use_cache: bool = True) -> list[str]:
+    """Transcribe an audio file to normalized words (cached next to it)."""
+    p = Path(str(audio_path))
+    if not p.exists():
+        raise NarrationVerificationUnavailable(f"audio no encontrado: {p}")
+    cache = _transcript_cache_path(p)
+    try:
+        stat = p.stat()
+        if use_cache and cache.exists():
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if (
+                int(data.get("size", -1)) == stat.st_size
+                and int(data.get("mtime", -1)) == int(stat.st_mtime)
+                and data.get("model") == _model_name()
+                and isinstance(data.get("words"), list)
+            ):
+                return list(data["words"])
+    except Exception:  # noqa: BLE001 — cache is best effort
+        pass
+
+    model = _get_whisper()
+    try:
+        segments, _info = model.transcribe(
+            str(p), language="es", vad_filter=True, beam_size=1,
+        )
+        text = " ".join(seg.text for seg in segments)
+    except Exception as exc:  # noqa: BLE001
+        raise NarrationVerificationUnavailable(
+            f"transcripción ASR falló para {p.name}: {exc}"
+        ) from exc
+    words = normalize_words(_spoken_numbers(text))
+    try:
+        cache.write_text(json.dumps({
+            "model": _model_name(),
+            "size": stat.st_size,
+            "mtime": int(stat.st_mtime),
+            "words": words,
+        }, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    return words
+
+
+# ── Markers ─────────────────────────────────────────────────────
+
+def audio_marker_path(audio_path) -> Path:
+    p = Path(str(audio_path))
+    return p.with_suffix(p.suffix + ".narration_ok.json")
+
+
+def video_marker_path(video_path) -> Path:
+    p = Path(str(video_path))
+    return p.with_suffix(p.suffix + ".narration_ok.json")
+
+
+def _fingerprint(path: Path) -> dict:
+    try:
+        stat = path.stat()
+        return {"size": stat.st_size, "mtime": int(stat.st_mtime)}
+    except OSError:
+        return {"size": -1, "mtime": -1}
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("No se pudo escribir el marcador %s: %s", path, exc)
+
+
+def write_marker(audio_path, report: dict, *, video_path=None) -> None:
+    base = dict(report)
+    base["model"] = _model_name()
+    _write_json(audio_marker_path(audio_path), {
+        **base,
+        "source": "audio",
+        "audio_fingerprint": _fingerprint(Path(str(audio_path))),
+    })
+    if video_path:
+        _write_json(video_marker_path(video_path), {
+            **base,
+            "source": "video",
+            "video_fingerprint": _fingerprint(Path(str(video_path))),
+        })
+
+
+def marker_is_valid(marker: Path, source_path) -> bool:
+    try:
+        data = json.loads(Path(marker).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    if not data.get("ok"):
+        return False
+    fp = _fingerprint(Path(str(source_path)))
+    key = "video_fingerprint" if data.get("source") == "video" else "audio_fingerprint"
+    recorded = data.get(key) or {}
+    return (
+        recorded.get("size", -1) == fp["size"]
+        and recorded.get("mtime", -1) == fp["mtime"]
+    )
+
+
+def mark_video_validated(video_path, *, context: str = "") -> None:
+    """Write a valid video sidecar after a non-TTS render (clip shorts)."""
+    _write_json(video_marker_path(video_path), {
+        "ok": True,
+        "source": "video",
+        "context": context,
+        "reason": "",
+        "video_fingerprint": _fingerprint(Path(str(video_path))),
+    })
+
+
+def link_marker_to_video(audio_path, video_path) -> bool:
+    """Copy a valid audio marker to the rendered video sidecar."""
+    am = audio_marker_path(audio_path)
+    if not (am.exists() and marker_is_valid(am, audio_path)):
+        return False
+    try:
+        payload = json.loads(am.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    payload["source"] = "video"
+    payload["video_fingerprint"] = _fingerprint(Path(str(video_path)))
+    _write_json(video_marker_path(video_path), payload)
+    return True
+
+
+def has_valid_audio_marker(audio_path) -> bool:
+    marker = audio_marker_path(audio_path)
+    return marker.exists() and marker_is_valid(marker, audio_path)
+
+
+def find_marker_for_video(video_path) -> Path | None:
+    """Locate a valid integrity marker for a rendered short/long-form."""
+    if not video_path:
+        return None
+    vp = Path(str(video_path))
+    candidates: list[tuple[Path, Path]] = []
+
+    # Explicit sidecar written after render.
+    candidates.append((video_marker_path(vp), vp))
+
+    name = vp.name
+    audio_name = None
+    if name.startswith("sched_short_"):
+        audio_name = "sched_audio_" + name[len("sched_short_"):].rsplit(".", 1)[0] + ".mp3"
+    elif name.startswith("native_short_"):
+        tail = name[len("native_short_"):].rsplit(".", 1)[0]
+        audio_name = "native_audio_" + tail + ".mp3"
+    if audio_name:
+        audio = vp.with_name(audio_name)
+        candidates.append((audio_marker_path(audio), audio))
+        if name.startswith("native_short_"):
+            # shorts_native.py uses pipeline_audio_<slug>_<ts>.mp3
+            alt = vp.with_name("pipeline_audio_" + tail + ".mp3")
+            candidates.append((audio_marker_path(alt), alt))
+
+    for marker, source in candidates:
+        if marker.exists() and marker_is_valid(marker, source):
+            return marker
+    return None
+
+
+def has_valid_video_marker(video_path) -> bool:
+    return find_marker_for_video(video_path) is not None
+
+
+# ── Verification API ────────────────────────────────────────────
+
+def verify_audio(
+    audio_path,
+    expected: Any,
+    *,
+    context: str = "",
+    video_path=None,
+    write: bool = True,
+) -> dict:
+    """Transcribe ``audio_path`` and verify it against ``expected``.
+
+    ``expected`` may be a raw text or a ``bloques`` list.  On success the
+    sidecar marker is written (and copied to ``video_path`` when provided).
+    Raises ``NarrationVerificationUnavailable`` only if ASR cannot run; a
+    textual mismatch is returned as ``ok=False`` so callers can abort.
+    """
+    exp = expected_words(expected)
+    heard = transcribe_words(audio_path)
+    report = compare_words(exp, heard)
+    report.update({
+        "context": context,
+        "audio_path": str(audio_path),
+        "expected_words": len(exp),
+        "heard_words": len(heard),
+    })
+    if report["ok"] and write:
+        write_marker(audio_path, report, video_path=video_path)
+    elif not report["ok"]:
+        logger.error(
+            "Narración incompleta%s: %s | faltan: %s",
+            f" [{context}]" if context else "",
+            report.get("reason"),
+            report.get("missing_spans", [])[:3],
+        )
+        try:
+            Path(str(audio_path)).with_suffix(
+                Path(str(audio_path)).suffix + ".narration_fail.json"
+            ).write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+    return report
+
+
+def verify_audio_or_raise(audio_path, expected: Any, *, context: str = "",
+                          video_path=None) -> dict:
+    """Verify and raise ``RuntimeError`` when the narration is incomplete."""
+    try:
+        report = verify_audio(
+            audio_path, expected, context=context, video_path=video_path,
+        )
+    except NarrationVerificationUnavailable as exc:
+        if required():
+            raise RuntimeError(
+                f"Verificación de narración no disponible: {exc}"
+            ) from exc
+        logger.warning("Verificación ASR omitida (no disponible): %s", exc)
+        return {"ok": True, "skipped": True, "reason": str(exc)}
+    if not report.get("ok"):
+        raise RuntimeError(
+            "Narración incompleta detectada por ASR "
+            f"({report.get('reason')}): "
+            + "; ".join(report.get("missing_spans", [])[:3])
+        )
+    return report
