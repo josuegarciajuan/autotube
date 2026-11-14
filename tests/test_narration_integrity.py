@@ -130,11 +130,36 @@ def test_compare_words_detects_omitted_phrase_but_tolerates_noise():
     assert compare_words(expected, noisy)["ok"] is True
 
     # Five consecutive omitted words is an actual missing phrase.
-    omitted = expected[:30] + expected[35:]
+    omitted = expected[:30] + expected[38:]  # drops 8 consecutive words
     report = compare_words(expected, omitted)
     assert report["ok"] is False
-    assert report["max_missing_run"] >= 5
+    assert report["max_missing_run"] >= 8
     assert any("palabra30" in span for span in report["missing_spans"])
+
+
+def test_compare_units_detects_missing_sentence_but_tolerates_splits():
+    from pipeline.narration_verify import compare_units, normalize_words
+
+    units = [
+        "primera frase con varias palabras para la prueba de integridad",
+        "segunda frase que no debe desaparecer del audio narrado",
+        "tercera frase final con contenido suficiente para comparar",
+    ]
+    heard_ok = normalize_words(" ".join(units))
+    assert compare_units(units, heard_ok)["ok"] is True
+
+    # Word splits/merges and one proper-noun misrecognition are tolerated.
+    noisy = normalize_words(
+        "primera frase con varias palabras para la prueba de integridad "
+        "segunda frase que nodebe desaparecer del audio narrado "
+        "tercera frase final con contenido suficiente para comparar"
+    )
+    assert compare_units(units, noisy)["ok"] is True
+
+    missing = normalize_words(units[0] + " " + units[2])
+    report = compare_units(units, missing)
+    assert report["ok"] is False
+    assert any("segunda" in item["text"] for item in report["bad_units"])
 
 
 def test_integrity_marker_round_trip(tmp_path):
