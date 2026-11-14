@@ -110,7 +110,7 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -
             if apply and row["status"] == "validation_failed":
                 # A previous narration/render hold is cleared once ASR proves
                 # the audio is complete. Never resurrect unrelated failures.
-                err = str(row.get("error_message") or "").lower()
+                err = str(row["error_message"] or "").lower()
                 if (not err) or any(k in err for k in (
                     "narraci", "narration", "timeline", "render", "audio",
                 )):
