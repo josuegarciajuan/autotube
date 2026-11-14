@@ -18,8 +18,10 @@
    silencio si es más corto que el vídeo.
 3. **Gate ASR** (`pipeline/narration_verify.py`): tras el TTS se transcribe el
    MP3 con `faster-whisper` y se alinea contra el guion. Falla si la cobertura
-   cae por debajo de    `NARRATION_ASR_MIN_COVERAGE` (0.93) o si desaparece un
-   tramo de `NARRATION_ASR_MAX_MISSING_RUN` (3) palabras consecutivas.
+   cae por debajo de    `NARRATION_ASR_MIN_COVERAGE` (0.93), si desaparece un tramo de
+   `NARRATION_ASR_MAX_MISSING_RUN` (6) palabras consecutivas, o si una
+   frase/bloque baja de `NARRATION_ASR_MIN_UNIT_RATIO` (0.75) de cobertura
+   de caracteres. La comprobación por unidades tolera splits/merges de ASR.
 4. **Marcador de integridad** `<audio>.narration_ok.json` (y copia sidecar en el
    vídeo). El gate de subida es fail-closed: sin marcador válido no se sube.
 5. **Verificación post-mux**: el contenedor final debe contener todo el audio y

@@ -77,9 +77,14 @@ def _min_coverage() -> float:
 
 
 def _max_missing_run() -> int:
-    # 3 consecutive expected words is already an omitted phrase; ASR noise
-    # rarely deletes that many in a row.
-    return int(os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "3") or 3)
+    # Word-level deletes are noisy (ASR splits "por que" ↔ "porque").
+    # Primary omission detection is per-unit character coverage; this is a
+    # secondary global sanity bound.
+    return int(os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "6") or 6)
+
+
+def _min_unit_ratio() -> float:
+    return float(os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.75") or 0.75)
 
 
 # ── Text normalization ──────────────────────────────────────────
@@ -165,7 +170,12 @@ def compare_words(expected: list[str], heard: list[str]) -> dict:
     max_run = 0
     total = 0
     for tag, i1, i2, _j1, _j2 in matcher.get_opcodes():
-        if tag in ("delete", "replace"):
+        # Only *deletions* mean the audio never spoke the expected words.
+        # ``replace`` is how word-level ASR alignment represents a
+        # misrecognised word/name/number ("julio c tello" → "julio setello");
+        # treating those as omissions produced false positives on every
+        # proper noun.  A genuinely skipped sentence becomes a delete.
+        if tag == "delete":
             span = expected[i1:i2]
             if not span:
                 continue
@@ -191,6 +201,98 @@ def compare_words(expected: list[str], heard: list[str]) -> dict:
         "max_missing_run": max_run,
         "missing_total": total,
         "missing_spans": missing_spans[:12],
+        "reason": reason,
+    }
+
+
+def _expected_units(expected: Any) -> list[str]:
+    """Split the expected input into comparable sentence/block units."""
+    if isinstance(expected, (list, tuple)):
+        units = [
+            str(b.get("texto", "") if isinstance(b, dict) else b)
+            for b in expected
+        ]
+    else:
+        raw = _strip_tts_markers(str(expected or ""))
+        units = re.split(r"(?<=[.!?…])\s+", raw)
+    return [u for u in units if normalize_words(_spoken_numbers(u))]
+
+
+def _locate_unit_ratio(letters: str, heard_letters: str) -> float:
+    """Best local character coverage of ``letters`` inside the transcript.
+
+    Uses short seeds from the unit to locate its likely position, then matches
+    a bounded window.  O(len(heard)) per unit and robust to ASR word splits and
+    to extra transcript content (CTAs, repeated outros).
+    """
+    n = len(letters)
+    if n == 0:
+        return 1.0
+    seeds = []
+    for offset in (n // 2 - 6, 0, n - 12):
+        start = max(0, min(offset, n - 12))
+        if start + 12 <= n:
+            seeds.append(letters[start:start + 12])
+    best = 0.0
+    pad = max(200, n // 2)
+    for seed in seeds:
+        if not seed:
+            continue
+        pos = heard_letters.find(seed)
+        tries = 0
+        while pos >= 0 and tries < 3:
+            win_start = max(0, pos - pad)
+            win_end = min(len(heard_letters), pos + n + pad)
+            matcher = difflib.SequenceMatcher(
+                a=letters, b=heard_letters[win_start:win_end], autojunk=False,
+            )
+            matched = sum(block.size for block in matcher.get_matching_blocks())
+            best = max(best, matched / n)
+            if best >= 0.95:
+                return best
+            tries += 1
+            pos = heard_letters.find(seed, pos + 1)
+    return best
+
+
+def compare_units(expected: Any, heard_words: list[str]) -> dict:
+    """Character-coverage per sentence/block, tolerant to ASR word splits.
+
+    Whisper often splits or merges words ("por que" ↔ "porque", "c tello" ↔
+    "setello").  Comparing letters without spaces makes those differences
+    irrelevant, while a whole omitted sentence still shows a large uncovered
+    character span.  This is the primary omission detector.
+    """
+    units = _expected_units(expected)
+    if not units:
+        return {"ok": False, "unit_ratios": [], "bad_units": [],
+                "reason": "no expected units"}
+    heard_letters = "".join(heard_words)
+    if not heard_letters:
+        return {"ok": False, "unit_ratios": [], "bad_units": [],
+                "reason": "empty transcript"}
+    ratios: list[float] = []
+    bad: list[dict] = []
+    for unit in units:
+        uw = normalize_words(_spoken_numbers(unit))
+        if len(uw) < 5:  # too short for a reliable ratio
+            continue
+        letters = "".join(uw)
+        ratio = _locate_unit_ratio(letters, heard_letters)
+        ratios.append(ratio)
+        if ratio < _min_unit_ratio():
+            bad.append({"ratio": round(ratio, 3), "text": " ".join(uw)[:160]})
+    ok = not bad
+    reason = ""
+    if not ok:
+        reason = (
+            f"{len(bad)} sentence/block unit(s) below "
+            f"{_min_unit_ratio():.2f} character coverage"
+        )
+    return {
+        "ok": ok,
+        "min_unit_ratio": round(min(ratios), 4) if ratios else None,
+        "bad_units": bad[:6],
         "reason": reason,
     }
 
@@ -414,8 +516,17 @@ def verify_audio(
     """
     exp = expected_words(expected)
     heard = transcribe_words(audio_path)
-    report = compare_words(exp, heard)
+    word_report = compare_words(exp, heard)
+    unit_report = compare_units(expected, heard)
+    ok = bool(word_report.get("ok") and unit_report.get("ok"))
+    reasons = [
+        r for r in (word_report.get("reason"), unit_report.get("reason")) if r
+    ]
+    report = dict(word_report)
     report.update({
+        "ok": ok,
+        "reason": "; ".join(reasons),
+        "unit_check": unit_report,
         "context": context,
         "audio_path": str(audio_path),
         "expected_words": len(exp),

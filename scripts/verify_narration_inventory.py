@@ -62,7 +62,7 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -
     placeholders = ",".join("?" for _ in LONGFORM_STATUSES)
     rows = conn.execute(
         f"""SELECT v.id, v.canal, v.status, v.video_path, v.audio_path,
-                   s.guion, s.bloques_json
+                   v.error_message, s.guion, s.bloques_json
               FROM videos v
               LEFT JOIN scripts s ON s.id = v.script_id
              WHERE v.status IN ({placeholders})
@@ -105,7 +105,22 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -
         stats["checked"] += 1
         if report.get("ok"):
             stats["ok"] += 1
-            print(f"    ✓ cobertura={report['coverage']:.3f}")
+            print(f"    ✓ cobertura={report['coverage']:.3f} "
+                  f"units={report.get('unit_check', {}).get('min_unit_ratio')}")
+            if apply and row["status"] == "validation_failed":
+                # A previous narration/render hold is cleared once ASR proves
+                # the audio is complete. Never resurrect unrelated failures.
+                err = str(row.get("error_message") or "").lower()
+                if (not err) or any(k in err for k in (
+                    "narraci", "narration", "timeline", "render", "audio",
+                )):
+                    conn.execute(
+                        "UPDATE videos SET status='awaiting_upload', "
+                        "progress_phase='upload', error_message='' WHERE id=?",
+                        (row["id"],),
+                    )
+                    conn.commit()
+                    print("    ↺ liberado a awaiting_upload")
         else:
             stats["failed"] += 1
             print(f"    ✗ {report.get('reason')} | "
