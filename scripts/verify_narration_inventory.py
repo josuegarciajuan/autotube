@@ -58,6 +58,21 @@ def _expected_text(script_row) -> str:
     return str(script_row["guion"] or "")
 
 
+def _release_held(conn: sqlite3.Connection, row) -> None:
+    """Move a narration/render-held video back to the upload queue."""
+    if row["status"] != "validation_failed":
+        return
+    err = str(row["error_message"] or "").lower()
+    if not err or any(k in err for k in ("narraci", "narration", "timeline", "render", "audio")):
+        conn.execute(
+            "UPDATE videos SET status='awaiting_upload', progress_phase='upload', "
+            "error_message='' WHERE id=?",
+            (row["id"],),
+        )
+        conn.commit()
+        print("    ↺ liberado a awaiting_upload")
+
+
 def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -> dict:
     placeholders = ",".join("?" for _ in LONGFORM_STATUSES)
     rows = conn.execute(
@@ -83,6 +98,8 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -
         if nv.has_valid_audio_marker(audio):
             print(f"  [ok/prev] video #{row['id']} {row['canal']}: marcador válido")
             stats["already"] += 1
+            if apply:
+                _release_held(conn, row)
             continue
         expected = _expected_text(row)
         if not expected.strip():
@@ -107,20 +124,8 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -
             stats["ok"] += 1
             print(f"    ✓ cobertura={report['coverage']:.3f} "
                   f"units={report.get('unit_check', {}).get('min_unit_ratio')}")
-            if apply and row["status"] == "validation_failed":
-                # A previous narration/render hold is cleared once ASR proves
-                # the audio is complete. Never resurrect unrelated failures.
-                err = str(row["error_message"] or "").lower()
-                if (not err) or any(k in err for k in (
-                    "narraci", "narration", "timeline", "render", "audio",
-                )):
-                    conn.execute(
-                        "UPDATE videos SET status='awaiting_upload', "
-                        "progress_phase='upload', error_message='' WHERE id=?",
-                        (row["id"],),
-                    )
-                    conn.commit()
-                    print("    ↺ liberado a awaiting_upload")
+            if apply:
+                _release_held(conn, row)
         else:
             stats["failed"] += 1
             print(f"    ✗ {report.get('reason')} | "
