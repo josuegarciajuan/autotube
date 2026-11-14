@@ -301,20 +301,20 @@ def _normalized_words(text: str) -> list[str]:
 
 
 def _segments_cover_text(block_text: str, segments: list[dict]) -> bool:
-    """True when concatenated segments reproduce the block (order-aware)."""
+    """True when concatenated segments reproduce the block EXACTLY.
+
+    A 99% threshold let the LLM drop a whole short phrase from ``segmentos``
+    and TTS would narrate the incomplete split.  The invariant is 100%: the
+    ordered word sequence must be identical, otherwise the caller narrates the
+    full block text.
+    """
     block_words = _normalized_words(block_text)
     if not block_words:
         return False
     seg_words: list[str] = []
     for seg in segments:
         seg_words.extend(_normalized_words(seg.get("texto", "")))
-    if not seg_words:
-        return False
-    i = 0
-    for word in seg_words:
-        if i < len(block_words) and word == block_words[i]:
-            i += 1
-    return (i / len(block_words)) >= 0.99
+    return seg_words == block_words
 
 
 def split_block_segments(

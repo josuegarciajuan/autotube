@@ -21,8 +21,33 @@ podían combinarse.
 - Guion: cada bloque narrado termina en frontera de oración; nunca fragmentos.
 - `|último timestamp − duración MP3| ≤ 1.5 s` (solo silencio final).
 - Long-form: `sum(escenas) ≈ span de narración`; gap de cola ≤ 2 s.
-- `segmentos` cubren el 100% del bloque o se ignoran.
-- TTS: 0 bloques omitidos.
+- `segmentos` cubren el 100% **exacto** del bloque o se ignora el split.
+- TTS: 0 bloques omitidos y 0 streams parciales (WordBoundary debe cubrir el
+  texto enviado al 100% ordenado).
+- **La narración nunca se recorta.** Si el vídeo es más corto que el audio, se
+  congela el último frame (`tpad`) hasta cubrirlo. El body audio solo se rellena
+  con silencio si es más corto que el vídeo.
+- **Gate ASR (nov 2026):** el MP3 se transcribe con `faster-whisper` y se alinea
+  contra el guion (`pipeline/narration_verify.py`). Cobertura < 0.93 o un tramo
+  omitido de ≥ 3 palabras consecutivas aborta el job.
+- **Marcador de integridad:** `<audio>.narration_ok.json` (y sidecar del vídeo).
+  El gate de subida es fail-closed: sin marcador válido, no se sube.
+- **Post-mux:** el contenedor final debe durar al menos el audio mezclado y su
+  stream de audio debe contener la narración completa.
+
+## Inventario anterior al gate (nov 2026)
+
+```bash
+# Dry-run: transcribe y compara largos pendientes; lista shorts no verificables
+python3 scripts/verify_narration_inventory.py
+
+# Aplicar: escribe marcadores de los largos correctos y pone en cuarentena
+# los shorts pre-ASR (sin guion guardado → no verificables)
+python3 scripts/verify_narration_inventory.py --apply
+
+# Auditoría read-only con ASR (lenta)
+python3 scripts/audit_narration_integrity.py --days 7 --asr
+```
 
 ## Diagnóstico y recuperación
 

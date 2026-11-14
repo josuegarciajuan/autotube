@@ -812,6 +812,15 @@ class VideoEditor:
         planned_body_dur = sum(
             float(br.get("duration", 0) or 0) for br in block_ranges
         )
+        # Narration must never be trimmed to fit the picture.  The body audio
+        # can span the TTS narration plus transition silences; require the body
+        # video to cover it, padding the last frame if the plan came short.
+        _voice_dur = self._get_voice_duration(Path(audio_path)) if audio_path else 0.0
+        _transition_dur = sum(
+            float(br.get("duration", 0) or 0)
+            for br in block_ranges if br.get("is_transition")
+        )
+        _body_target_dur = max(planned_body_dur, _voice_dur + _transition_dur)
         rendered_body_dur = self._probe_video_duration(segment_paths)
         if rendered_body_dur > 0:
             self.logger.info(
@@ -828,8 +837,20 @@ class VideoEditor:
         # Load body as VideoClip for final assembly (cheap — single file)
         body_video = VideoFileClip(body_segment_path)
         if audio_path:
+            _body_vid_dur = self._dur(body_video)
+            if _body_target_dur > _body_vid_dur + 0.05:
+                self.logger.warning(
+                    "Body video (%.3fs) shorter than narration timeline (%.3fs) "
+                    "— padding the last frame instead of trimming audio",
+                    _body_vid_dur, _body_target_dur,
+                )
+                body_segment_path = self._pad_video_tail(
+                    body_segment_path, _body_target_dur + 0.25,
+                )
+                body_video.close()
+                body_video = VideoFileClip(body_segment_path)
             self._assert_body_timeline_sync(
-                self._dur(body_video), self._get_voice_duration(Path(audio_path)),
+                self._dur(body_video), _voice_dur,
                 planned_duration=planned_body_dur,
             )
 
@@ -1213,14 +1234,30 @@ class VideoEditor:
         else:
             body_audio = body_narration
 
-        # ── Align narration to the rendered body ──────────────────
-        # Kokoro (and other TTS engines) leave trailing silence after the last
-        # word. Trim the body audio (narration + music) to the body video so
-        # the visual and narration clocks coincide and the CTA/outro voices
-        # stay aligned with their visuals. Missing narration (audio shorter
-        # than video) is caught earlier by _assert_body_timeline_sync.
+        # ── Align narration to the rendered body (never cut speech) ──
+        # The old code truncated body_audio to the body video duration; when
+        # the plan came short it silently dropped the closing words.  Now the
+        # video is padded (above) to cover the narration; if a tiny mismatch
+        # remains, pad the AUDIO with silence — never trim it.
         body_vid_dur = self._dur(body_video)
-        body_audio = body_audio.with_duration(body_vid_dur)
+        body_aud_dur = self._dur(body_audio)
+        tolerance = float(self.canal.get("SCENE_SYNC_TOLERANCE_SEC", 0.15))
+        if body_aud_dur > body_vid_dur + tolerance:
+            raise RuntimeError(
+                "Body narration is longer than the rendered body after padding: "
+                f"audio={body_aud_dur:.3f}s video={body_vid_dur:.3f}s "
+                f"(gap={body_aud_dur - body_vid_dur:.3f}s). Refusing to trim "
+                "the narration."
+            )
+        if body_vid_dur > body_aud_dur + 0.01:
+            self.logger.info(
+                "Body audio (%.3fs) shorter than video (%.3fs) — padding audio "
+                "with silence to keep CTA/outro aligned",
+                body_aud_dur, body_vid_dur,
+            )
+            body_audio = concatenate_audioclips([
+                body_audio, self._silent_audio(body_vid_dur - body_aud_dur),
+            ])
 
         audio_parts.append(body_audio)
         # CTA voice (if loaded) or silence matching cta_dur
@@ -1347,6 +1384,13 @@ class VideoEditor:
                     raise RuntimeError(
                         f"Audio mux failed after retry: {_audio_fix_e}"
                     ) from _audio_fix_e
+
+                # ── Post-mux integrity: the final container must contain the
+                # whole narration sequence.  `-shortest` trims the longer
+                # stream, so a silent video shortfall would cut audio here.
+                self._assert_muxed_output(output_path, self._dur(final_audio))
+                if audio_path and Path(audio_path).exists():
+                    self._assert_output_has_narration(output_path, Path(audio_path))
             else:
                 self.logger.error("❌ Video file missing or empty: %s", output_path)
                 raise RuntimeError(f"Video rendering failed: no output file at {output_path}")
@@ -1887,13 +1931,8 @@ class VideoEditor:
                     f"deficit={planned - audio_duration:.3f}s "
                     f"(max {max_trailing:.1f}s). TTS likely dropped a block."
                 )
-            if audio_duration > planned + max_trailing:
-                raise RuntimeError(
-                    "Scene timeline does not cover the narration: "
-                    f"audio={audio_duration:.3f}s planned={planned:.3f}s "
-                    f"gap={audio_duration - planned:.3f}s "
-                    f"(max {max_trailing:.1f}s)."
-                )
+            # Narration longer than the planned timeline is no longer an
+            # error: the body video is padded to cover it (never trim audio).
         if audio_duration < video_duration - max_trailing:
             raise RuntimeError(
                 "Body narration is shorter than the video body: "
@@ -1901,14 +1940,9 @@ class VideoEditor:
                 f"gap={video_duration - audio_duration:.3f}s "
                 f"(max {max_trailing:.1f}s). TTS likely dropped a block."
             )
-        if audio_duration > video_duration + max_trailing:
-            raise RuntimeError(
-                "Body narration is longer than the video body by "
-                f"{audio_duration - video_duration:.3f}s "
-                f"(max trailing silence {max_trailing:.1f}s). "
-                "The rendered body is shorter than the plan; refusing to "
-                "trim the closing narration at mux."
-            )
+        # A body shorter than the narration is handled by padding the last
+        # video frame (see _pad_video_tail); throwing here would discard a
+        # perfectly recoverable render.  The hard check lives after the pad.
         if audio_duration > video_duration + tolerance:
             self.logger.debug(
                 "Body narration has %.3fs of trailing audio (trimmed at mux)",
@@ -4054,6 +4088,91 @@ class VideoEditor:
                 except Exception:
                     pass
         return total
+
+    def _pad_video_tail(self, video_path: str, target_duration: float) -> str:
+        """Freeze the last frame until ``target_duration`` (never cut audio).
+
+        Re-encodes the body once.  Only called when the planned pictorial
+        timeline is shorter than the narration, which should be rare after the
+        contiguous-scene fix but must never result in truncated narration.
+        """
+        from pipeline.audio_utils import media_duration
+        current = media_duration(video_path) or 0.0
+        if current <= 0:
+            raise RuntimeError(f"Cannot pad unreadable video: {video_path}")
+        if target_duration <= current + 0.02:
+            return str(video_path)
+        gap = target_duration - current
+        p = Path(str(video_path))
+        out = p.with_name(f"{p.stem}_padded{p.suffix or '.mp4'}")
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", str(p),
+            "-vf", f"tpad=stop_mode=clone:stop_duration={gap:.3f}",
+            "-an", "-c:v", VIDEO_CODEC,
+            "-preset", self.canal.get("FFMPEG_PRESET", "veryfast"),
+            "-crf", "18", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(out),
+        ]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=max(300, int(current * 2)),
+        )
+        if result.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+            raise RuntimeError(
+                "Failed to pad body video to narration length: "
+                f"{(result.stderr or '')[-400:]}"
+            )
+        self.logger.info(
+            "Padded body video %.3fs → %.3fs (freeze last frame, narration preserved)",
+            current, target_duration,
+        )
+        return str(out)
+
+    @staticmethod
+    def _probe_stream_duration(path: Path, stream: str = "v:0") -> float | None:
+        try:
+            result = subprocess.run([
+                "ffprobe", "-v", "error", "-select_streams", stream,
+                "-show_entries", "stream=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            ], capture_output=True, text=True, timeout=20)
+            raw = (result.stdout or "").strip().splitlines()
+            if raw and raw[0].strip() not in ("", "N/A"):
+                return float(raw[0])
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _assert_muxed_output(self, output_path: Path, expected_audio_dur: float) -> None:
+        """Fail if the final container is shorter than the mixed audio."""
+        from pipeline.audio_utils import media_duration
+        actual = media_duration(output_path)
+        if actual is None:
+            raise RuntimeError(f"Post-mux probe failed for {output_path}")
+        if actual + 1.0 < float(expected_audio_dur):
+            raise RuntimeError(
+                "Post-mux narration truncated: "
+                f"output={actual:.3f}s audio={expected_audio_dur:.3f}s "
+                f"deficit={expected_audio_dur - actual:.3f}s"
+            )
+        self.logger.info(
+            "Post-mux integrity OK: output=%.3fs audio=%.3fs",
+            actual, expected_audio_dur,
+        )
+
+    def _assert_output_has_narration(self, output_path: Path, narration_path: Path) -> None:
+        """Ensure the narration MP3 is fully present in the muxed audio stream."""
+        from pipeline.audio_utils import media_duration
+        narration = media_duration(narration_path)
+        audio_stream = self._probe_stream_duration(output_path, "a:0")
+        if narration is None or audio_stream is None:
+            self.logger.debug("Narration presence probe skipped (unreadable stream)")
+            return
+        if audio_stream + 1.5 < narration:
+            raise RuntimeError(
+                "Muxed audio shorter than the narration MP3: "
+                f"audio_stream={audio_stream:.3f}s narration={narration:.3f}s"
+            )
 
     def _concat_body_with_crossfades(
         self, segment_paths: list[str], block_ranges: list[dict],
