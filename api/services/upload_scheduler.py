@@ -1620,6 +1620,41 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
             slug, video_id, exc,
         )
 
+    # ── ASR integrity marker gate (nov 2026) ───────────────────
+    # Duration checks cannot prove that no phrase was omitted. Renders must
+    # carry a marker produced by pipeline.narration_verify (transcription vs
+    # script). No marker → hold for verification/re-render, never upload.
+    try:
+        from pipeline import narration_verify as _nv
+        _audio_path = video.get("audio_path")
+        if _nv.upload_gate_enabled() and _audio_path and not _nv.has_valid_audio_marker(_audio_path):
+            logger.error(
+                "[%s] Video #%d held: narration has no valid ASR integrity marker",
+                slug, video_id,
+            )
+            db.update_video(video_id, status="validation_failed",
+                            progress_phase="upload")
+            try:
+                from api.services.lifecycle_monitor import emit_alert
+                emit_alert(
+                    db, entity_type="video", entity_id=video_id,
+                    channel_id=channel_id, alert_type="narration_unverified",
+                    severity="critical",
+                    title=f"Narración sin verificar — {slug}",
+                    message="Render sin marcador ASR válido; retenido para verificar/re-render",
+                    metadata={"audio_path": str(_audio_path)},
+                )
+            except Exception as _al_exc:
+                logger.warning("narration_unverified alert failed: %s", _al_exc)
+            return None
+    except Exception as exc:  # noqa: BLE001 — never block on internal errors?
+        logger.warning(
+            "[%s] ASR integrity marker check failed for #%d: %s",
+            slug, video_id, exc,
+        )
+        # Fail closed: if the gate itself cannot run, do not dispatch.
+        return None
+
     # Final fail-closed packaging gate immediately before upload dispatch.
     try:
         from config.config_bridge import get_channel_config

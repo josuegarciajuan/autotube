@@ -93,6 +93,89 @@ def test_sanitize_segmentos_rejects_omitted_sentence():
     assert len(ok) == 2
 
 
+def test_segment_coverage_requires_exact_sequence_not_99_percent():
+    """A long block missing ONE word must fall back to the full text."""
+    from config.voice_resolver import split_block_segments
+    from pipeline.script_generator import ScriptGenerator
+
+    words = [f"palabra{i}" for i in range(200)]
+    block_text = " ".join(words) + "."
+    incomplete = [
+        {"texto": " ".join(words[:100]) + "."},
+        {"texto": " ".join(words[101:]) + "."},  # drops palabra100
+    ]
+    assert ScriptGenerator._sanitize_segmentos(block_text, incomplete) == []
+
+    cfg = {
+        "EXPRESSIVE_NARRATION": True,
+        "PROSODY_PROFILES": {"neutro": {"rate": "+0%", "pitch": "+0Hz"}},
+        "TONO_DEFAULT": "neutro",
+        "TTS_STRATEGY": {},
+    }
+    segments = split_block_segments(
+        {"tipo": "desarrollo", "texto": block_text, "segmentos": incomplete},
+        cfg, expressive=True,
+    )
+    assert len(segments) == 1
+    assert segments[0]["texto"] == block_text
+
+
+def test_compare_words_detects_omitted_phrase_but_tolerates_noise():
+    from pipeline.narration_verify import compare_words
+
+    expected = [f"palabra{i}" for i in range(100)]
+    # One recognition substitution in a long text is tolerated.
+    noisy = list(expected)
+    noisy[40] = "palabrax"
+    assert compare_words(expected, noisy)["ok"] is True
+
+    # Five consecutive omitted words is an actual missing phrase.
+    omitted = expected[:30] + expected[35:]
+    report = compare_words(expected, omitted)
+    assert report["ok"] is False
+    assert report["max_missing_run"] >= 5
+    assert any("palabra30" in span for span in report["missing_spans"])
+
+
+def test_integrity_marker_round_trip(tmp_path):
+    from pipeline import narration_verify as nv
+
+    audio = tmp_path / "narration.mp3"
+    audio.write_bytes(b"audio")
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    report = {"ok": True, "coverage": 1.0, "reason": "",
+              "missing_spans": [], "max_missing_run": 0}
+    nv.write_marker(audio, report, video_path=video)
+    assert nv.has_valid_audio_marker(audio)
+    assert nv.has_valid_video_marker(video)
+    assert nv.find_marker_for_video(video) is not None
+
+    # Replacing the media invalidates the marker.
+    video.write_bytes(b"changed")
+    assert nv.has_valid_video_marker(video) is False
+
+
+def test_edge_timestamp_coverage_rejects_partial_stream():
+    from pipeline.tts_engine import TTSEngine
+
+    text = "uno dos tres cuatro"
+    good = [{"word": w} for w in text.split()]
+    partial = [{"word": w} for w in text.split()[:2]]
+    assert TTSEngine._timestamps_cover_text(text, good)[0] is True
+    assert TTSEngine._timestamps_cover_text(text, partial)[0] is False
+
+
+def test_kokoro_rejects_silent_segment():
+    import numpy as np
+    from pipeline.kokoro_tts import KokoroTTSEngine
+
+    engine = KokoroTTSEngine({})
+    silence = np.zeros(24000, dtype=np.float32)
+    with pytest.raises(RuntimeError, match="silent"):
+        engine._assert_segment_audio(silence, "uno dos tres cuatro")
+
+
 def test_split_block_segments_falls_back_when_segments_omit_text():
     from config.voice_resolver import split_block_segments
 
@@ -165,14 +248,16 @@ def test_subscene_ranges_are_contiguous():
     assert sum(end - start for start, end, _, _ in subs) == pytest.approx(5.0)
 
 
-def test_assert_body_timeline_sync_is_strict():
+def test_assert_body_timeline_sync_never_rejects_longer_audio():
+    """Narration longer than the body is padded, never trimmed."""
     from pipeline.video_editor import VideoEditor
 
     editor = VideoEditor({"LONGFORM_MAX_TRAILING_AUDIO_SEC": 2.0,
                           "SCENE_SYNC_TOLERANCE_SEC": 0.15})
     editor._assert_body_timeline_sync(40.0, 41.0)  # small trailing silence
-    with pytest.raises(RuntimeError, match="longer than the video body"):
-        editor._assert_body_timeline_sync(40.0, 50.0)
+    editor._assert_body_timeline_sync(40.0, 50.0)  # would have been truncated before
+    with pytest.raises(RuntimeError, match="shorter than the video body"):
+        editor._assert_body_timeline_sync(50.0, 40.0)  # TTS dropped a block
 
 
 # ── Short render validation ────────────────────────────────────

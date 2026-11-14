@@ -976,7 +976,17 @@ reglas duras (spec: `specs/narracion-integridad.md`):
 9. Kill-switches: `SHORTS_LOOP_SHORT_VIDEO_CLIPS`, `SHORTS_SENTENCE_TRIM`,
    `LONGFORM_CONTIGUOUS_SCENES`, `TTS_TRIM_TRAILING_SILENCE`,
    `TTS_FAIL_ON_BLOCK_ERROR` (todos `true` por defecto).
-10. **Concat del body con padding por escena (nov 2026).** Cada segmento se
+10. **Gate ASR obligatorio antes de render/subida (nov 2026).** La duración no
+    demuestra que se haya narrado cada frase. `pipeline/narration_verify.py`
+    transcribe el MP3 (`faster-whisper`) y lo alinea contra el guion; cobertura
+    <0.93 o un hueco de ≥3 palabras consecutivas aborta. El marcador
+    `<audio>.narration_ok.json` (y sidecar del vídeo) es **requisito fail-closed**
+    para subir (`NARRATION_INTEGRITY_GATE=true`). `segmentos` exige cobertura
+    **exacta** del 100%. La narración **nunca** se recorta: si el vídeo queda
+    corto se congela el último frame (`tpad`). Inventario previo:
+    `scripts/verify_narration_inventory.py`. Detalle:
+    `docs/adr/ADR-20261114-narration-asr-gate.md`.
+11. **Concat del body con padding por escena (nov 2026).** Cada segmento se
     renderiza con un número entero de frames y puede quedar hasta un frame
     corto; con 100+ escenas el déficit se acumulaba (2-5 s) y el body salía
     más corto que la narración. `_build_duration_preserving_concat_filter`

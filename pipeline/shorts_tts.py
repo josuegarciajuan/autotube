@@ -648,25 +648,34 @@ def synthesize_shorts_blocks(
         resolved = {"engine": "kokoro"}
 
     if resolved.get("engine") == "kokoro":
-        return _synthesize_shorts_blocks_impl(
+        result = _synthesize_shorts_blocks_impl(
             bloques, ch_config, output_audio_path, output_srt_path,
             voice=voice, max_duration_sec=max_duration_sec, progress_cb=progress_cb,
         )
+    else:
+        try:
+            result = _synthesize_shorts_blocks_impl(
+                bloques, ch_config, output_audio_path, output_srt_path,
+                voice=voice, max_duration_sec=max_duration_sec, progress_cb=progress_cb,
+            )
+        except Exception as exc:
+            if "too long" in str(exc).lower():
+                raise
+            logger.warning(
+                "🎙️ Short TTS con edge-tts falló (%s) — fallback a Kokoro local", exc)
+            result = _synthesize_shorts_blocks_impl(
+                bloques, _force_kokoro_config(ch_config), output_audio_path, output_srt_path,
+                voice=None, max_duration_sec=max_duration_sec, progress_cb=progress_cb,
+            )
 
-    try:
-        return _synthesize_shorts_blocks_impl(
-            bloques, ch_config, output_audio_path, output_srt_path,
-            voice=voice, max_duration_sec=max_duration_sec, progress_cb=progress_cb,
+    # ── Acoustic-textual gate: duración correcta no garantiza que se haya
+    # narrado cada frase. Transcribir y comparar contra los bloques reales.
+    from pipeline import narration_verify as _nv
+    if _nv.enabled():
+        _nv.verify_audio_or_raise(
+            result["audio_path"], bloques, context="short TTS",
         )
-    except Exception as exc:
-        if "too long" in str(exc).lower():
-            raise
-        logger.warning(
-            "🎙️ Short TTS con edge-tts falló (%s) — fallback a Kokoro local", exc)
-        return _synthesize_shorts_blocks_impl(
-            bloques, _force_kokoro_config(ch_config), output_audio_path, output_srt_path,
-            voice=None, max_duration_sec=max_duration_sec, progress_cb=progress_cb,
-        )
+    return result
 
 
 def _synthesize_shorts_blocks_impl(
@@ -835,6 +844,41 @@ def _synthesize_shorts_blocks_impl(
                 raise RuntimeError(f"Block [{block_type}] produced no audio")
             logger.warning("Block [%s] produced no audio — skipping (kill-switch)", block_type)
             continue
+
+        # ── Timestamp coverage: a partial Edge stream can return audio with
+        # fewer WordBoundary events, silently omitting a phrase.  Retry once
+        # with default prosody and abort if the text is still not covered.
+        def _coverage(_ts: list[dict]) -> float:
+            from pipeline.narration_verify import (
+                expected_words, normalize_words, ordered_coverage,
+            )
+            return ordered_coverage(
+                expected_words(block_text),
+                normalize_words(" ".join(str(t.get("word", "")) for t in (_ts or []))),
+            )
+
+        _cov = _coverage(word_ts)
+        if _cov < 0.999:
+            logger.warning(
+                "Block [%s] word timestamps cover only %.1f%% of the text — "
+                "retrying with default prosody", block_type, _cov * 100,
+            )
+            try:
+                audio_chunks, word_ts = _run_async_in_thread(
+                    _synthesize_block(block_text, voice, "-10%", "+0Hz")
+                )
+                _cov = _coverage(word_ts)
+            except Exception as exc2:
+                raise RuntimeError(
+                    f"Block [{block_type}] partial TTS stream: {exc2}"
+                ) from exc2
+            if _cov < 0.999:
+                raise RuntimeError(
+                    f"Block [{block_type}] word timestamps cover only "
+                    f"{_cov:.1%} of the text — refusing partial narration"
+                )
+        if not audio_chunks:
+            raise RuntimeError(f"Block [{block_type}] produced no audio after retry")
 
         # Save block audio, trim edge-tts trailing padding and measure the REAL
         # duration.  The old code advanced the cumulative offset with the last

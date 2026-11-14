@@ -574,6 +574,16 @@ NADA MAS fuera del JSON."""
                     DEFAULT_SHORT_MAX_DURATION_SEC,
                 ),
             )
+            try:
+                from pipeline.narration_verify import link_marker_to_video
+                if not link_marker_to_video(audio_path, output_path):
+                    logger.error(
+                        "[%s] Native short has no valid narration marker — "
+                        "upload will be held", self.channel_slug,
+                    )
+            except Exception as _mk_exc:
+                logger.warning("[%s] Could not link narration marker: %s",
+                               self.channel_slug, _mk_exc)
             return output_path
         except Exception as e:
             logger.error("Native Short hybrid render rejected: %s", e)

@@ -5972,6 +5972,18 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
         _native_fail(slot_id, job_id, f"render inválido: {str(e)[:200]}")
         return None
 
+    # Copy the ASR marker from the TTS audio to the rendered video sidecar so
+    # the upload gate can validate this exact artifact.
+    try:
+        from pipeline.narration_verify import link_marker_to_video
+        if not link_marker_to_video(audio_path, video_path):
+            logger.error(
+                "[%s] Rendered short has no valid narration marker — upload will "
+                "be held", channel_slug,
+            )
+    except Exception as _mk_exc:
+        logger.warning("[%s] Could not link narration marker: %s", channel_slug, _mk_exc)
+
     _update_short_job_progress(job_id, 75, "render")
 
     # ── Fase de job: render completado (base del lead time por canal) ──
@@ -6121,6 +6133,15 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
     # there is no second upload queue and no publishAt.
     privacy_mode = "public"
     publish_at = None
+
+    _narration_ok, _narration_reason = _short_narration_integrity_gate(video_path)
+    if not _narration_ok:
+        logger.error(
+            "[%s] Native short held before upload: %s", channel_slug, _narration_reason,
+        )
+        _native_fail(slot_id, job_id, _narration_reason)
+        return None
+
     try:
         with _short_upload_file_lock(channel_id):
             result = uploader.upload(
@@ -6235,6 +6256,21 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
 # proyecto, tope duro por canal, tope global diario, cooldown, caps de
 # planning) y respetando la hora pico del slot planificado (private+publishAt).
 
+def _short_narration_integrity_gate(video_path) -> tuple[bool, str]:
+    """Fail-closed gate: a short needs a valid ASR narration marker.
+
+    The marker is written by ``pipeline.narration_verify`` after transcribing
+    the TTS audio and comparing it with the script.  Old inventory without a
+    marker must be verified by ``scripts/verify_narration_inventory.py``.
+    """
+    from pipeline import narration_verify as nv
+    if not nv.upload_gate_enabled():
+        return True, ""
+    if nv.has_valid_video_marker(video_path):
+        return True, ""
+    return False, "narración sin verificación ASR"
+
+
 def _upload_queued_short(short_record: dict, db=None, force_immediate: bool = False) -> bool:
     """Sube UN short en cola y lo marca publicado. Único punto de subida de cola.
 
@@ -6342,6 +6378,26 @@ def _upload_queued_short(short_record: dict, db=None, force_immediate: bool = Fa
         return False
 
     ch_config = get_channel_config(slug)
+
+    # ── Gate ASR de narración (nov 2026) ──
+    _narration_ok, _narration_reason = _short_narration_integrity_gate(file_path)
+    if not _narration_ok:
+        logger.error(
+            "[%s] Queued short #%d held: %s", slug, short_id, _narration_reason,
+        )
+        try:
+            from api.services.lifecycle_monitor import emit_alert
+            emit_alert(
+                db, entity_type="short", entity_id=short_id,
+                channel_id=channel_id, alert_type="narration_unverified",
+                severity="critical",
+                title=f"Short sin verificar — {slug}",
+                message="Short en cola sin marcador ASR; retenido",
+                metadata={"file_path": str(file_path)},
+            )
+        except Exception:
+            pass
+        return False
 
     # ── Gate de duración/formato antes de subir (oct 2026) ──
     # Cubre renders creados antes de este fix (p. ej. 1080x1920 con 991 s de

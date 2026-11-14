@@ -172,6 +172,32 @@ class KokoroTTSEngine:
         """Get speed multiplier for a block type."""
         return self.block_speeds.get(tipo, 1.0)
 
+    def _assert_segment_audio(self, block_audio, clean_text: str) -> None:
+        """Reject silent or implausibly short segments.
+
+        Kokoro can return an empty/partial generator without raising (e.g.
+        after a model reload or a truncated phonemization).  Word timestamps
+        are estimated from the text, so they cannot detect it: validate the
+        actual waveform before appending the segment.
+        """
+        import numpy as np
+        words = [w for w in str(clean_text or "").split() if w]
+        duration = len(block_audio) / float(self.sample_rate)
+        if len(words) >= 4 and duration < (0.12 * len(words)):
+            raise RuntimeError(
+                "Kokoro segment too short for its text: "
+                f"{duration:.2f}s for {len(words)} words"
+            )
+        arr = np.asarray(block_audio, dtype=np.float32)
+        if arr.size == 0:
+            raise RuntimeError("Kokoro segment produced empty audio")
+        peak = float(np.max(np.abs(arr)))
+        rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+        if peak < 1e-4 or rms < 5e-4:
+            raise RuntimeError(
+                f"Kokoro segment is silent (peak={peak:.5f}, rms={rms:.5f})"
+            )
+
     # ── Text cleaning (shared with edge-tts engine) ──────────
 
     @staticmethod
@@ -522,6 +548,7 @@ class KokoroTTSEngine:
                     np.concatenate(audio_chunks) if len(audio_chunks) > 1
                     else audio_chunks[0]
                 )
+                self._assert_segment_audio(block_audio, clean)
                 block_dur = len(block_audio) / self.sample_rate
                 elapsed = time.time() - t0
                 logger.info("    ✅ %.1fs audio in %.1fs (RTF %.1fx)",

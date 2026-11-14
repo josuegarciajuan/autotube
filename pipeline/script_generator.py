@@ -2024,15 +2024,9 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
         seg_words: list[str] = []
         for seg in segments:
             seg_words.extend(cls._normalized_words(seg.get("texto", "")))
-        if not seg_words:
-            return False
-        # Greedy ordered match: every block word must appear, in order.
-        i = 0
-        for word in seg_words:
-            if i < len(block_words) and word == block_words[i]:
-                i += 1
-        coverage = i / len(block_words)
-        return coverage >= 0.99
+        # Exact ordered equality: 99% allowed the LLM to omit a short phrase
+        # and have it narrated only partially.  Never accept less than 100%.
+        return seg_words == block_words
 
     @staticmethod
     def _sanitize_segmentos(block_text: str, segmentos) -> list[dict]:

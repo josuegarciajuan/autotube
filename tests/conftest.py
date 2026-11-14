@@ -4,8 +4,15 @@ Provides mock database, mock channel configs (canal2, canal3, canal4),
 mock LLM responses and a helper to build the test environment.
 """
 
+import os
 import sys
 from pathlib import Path
+
+# Test suite defaults: keep the heavy ASR gate and the upload marker gate out
+# of unit tests (they are exercised explicitly by test_narration_integrity).
+os.environ.setdefault("NARRATION_ASR_VERIFY", "false")
+os.environ.setdefault("NARRATION_ASR_REQUIRED", "false")
+os.environ.setdefault("NARRATION_INTEGRITY_GATE", "false")
 # Raíz del repo dinámica: permite correr los tests desde un worktree (código
 # de la rama en desarrollo) o desde el árbol principal (producción).
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

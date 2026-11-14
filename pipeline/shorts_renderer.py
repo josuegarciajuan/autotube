@@ -355,6 +355,32 @@ class ShortsRenderer:
                     f"{stderr[-500:]}"
                 )
 
+            # ── Post-render integrity: the clip must keep its full audio and
+            # a real audio stream (never publish a silent/truncated clip).
+            from pipeline.audio_utils import media_duration as _md
+            _out_dur = _md(output_path)
+            if _out_dur is not None and _out_dur + 0.5 < float(duration_sec):
+                raise RuntimeError(
+                    "Clip short truncated: "
+                    f"output={_out_dur:.3f}s requested={float(duration_sec):.3f}s"
+                )
+            try:
+                _probe = subprocess.run([
+                    "ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=codec_type",
+                    "-of", "csv=p=0", str(output_path),
+                ], capture_output=True, text=True, timeout=15)
+                if "audio" not in (_probe.stdout or ""):
+                    raise RuntimeError("Clip short has no audio stream")
+            except RuntimeError:
+                raise
+            except Exception:  # noqa: BLE001 — probe tooling issue: keep the clip
+                pass
+            try:
+                from pipeline.narration_verify import mark_video_validated
+                mark_video_validated(output_path, context="clip short")
+            except Exception:  # noqa: BLE001
+                pass
             logger.info("Short rendered successfully: %s", output_path)
 
         finally:
