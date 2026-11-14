@@ -100,15 +100,42 @@ def normalize_words(text: str) -> list[str]:
     return [w for w in low.split() if w]
 
 
+NORM_VERSION = 2
+
+
+def _digits_to_words(text: str) -> str:
+    """Convert standalone integers to Spanish words (ASR often outputs digits)."""
+    if not _NUM_RE.search(text or ""):
+        return text
+    try:
+        from num2words import num2words
+    except Exception:  # noqa: BLE001
+        return text
+
+    def _repl(match: re.Match) -> str:
+        raw = match.group(0)
+        try:
+            n = int(raw)
+            if abs(n) > 10 ** 12:
+                return raw
+            return num2words(n, lang="es")
+        except Exception:  # noqa: BLE001
+            return raw
+
+    return re.sub(r"(?<!\d)\d+(?!\d)", _repl, text)
+
+
 def _spoken_numbers(text: str) -> str:
     """Convert digits to spoken Spanish so ASR output and script match."""
-    if not _NUM_RE.search(str(text or "")):
-        return str(text or "")
+    raw = str(text or "")
+    if not _NUM_RE.search(raw):
+        return raw
     try:
         from pipeline.text_normalizer import normalize_numbers
-        return normalize_numbers(str(text))
+        raw = normalize_numbers(raw)
     except Exception:  # noqa: BLE001 — comparison still works with digits
-        return str(text or "")
+        pass
+    return _digits_to_words(raw)
 
 
 def _strip_tts_markers(text: str) -> str:
@@ -349,6 +376,7 @@ def transcribe_words(audio_path, *, use_cache: bool = True) -> list[str]:
                 int(data.get("size", -1)) == stat.st_size
                 and int(data.get("mtime", -1)) == int(stat.st_mtime)
                 and data.get("model") == _model_name()
+                and data.get("norm") == NORM_VERSION
                 and isinstance(data.get("words"), list)
             ):
                 return list(data["words"])
@@ -369,6 +397,7 @@ def transcribe_words(audio_path, *, use_cache: bool = True) -> list[str]:
     try:
         cache.write_text(json.dumps({
             "model": _model_name(),
+            "norm": NORM_VERSION,
             "size": stat.st_size,
             "mtime": int(stat.st_mtime),
             "words": words,
