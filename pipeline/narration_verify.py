@@ -549,13 +549,14 @@ def verify_audio(
             report.get("reason"),
             report.get("missing_spans", [])[:3],
         )
-        try:
-            Path(str(audio_path)).with_suffix(
-                Path(str(audio_path)).suffix + ".narration_fail.json"
-            ).write_text(json.dumps(report, ensure_ascii=False, indent=2),
-                         encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+        if write:
+            try:
+                Path(str(audio_path)).with_suffix(
+                    Path(str(audio_path)).suffix + ".narration_fail.json"
+                ).write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
     return report
 
 
