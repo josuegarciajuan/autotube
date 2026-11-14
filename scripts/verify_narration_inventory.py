@@ -73,7 +73,9 @@ def _release_held(conn: sqlite3.Connection, row) -> None:
         print("    ↺ liberado a awaiting_upload")
 
 
-def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -> dict:
+def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None,
+                     since: str | None = None, shard: int = 0,
+                     shards: int = 1) -> dict:
     placeholders = ",".join("?" for _ in LONGFORM_STATUSES)
     rows = conn.execute(
         f"""SELECT v.id, v.canal, v.status, v.video_path, v.audio_path,
@@ -82,9 +84,12 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None) -
               LEFT JOIN scripts s ON s.id = v.script_id
              WHERE v.status IN ({placeholders})
                AND v.audio_path IS NOT NULL AND v.audio_path <> ''
-             ORDER BY v.created_at ASC""",
-        LONGFORM_STATUSES,
+               AND (? IS NULL OR v.created_at >= ?)
+             ORDER BY v.created_at DESC""",
+        (*LONGFORM_STATUSES, since, since),
     ).fetchall()
+    if shards > 1:
+        rows = [r for i, r in enumerate(rows) if i % shards == shard]
     stats = {"checked": 0, "ok": 0, "failed": 0, "skipped": 0, "already": 0}
     for row in rows:
         if limit is not None and stats["checked"] >= limit:
@@ -211,6 +216,9 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true",
                     help="escribir marcadores y cuarentena (por defecto dry-run)")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--since", default=None, help="YYYY-MM-DD (solo creados después)")
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--longform-only", action="store_true")
     ap.add_argument("--shorts-only", action="store_true")
     args = ap.parse_args()
@@ -224,7 +232,8 @@ def main() -> int:
         sh = None
         if not args.shorts_only:
             print("\n── Long-form pendientes ──")
-            lf = verify_longforms(conn, args.apply, args.limit)
+            lf = verify_longforms(conn, args.apply, args.limit, args.since,
+                                  args.shard, max(1, args.shards))
         if not args.longform_only:
             print("\n── Shorts en cola ──")
             sh = verify_shorts(conn, args.apply, args.limit)

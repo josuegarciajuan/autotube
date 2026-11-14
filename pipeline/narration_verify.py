@@ -313,8 +313,10 @@ def _get_whisper():
             f"faster-whisper no disponible: {exc}"
         ) from exc
     try:
+        _threads = int(os.getenv("NARRATION_ASR_CPU_THREADS", "0") or 0)
         _WHISPER = WhisperModel(
             _model_name(), device="cpu", compute_type="int8",
+            cpu_threads=_threads,
         )
     except Exception as exc:  # noqa: BLE001
         raise NarrationVerificationUnavailable(
