@@ -269,6 +269,12 @@ def test_sin_nodo_certificado_no_delega(tmp_path, monkeypatch):
 
 
 def test_certificacion_expirada_no_certifica(tmp_path, monkeypatch):
+    """Una certificación caducada ya NO bloquea la delegación.
+
+    Antes devolvía un set vacío → `no_certified_node` → el TTS de todos los
+    canales Kokoro caía a local durante semanas (nov 2026). Un registro sin
+    entradas vigentes equivale a "sin certificación": manda la allowlist.
+    """
     _patch_dirs(tmp_path, monkeypatch)
     monkeypatch.setenv("AUTOTUBE_TTS_ALLOWED_NODES", "mail")
     monkeypatch.setenv("AUTOTUBE_TTS_CERT_TTL_SEC", "1")
@@ -277,9 +283,17 @@ def test_certificacion_expirada_no_certifica(tmp_path, monkeypatch):
     p.write_text(json.dumps({"ts": old, "ttl_hours": 24,
                              "nodes": {"mail": {"ok": True, "ts": old}}}))
     monkeypatch.setenv("AUTOTUBE_TTS_CERT_FILE", str(p))
-    with pytest.raises(B.TTSDelegationError) as exc:
-        B.delegar([{"texto": "x"}], {}, out_dir=str(tmp_path / "audio"))
-    assert exc.value.code == "no_certified_node"
+    seen = {}
+
+    def fake(rid, timeout, poll):
+        seen["req"] = json.loads((tmp_path / "spool" / f"{rid}.json").read_text())
+        base = "narration_" + rid
+        rdir = tmp_path / "ret" / base
+        return "j", str(rdir), _preparar_resultado(rdir, rid, base)
+
+    monkeypatch.setattr(B, "_buscar_estado", fake)
+    B.delegar([{"texto": "x"}], {}, out_dir=str(tmp_path / "audio"))
+    assert seen["req"]["allowedNodes"] == ["mail"]
 
 
 # ── Fase 3: salud y cuarentena ─────────────────────────────────────

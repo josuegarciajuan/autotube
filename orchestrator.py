@@ -1783,7 +1783,11 @@ class PipelineOrchestrator:
                             "[%s] TTS con %s falló (%s) — fallback a Kokoro local",
                             self.canal, type(self.tts).__name__, _tts_exc)
                         from config.voice_resolver import build_kokoro_fallback_engine
-                        self.tts = build_kokoro_fallback_engine(self.config)
+                        # ``tts`` is a read-only property: assigning it raised
+                        # "can't set attribute 'tts'" and made the local
+                        # fallback fail, turning an edge-tts hiccup into a
+                        # dead job (nov 2026).
+                        self._tts = build_kokoro_fallback_engine(self.config)
                         audio_path, timestamps = self.tts.generate_segmented(
                             bloques, progress_cb=_tts_progress,
                         )

@@ -161,17 +161,19 @@ class TTSEngine:
 
     @staticmethod
     def _timestamps_cover_text(clean_text: str, word_ts: list[dict]) -> tuple[bool, float]:
-        """True when Edge ``WordBoundary`` words cover the sent text in order.
+        """True when Edge ``WordBoundary`` words cover the sent text.
 
         Edge can return a partial stream (fewer boundaries) while still
         emitting a plausible MP3.  That is exactly how a mid-segment sentence
-        disappears from the narration.  Require 100% ordered coverage.
+        disappears from the narration, so a long deletion run aborts.
+
+        Numbers are canonicalized on BOTH sides (``wordboundary_report``):
+        the cleaned text expands only some numeric forms, so an asymmetric
+        comparison made every block look uncovered.
         """
-        from pipeline.narration_verify import expected_words, normalize_words, ordered_coverage
-        expected = expected_words(clean_text)
-        heard = normalize_words(" ".join(str(t.get("word", "")) for t in (word_ts or [])))
-        coverage = ordered_coverage(expected, heard)
-        return coverage >= 0.999, coverage
+        from pipeline.narration_verify import wordboundary_report
+        report = wordboundary_report(clean_text, word_ts)
+        return bool(report.get("ok")), float(report.get("coverage") or 0.0)
 
     def _synthesize_with_retry(
         self,
