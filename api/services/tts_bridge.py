@@ -169,7 +169,15 @@ def _read_certification() -> dict | None:
 
 
 def _certified_nodes(record: dict) -> set | None:
-    """Nodos certificados y vigentes. `None` si no hay registro utilizable."""
+    """Nodos certificados y vigentes. `None` si no hay registro utilizable.
+
+    Un registro con TODAS las entradas caducadas se trata como "sin registro"
+    (legacy: manda la allowlist).  Antes devolvía un set vacío, y como el
+    llamante lo interpreta como "hay certificación pero ningún nodo elegible",
+    un fichero de certificación viejo tumbaba la delegación TTS de todos los
+    canales Kokoro con `no_certified_node` hasta que alguien lo regenerase
+    (nov 2026: el fichero tenía un mes).
+    """
     if not isinstance(record, dict):
         return None
     try:
@@ -179,9 +187,11 @@ def _certified_nodes(record: dict) -> set | None:
         ttl_sec = 24 * 3600
     now = time.time()
     out: set = set()
+    seen_ok = 0
     for name, info in (record.get("nodes") or {}).items():
         if not isinstance(info, dict) or not info.get("ok"):
             continue
+        seen_ok += 1
         ts = str(info.get("ts") or record.get("ts") or "")
         try:
             epoch = calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
@@ -189,6 +199,13 @@ def _certified_nodes(record: dict) -> set | None:
             continue
         if 0 <= (now - epoch) <= ttl_sec:
             out.add(name)
+    if not out:
+        logger.warning(
+            "Certificación TTS caducada o vacía (%d entradas ok, TTL %.0fh) — "
+            "se ignora y se usa la allowlist (modo legacy)",
+            seen_ok, ttl_sec / 3600,
+        )
+        return None
     return out
 
 

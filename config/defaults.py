@@ -1099,6 +1099,12 @@ MARATHON_COOLDOWN_HOURS = 0
 # de cola cuando hay backlog: 3 canales → ~2 maratones/día en vez de 1.5.
 MARATHON_MIN_CHANNEL_INTERVAL_HOURS = 36
 
+# Suelo reducido mientras el MODO DRENAJE de long-forms está activo (hay canales
+# con cola por encima del techo). El objetivo es vaciar la cola generando
+# maratones —que tardan horas en producirse— sin subir la cadencia de
+# publicación normal. Fuera del drenaje vuelve al suelo antiban de 36h.
+MARATHON_DRAIN_MIN_INTERVAL_HOURS = 12
+
 # ── MARATHON TITLE STRATEGY ──
 
 # Fórmulas de título para maratones. {topic} se reemplaza con el tema.

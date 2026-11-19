@@ -76,6 +76,13 @@ def _min_coverage() -> float:
     return float(os.getenv("NARRATION_ASR_MIN_COVERAGE", "0.93") or 0.93)
 
 
+# Edge ``WordBoundary`` validation (no ASR involved, so stricter than ASR):
+# a resplled token costs a fraction of coverage, an omitted phrase leaves a
+# contiguous deletion run.
+WB_MIN_COVERAGE = float(os.getenv("TTS_WB_MIN_COVERAGE", "0.95") or 0.95)
+WB_MAX_MISSING_RUN = int(os.getenv("TTS_WB_MAX_MISSING_RUN", "3") or 3)
+
+
 def _max_missing_run() -> int:
     # Word-level deletes are noisy (ASR splits "por que" ↔ "porque").
     # Primary omission detection is per-unit character coverage; this is a
@@ -155,6 +162,19 @@ def _strip_tts_markers(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def comparable_words(text: str) -> list[str]:
+    """Canonical words for comparing a text with a WordBoundary/ASR stream.
+
+    Numbers are spelled out on BOTH sides.  The TTS cleaning only expands some
+    numeric forms ("1845" → "mil ochocientos..."), so a stream that echoes
+    "19" must still match an expected "diecinueve".  Applying the same
+    normalizer to expected and heard text is the only way the comparison is
+    symmetric (nov 2026: asymmetric normalization dropped ordered coverage to
+    ~0.8% on every edge-tts block and took TTS down for days).
+    """
+    return normalize_words(_spoken_numbers(str(text or "")))
+
+
 def expected_words(text_or_blocks: Any) -> list[str]:
     """Normalize a raw text or a ``bloques`` list into comparable words."""
     if isinstance(text_or_blocks, (list, tuple)):
@@ -164,7 +184,25 @@ def expected_words(text_or_blocks: Any) -> list[str]:
         )
     else:
         text = str(text_or_blocks or "")
-    return normalize_words(_spoken_numbers(_strip_tts_markers(text)))
+    return comparable_words(_strip_tts_markers(text))
+
+
+def wordboundary_report(text_or_blocks: Any, word_ts: Any) -> dict:
+    """Compare a WordBoundary stream against the text that produced it.
+
+    Returns the ``compare_words`` report (coverage / max_missing_run / reason)
+    plus ``ok``.  A partial stream (Edge dropping boundaries while still
+    emitting audio) shows up as a long deletion run; a single mispronounced or
+    respelled token only lowers coverage slightly.
+    """
+    expected = expected_words(text_or_blocks)
+    heard = comparable_words(" ".join(str(t.get("word", "")) for t in (word_ts or [])))
+    report = compare_words(expected, heard)
+    report["ok"] = bool(
+        report["coverage"] >= WB_MIN_COVERAGE
+        and report["max_missing_run"] < WB_MAX_MISSING_RUN
+    )
+    return report
 
 
 def ordered_coverage(expected: Iterable[str], heard: Iterable[str]) -> float:

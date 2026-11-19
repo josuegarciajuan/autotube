@@ -650,8 +650,8 @@ SEASON1_EPISODES = [
 # ═══════════════════════════════════════════════════════════════════
 # MARATHON & VIRAL — channel-specific
 # ═══════════════════════════════════════════════════════════════════
-MARATHON_ENABLED = False  # Bloqueado por la política anti-spam vigente.
-MARATHON_COOLDOWN_HOURS = 0  # 0 = sin cooldown (no aplica: maratón desactivado)
+MARATHON_ENABLED = True  # Activado (nov 2026) para drenar la cola durante el modo drenaje.
+MARATHON_COOLDOWN_HOURS = 0  # 0 = sin cooldown (rueda por backlog + round-robin)
 MARATHON_NARRATIVE_FORMAT = "historical_collapse"
 
 MARATHON_TITLE_FORMULAS = [

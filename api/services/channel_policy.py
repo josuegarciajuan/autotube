@@ -138,19 +138,26 @@ def set_channel_delivery_override(channel_id: int, override: dict, db) -> dict:
 
 
 def apply_publish_override(channel_id: int, db, *, longs_per_day=None,
-                           native_shorts_per_day=None) -> dict:
+                           native_shorts_per_day=None,
+                           generation_per_day=None) -> dict:
     """Guardado autoritativo desde el panel "Configuración de Programación".
 
     Persiste un override por canal (override_json) que es la MÁXIMA autoridad:
     puede superar el techo del perfil para longs y shorts. El scheduler lo lee
     vía resolve_channel_policy_values (longs) y policy_value/_hard_daily_cap
     (shorts). set_channel_delivery_override ya encola el replan del horizonte.
+
+    Es la ÚNICA fuente editable de cadencia (nov 2026): el panel escribe aquí y
+    el motor lee de aquí. ``config_json.public_videos_per_day`` queda como
+    espejo informativo, nunca como autoridad.
     """
     override = {}
     if longs_per_day is not None:
         override["public_videos_per_day"] = max(0, min(10, int(longs_per_day)))
     if native_shorts_per_day is not None:
         override["native_shorts_per_day"] = max(0, min(10, int(native_shorts_per_day)))
+    if generation_per_day is not None:
+        override["longform_generation_per_day"] = max(0, min(20, int(generation_per_day)))
     if override:
         set_channel_delivery_override(channel_id, override, db)
     return resolve_channel_policy_values(channel_id, db=db)
@@ -290,18 +297,68 @@ def resolve_channel_policy_values(channel_id: int, db=None, config: dict | None 
         pacing.get("max_longform_publish_day", 1) if not hasattr(db, "get_delivery_profile") else 0,
     )))
     native_short_cap = int((profile_row or {}).get("native_shorts_per_day", 0))
-    # La política explícita vive en system_state y tiene prioridad sobre los
-    # campos de planificación legacy. El perfil continúa siendo el techo de
-    # seguridad; un contador histórico de strikes no modifica este valor.
-    explicit = _channel_override(channel_id, db) or get_channel_delivery_policy(channel_id, db)
-    if explicit is not None:
-        channel_cap = explicit.get("public_videos_per_day", explicit.get("longs_per_day", global_cap))
-        native_short_cap = int(explicit.get("native_shorts_per_day", native_short_cap))
-    elif cfg.get("longs_per_day") not in (None, ""):
-        channel_cap = number("longs_per_day", default=global_cap)
-    else:
-        channel_cap = number("max_longform_publish_day", "MAX_LONGFORM_PUBLISH_PER_DAY",
-                             default=global_cap)
+    # ── FUENTE ÚNICA de caps de publicación (nov 2026) ──────────────
+    # `channel_delivery_state.override_json` es la ÚNICA autoridad manual para
+    # "públicos/día" y "shorts nativos/día". Ni config_json (espejo del panel),
+    # ni la política legacy en system_state, ni las claves MAX_* deciden el
+    # resultado: solo se usan como migración/fallback y se reportan en
+    # ``sources`` para que el panel muestre de dónde sale cada número.
+    override = _channel_override(channel_id, db)
+    legacy_policy = get_channel_delivery_policy(channel_id, db)
+    sources: dict = {}
+
+    def _from_override(*keys):
+        for key in keys:
+            if key in override and override.get(key) not in (None, ""):
+                try:
+                    return max(0, int(float(override[key]))), f"override.{key}"
+                except (TypeError, ValueError):
+                    _count("invalid_values")
+        return None, None
+
+    channel_cap, cap_source = _from_override("public_videos_per_day", "longs_per_day")
+    if channel_cap is None and legacy_policy is not None:
+        raw = legacy_policy.get("public_videos_per_day", legacy_policy.get("longs_per_day"))
+        if raw not in (None, ""):
+            try:
+                channel_cap, cap_source = max(0, int(float(raw))), "legacy_policy"
+            except (TypeError, ValueError):
+                _count("invalid_values")
+    if channel_cap is None:
+        # Compatibilidad: canales sin override (nunca editados desde el panel)
+        # siguen resolviendo desde config_json; la migración v75 escribe el
+        # override, así que en producción esta rama no debería usarse.
+        if cfg.get("public_videos_per_day") not in (None, ""):
+            channel_cap = number("public_videos_per_day", default=global_cap)
+            cap_source = "config"
+        elif cfg.get("longs_per_day") not in (None, ""):
+            channel_cap = number("longs_per_day", default=global_cap)
+            cap_source = "config"
+        else:
+            channel_cap = number("max_longform_publish_day", "MAX_LONGFORM_PUBLISH_PER_DAY",
+                                 default=global_cap)
+            cap_source = "config"
+    if channel_cap is None:
+        channel_cap, cap_source = global_cap, "profile"
+
+    shorts_cap, shorts_source = _from_override("native_shorts_per_day")
+    if shorts_cap is None and legacy_policy is not None:
+        raw = legacy_policy.get("native_shorts_per_day")
+        if raw not in (None, ""):
+            try:
+                shorts_cap, shorts_source = max(0, int(float(raw))), "legacy_policy"
+            except (TypeError, ValueError):
+                _count("invalid_values")
+    if shorts_cap is None and cfg.get("native_shorts_per_day") not in (None, ""):
+        shorts_cap = number("native_shorts_per_day", default=native_short_cap)
+        shorts_source = "config"
+    if shorts_cap is None:
+        shorts_cap, shorts_source = native_short_cap, "profile"
+    native_short_cap = shorts_cap
+
+    sources["public_videos_per_day"] = cap_source
+    sources["native_shorts_per_day"] = shorts_source
+
     publish_gap = number("same_channel_publish_gap_h",
                          "MIN_SAME_CHANNEL_PUBLISH_GAP_HOURS",
                          default=int(pacing.get("same_channel_publish_gap_h", 24)))
@@ -311,13 +368,12 @@ def resolve_channel_policy_values(channel_id: int, db=None, config: dict | None 
     spread = number("publish_window_spread_min", "PUBLISH_WINDOW_SPREAD_MIN",
                     "PUBLISH_JITTER_MIN", "publish_jitter_min", default=0)
     target = number("publish_target_hour", "PUBLISH_TARGET_HOUR", default=None)
-    override = _channel_override(channel_id, db)
     # ── Override explícito (panel "Configuración de Programación") ──
     # Un override manual es la MÁXIMA autoridad: puede superar el techo del
     # perfil (strike/recovery/normal) para longs y shorts. Sin override, el
     # perfil sigue siendo el techo de seguridad (comportamiento histórico:
     # un canal puede ser más conservador, nunca más agresivo).
-    explicit_mode = explicit is not None
+    explicit_mode = bool(override) or legacy_policy is not None
     if explicit_mode and channel_cap is not None:
         longform_cap = max(0, int(channel_cap))
     else:
@@ -343,13 +399,45 @@ def resolve_channel_policy_values(channel_id: int, db=None, config: dict | None 
         except Exception:
             _count("rotation_unavailable")
 
+    # ── Gap de publicación factible con el cap resuelto (nov 2026) ──
+    # El perfil (strike 24h, recovery 12h) era un suelo ABSOLUTO: con 2-3
+    # públicos/día el plan era matemáticamente imposible y el repack apilaba
+    # vídeos (o los mandaba a días vista). El suelo se mantiene para cap<=1;
+    # con más de un público/día el gap se deriva del cap (24h/cap, mínimo 4h).
+    profile_gap = int(pacing.get("same_channel_publish_gap_h", 24))
+    if int(longform_cap) > 1:
+        feasible_gap = max(4, 24 // int(longform_cap))
+        effective_gap = min(max(publish_gap, profile_gap), feasible_gap)
+        sources["same_channel_publish_gap_h"] = "derived_from_cap"
+    else:
+        effective_gap = max(publish_gap, profile_gap)
+
+    # ── Rotating publication strategy (primordial planning authority) ──
+    # El bonus se añade DESPUÉS de la política base (override/perfil) para que
+    # la programación sea la base y la rotación aporte exactamente +1.
+    gen_raw = override.get("longform_generation_per_day")
+    if gen_raw not in (None, ""):
+        try:
+            generation_per_day = max(0, int(float(gen_raw)))
+            sources["longform_generation_per_day"] = "override"
+        except (TypeError, ValueError):
+            generation_per_day = max(0, number(
+                "longform_generation_per_day", "LONGFORM_GENERATION_PER_DAY", default=1))
+            sources["longform_generation_per_day"] = "config"
+    else:
+        generation_per_day = max(0, number(
+            "longform_generation_per_day", "LONGFORM_GENERATION_PER_DAY", default=1))
+        sources["longform_generation_per_day"] = "config"
+
     return {
         "channel_id": int(channel_id),
         "longform_publish_cap": longform_cap,
         "native_shorts_per_day": native_short_cap,
         "public_longform_per_day": longform_cap,
         "public_shorts_per_day": native_short_cap,
-        "same_channel_publish_gap_h": max(publish_gap, int(pacing.get("same_channel_publish_gap_h", 24))),
+        "base_longform_publish_cap": max(0, int(channel_cap or 0)),
+        "same_channel_publish_gap_h": effective_gap,
+        "sources": sources,
         "same_channel_upload_gap_h": max(upload_gap, int(pacing.get("same_channel_upload_gap_h", 6))),
         "publish_target_hour": target,
         "publish_window_spread_min": max(0, spread),
@@ -357,7 +445,8 @@ def resolve_channel_policy_values(channel_id: int, db=None, config: dict | None 
         "global_generation_gap_min": max(0, number("GLOBAL_GAP_MINUTES", default=30)),
         "delivery_state": state,
         "manual_override": bool(override),
-        "generation_per_day": max(0, number("longform_generation_per_day", "LONGFORM_GENERATION_PER_DAY", default=1)),
+        "generation_per_day": generation_per_day,
+        "longform_generation_per_day": generation_per_day,
         # ── Cupo de subidas privadas/día DERIVADO (regla dura, sep 2026) ──
         # Es el MÍNIMO necesario para cubrir el plan de públicos con una ventana
         # de calentando de MAX_WARMUP_HOURS: en régimen estable = públicos/día.

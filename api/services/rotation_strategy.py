@@ -197,11 +197,10 @@ def _phase_index(strategy: dict, channel_id: int, day: date) -> int | None:
 
 
 def _random_bonus_type(strategy: dict, channel_id: int, day: date) -> str:
-    """Deterministic, balanced long/short choice for ``random+1``.
+    """DEPRECATED (nov 2026): ``random+1`` ya no aporta bonus.
 
-    Each four-day block gets exactly two ``long`` and two ``short`` extras.  The
-    assignment inside the block is shuffled with a stable hash of the anchor and
-    the block, so replans, restarts and different processes agree.
+    Se conserva solo para lectura de estrategias antiguas y auditoría. El
+    reparto vigente es "un canal con +1 long por día" (fase ``largos+1``).
     """
     offset = _days_since_anchor(strategy, day)
     block = offset // 4
@@ -236,14 +235,20 @@ def phase_for(channel_id: int, db, day: date | str | None = None) -> dict | None
     if idx is None:
         return None
     phase = PHASES[idx]
-    bonus_type = None
-    if phase == "random+1":
-        bonus_type = _random_bonus_type(strategy, int(channel_id), target)
-    return {"phase": phase, "bonus_type": bonus_type}
+    # El bonus long/short aleatorio de `random+1` está retirado: la rotación
+    # solo concede +1 long al canal en `largos+1` (un canal por día).
+    return {"phase": phase, "bonus_type": None}
 
 
 def bonus_for(channel_id: int, db, day: date | str | None = None) -> dict:
     """Return additive long/short bonuses for a channel/day.
+
+    Modelo vigente (nov 2026): el programa base es 2 longs + 3 shorts por canal
+    y día, y la rotación aporta EXACTAMENTE +1 long al canal que está en
+    ``largos+1`` ese día. Cada día hay un único canal con 3 longs, así que en
+    un bloque de 4 días cada canal sube 3. Los shorts NO reciben bonus: los
+    fija el panel (3/día) y ``shorts+1``/``random+1`` quedan como fases del
+    ciclo sin efecto aditivo.
 
     The result is always safe to call: rotation disabled, missing strategy or a
     non-participating channel yields zeros.
@@ -254,18 +259,12 @@ def bonus_for(channel_id: int, db, day: date | str | None = None) -> dict:
         return empty
     phase = info["phase"]
     longs = 1 if phase == "largos+1" else 0
-    shorts = 1 if phase == "shorts+1" else 0
-    if phase == "random+1":
-        if info.get("bonus_type") == "long":
-            longs = 1
-        else:
-            shorts = 1
     return {
         "enabled": True,
         "phase": phase,
         "bonus_type": info.get("bonus_type"),
         "longs": longs,
-        "shorts": shorts,
+        "shorts": 0,
     }
 
 

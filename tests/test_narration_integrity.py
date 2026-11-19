@@ -191,6 +191,34 @@ def test_edge_timestamp_coverage_rejects_partial_stream():
     assert TTSEngine._timestamps_cover_text(text, partial)[0] is False
 
 
+def test_edge_timestamp_coverage_ignores_number_spelling():
+    """Regresión nov 2026: el texto limpio expande solo ALGUNOS números.
+
+    "1845" se enviaba como "mil ochocientos...", pero "19" se quedaba como
+    dígito. Al comparar, el lado esperado expandía los dos y el oído ninguno:
+    la cobertura caía a ~0.8% en TODOS los bloques y el TTS moría en bucle.
+    """
+    from pipeline.tts_engine import TTSEngine
+
+    clean_text = "El 19 de mayo de mil ochocientos cuarenta y cinco zarpó"
+    # Edge devuelve el dígito tal cual lo recibió.
+    words = [{"word": w} for w in clean_text.split()]
+    ok, coverage = TTSEngine._timestamps_cover_text(clean_text, words)
+    assert ok is True
+    assert coverage >= 0.99
+
+
+def test_edge_timestamp_coverage_detects_dropped_sentence():
+    from pipeline.tts_engine import TTSEngine
+
+    text = ("el barco zarpó de inglaterra con ciento veintinueve hombres "
+            "y nunca volvió a puerto")
+    words = [{"word": w} for w in text.split()]
+    dropped = [w for w in words if w["word"] not in
+               ("nunca", "volvió", "a", "puerto")]
+    assert TTSEngine._timestamps_cover_text(text, dropped)[0] is False
+
+
 def test_kokoro_rejects_silent_segment():
     import numpy as np
     from pipeline.kokoro_tts import KokoroTTSEngine
