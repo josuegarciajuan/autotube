@@ -214,3 +214,47 @@ def test_min_interval_expires_allows_channel(tmp_path):
 
     sel = ms.select_marathon_channel(db)
     assert sel is not None and sel[1] == 1
+
+
+def test_pick_free_marathon_channel_skips_busy_channels(monkeypatch):
+    """Un canal ocupado no bloquea el maratón: se prueba el siguiente.
+
+    Regresión nov 2026: con un render long-form de horas en el canal elegido,
+    `check_and_dispatch_marathon` devolvía None en cada tick y no arrancaba
+    ningún maratón.
+    """
+    sequence = [
+        ("canal4", 5, {"MARATHON_ENABLED": True}),
+        ("canal2", 3, {"MARATHON_ENABLED": True}),
+    ]
+
+    class _DB:
+        def get_active_job_for_channel(self, cid):
+            return {"id": 16863} if cid == 5 else None
+
+    monkeypatch.setattr(ms, "_eligible_channels", lambda db: list(sequence))
+    monkeypatch.setattr(ms, "select_marathon_channel",
+                        lambda db: sequence.pop(0) if sequence else None)
+    monkeypatch.setattr(ms, "_channel_in_marathon_cooldown", lambda *a, **k: False)
+
+    picked = ms._pick_free_marathon_channel(_DB())
+    assert picked is not None
+    assert picked[0] == "canal2"
+
+
+def test_pick_free_marathon_channel_none_when_all_busy(monkeypatch):
+    sequence = [
+        ("canal4", 5, {}),
+        ("canal2", 3, {}),
+    ]
+
+    class _DB:
+        def get_active_job_for_channel(self, cid):
+            return {"id": cid}
+
+    monkeypatch.setattr(ms, "_eligible_channels", lambda db: [("a", 5, {}), ("b", 3, {})])
+    monkeypatch.setattr(ms, "select_marathon_channel",
+                        lambda db: sequence.pop(0) if sequence else None)
+    monkeypatch.setattr(ms, "_channel_in_marathon_cooldown", lambda *a, **k: False)
+
+    assert ms._pick_free_marathon_channel(_DB()) is None
