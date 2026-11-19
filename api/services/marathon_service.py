@@ -324,6 +324,44 @@ def select_marathon_channel(db) -> tuple[str, int, dict] | None:
     return selected
 
 
+def _pick_free_marathon_channel(db) -> tuple[str, int, dict] | None:
+    """Siguiente canal de la rotación que esté libre AHORA.
+
+    Salta canales ocupados (job activo, running o queued) y en cooldown. Antes
+    `check_and_dispatch_marathon` tomaba una única elección y, si ese canal
+    estaba ocupado, el maratón se difería al tick siguiente; con un render de
+    horas el maratón nunca arrancaba (nov 2026).
+    """
+    tried: set[int] = set()
+    try:
+        max_attempts = max(1, len(_eligible_channels(db))) + 1
+    except Exception:
+        max_attempts = 5
+    for _attempt in range(max_attempts):
+        candidate = select_marathon_channel(db)
+        if candidate is None:
+            return None
+        cand_slug, cand_id, cand_cfg = candidate
+        if cand_id in tried:
+            return None
+        tried.add(cand_id)
+        if _channel_in_marathon_cooldown(db, cand_id, cand_cfg):
+            logger.debug("Marathon: channel %s in cooldown — next", cand_slug)
+            continue
+        try:
+            busy = db.get_active_job_for_channel(cand_id)
+        except Exception:
+            busy = None
+        if busy:
+            logger.info(
+                "Marathon: canal %s ocupado (job #%s) — probando el siguiente de "
+                "la rotación", cand_slug, (busy or {}).get("id"),
+            )
+            continue
+        return candidate
+    return None
+
+
 def check_and_dispatch_marathon(db) -> dict | None:
     """Main entry point: check backlog and enqueue a marathon if conditions are met.
 
@@ -384,18 +422,18 @@ def check_and_dispatch_marathon(db) -> dict | None:
         logger.debug("Marathon: already has a pending marathon job — skipping")
         return None
 
-    # 3. Select channel
-    selected = select_marathon_channel(db)
+    # 3. Elegir canal: round-robin con salto de canales OCUPADOS.
+    # Antes se tomaba UNA sola elección y, si ese canal tenía un job activo, el
+    # maratón se difería al siguiente tick (10 min). Con un render long-form de
+    # horas en el canal elegido, el maratón no arrancaba nunca (nov 2026: 5
+    # maratones seguidos diferidos por el mismo job). Ahora se prueba la
+    # rotación hasta encontrar un canal libre.
+    selected = _pick_free_marathon_channel(db)
     if selected is None:
+        logger.info("Marathon: deferred — ningún canal elegible libre ahora")
         return None
 
     slug, channel_id, cfg = selected
-
-    # 3b. v40: cooldown double-check (defensivo — select_marathon_channel ya
-    #     filtra, pero el record puede haberse creado entre medias).
-    if _channel_in_marathon_cooldown(db, channel_id, cfg):
-        logger.debug("Marathon: deferred — channel %s in cooldown", slug)
-        return None
 
     # 4. Build marathon config from channel config
     marathon_cfg = {
@@ -416,7 +454,7 @@ def check_and_dispatch_marathon(db) -> dict | None:
         "llm_max_empty_strikes": cfg.get("MARATHON_LLM_MAX_EMPTY_STRIKES", 20),
     }
 
-    # 5. Guard: don't create if channel already has an active job (running or queued)
+    # 5. Guard final (TOCTOU): el canal elegido no debe tener job activo.
     active = db.get_active_job_for_channel(channel_id)
     if active:
         logger.info("Marathon: deferred — channel %s has active job #%d", slug, active["id"])
