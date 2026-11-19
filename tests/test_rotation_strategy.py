@@ -103,12 +103,15 @@ def test_each_day_keeps_four_distinct_phases_and_cycles_every_four_days():
         assert seen == set(rs.PHASES)
 
 
-def test_random_plus_one_is_stable_and_balanced_over_a_block():
+def test_random_plus_one_no_longer_grants_a_bonus():
+    """`random+1` sigue en el ciclo por compatibilidad, pero ya no suma nada.
+
+    El reparto vigente es "un único canal con +1 long por día" (`largos+1`).
+    """
     anchor = date(2026, 10, 20)
     db = FakeDB()
     _prepare(db, anchor)
 
-    bonus_types = []
     for offset in range(4):
         day = anchor + timedelta(days=offset)
         random_channel = next(
@@ -118,10 +121,19 @@ def test_random_plus_one_is_stable_and_balanced_over_a_block():
         first = rs.bonus_for(random_channel, db, day)
         second = rs.bonus_for(random_channel, db, day)
         assert first == second
-        bonus_types.append(first["bonus_type"])
+        assert first["longs"] == 0
+        assert first["shorts"] == 0
 
-    assert bonus_types.count("long") == 2
-    assert bonus_types.count("short") == 2
+
+def test_exactly_one_channel_receives_the_long_bonus_each_day():
+    anchor = date(2026, 10, 20)
+    db = FakeDB()
+    _prepare(db, anchor)
+
+    for offset in range(4):
+        day = anchor + timedelta(days=offset)
+        bonuses = {cid: rs.bonus_for(cid, db, day)["longs"] for cid in (1, 2, 3, 4)}
+        assert sum(bonuses.values()) == 1, bonuses
 
 
 def test_day_assignment_is_persisted_idempotently():
@@ -161,7 +173,8 @@ def test_long_bonus_adds_exactly_one_public_long_and_upload_slot():
     assert policy["same_channel_publish_gap_h"] == 6
 
 
-def test_short_bonus_adds_exactly_one_native_short():
+def test_shorts_never_receive_a_rotation_bonus():
+    """Los shorts son fijos por panel (3/día); la rotación solo mueve longs."""
     anchor = date(2026, 10, 20)
     db = FakeDB(
         state={"pacing_profile": "normal"},
@@ -175,10 +188,10 @@ def test_short_bonus_adds_exactly_one_native_short():
 
     policy = resolve_channel_policy_values(1, db=db, day=anchor)
     assert policy["longform_publish_cap"] == 2
-    assert policy["native_shorts_per_day"] == 4
-    assert policy["public_shorts_per_day"] == 4
+    assert policy["native_shorts_per_day"] == 3
+    assert policy["public_shorts_per_day"] == 3
     assert policy["rotation_phase"] == "shorts+1"
-    assert policy["rotation_extra_shorts"] == 1
+    assert policy["rotation_extra_shorts"] == 0
 
 
 def test_normal_phase_keeps_program_and_disabled_rotation_is_a_noop():
@@ -227,7 +240,7 @@ def test_base_resolver_can_exclude_rotation_for_ramps_and_config_writes():
     assert base["longform_publish_cap"] == 2
     assert base["native_shorts_per_day"] == 3
     assert base["rotation_phase"] is None
-    assert effective["native_shorts_per_day"] == 4
+    assert effective["native_shorts_per_day"] == 3
 
 
 def test_non_participant_channel_never_receives_a_bonus():
@@ -301,9 +314,11 @@ def test_rotation_never_reduces_anti_spam_gaps_or_resurrects_zero():
     invalidate_policy_caches()
 
     policy = resolve_channel_policy_values(1, db=db, day=anchor)
-    # Strike base 1 + rotation 1 = 2; gaps remain the strict strike values.
+    # Strike base 1 + rotation 1 = 2. Con 2 públicos/día el gap del perfil
+    # (24h en strike) era imposible de cumplir: se deriva del cap (24h/2 = 12h)
+    # para que el plan quepa en el día. El gap de subida NO se toca.
     assert policy["longform_publish_cap"] == 2
-    assert policy["same_channel_publish_gap_h"] == 24
+    assert policy["same_channel_publish_gap_h"] == 12
     assert policy["same_channel_upload_gap_h"] == 6
 
 
@@ -340,13 +355,13 @@ def _set_phase_for_today(db, phase: str):
     invalidate_policy_caches()
 
 
-def test_cleanup_keeps_the_rotation_extra_and_trims_it_when_phase_rotates_out(tmp_path):
+def test_cleanup_trims_shorts_to_the_panel_objective(tmp_path):
     db = _real_db(tmp_path)
     today = datetime.now(MADRID).date().isoformat()
     start_utc = madrid_day_range(today)[0]
 
     with db._connect() as conn:
-        for idx in range(4):
+        for idx in range(5):
             conn.execute(
                 """INSERT INTO shorts_planned_slots
                    (channel_id, date_key, scheduled_at, short_type, status)
@@ -355,22 +370,11 @@ def test_cleanup_keeps_the_rotation_extra_and_trims_it_when_phase_rotates_out(tm
             )
         conn.commit()
 
+    # La rotación ya NO añade shorts: el objetivo es siempre el del panel (3).
     _set_phase_for_today(db, "shorts+1")
     from api.services.shorts_scheduler import cleanup_excessive_shorts_slots
     kept = cleanup_excessive_shorts_slots(db)
-    assert kept["cancelled_native"] == 0
-    with db._connect() as conn:
-        active = conn.execute(
-            "SELECT COUNT(*) FROM shorts_planned_slots "
-            "WHERE channel_id=1 AND date_key=? AND status='pending'",
-            (today,),
-        ).fetchone()[0]
-    assert active == 4
-
-    # Al rotar fuera de shorts+1 el objetivo vuelve a 3 y el sobrante se corta.
-    _set_phase_for_today(db, "normal")
-    trimmed = cleanup_excessive_shorts_slots(db)
-    assert trimmed["cancelled_native"] == 1
+    assert kept["cancelled_native"] == 2
     with db._connect() as conn:
         active = conn.execute(
             "SELECT COUNT(*) FROM shorts_planned_slots "

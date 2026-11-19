@@ -675,6 +675,17 @@ def _resolve_generation_per_day(ch: dict, date_str: str, db=None) -> int:
     raw = ch.get("longform_generation_per_day")
     if raw is None:
         raw = ch.get("LONGFORM_GENERATION_PER_DAY")
+    # El override del panel es la única autoridad de cadencia (nov 2026).
+    if db is not None:
+        try:
+            from api.services.channel_policy import resolve_channel_policy_values
+            _ch_id = int(ch.get("channel_id", 0) or 0)
+            if _ch_id:
+                _policy = resolve_channel_policy_values(_ch_id, db=db, include_rotation=False)
+                if _policy.get("sources", {}).get("longform_generation_per_day") == "override":
+                    raw = _policy.get("generation_per_day")
+        except Exception:
+            pass
     if raw is not None and str(raw).strip() not in ("", "none", "None"):
         try:
             base = max(0, int(raw))
@@ -725,6 +736,13 @@ def _with_awaiting_upload_buffer(ch: dict, base: int, db) -> int:
         ch_id = int(ch.get("channel_id", 0) or 0)
         if not ch_id:
             return base
+        # Modo drenaje: el colchón es justo lo contrario de lo que hace falta.
+        try:
+            from api.services.longform_drain import is_channel_in_drain
+            if is_channel_in_drain(ch_id, db=db):
+                return base
+        except Exception:
+            pass
         with db._connect() as conn:
             awaiting = int(conn.execute(
                 "SELECT COUNT(*) FROM videos WHERE channel_id=? AND status='awaiting_upload'",
@@ -3730,7 +3748,30 @@ def process_planned_slots(db=None, loop=None) -> dict | None:
         candidates = db.get_priority_slot_candidates(max_future_hours=36, limit=20)
     if not candidates:
         return None
-    
+
+    # ── 2.0 Modo drenaje de long-forms (nov 2026) ──────────────────
+    # Un canal con cola no genera más long-forms NORMALES: el hueco queda libre
+    # para los maratones y la cola se vacía. No afecta a subidas ni shorts.
+    try:
+        from api.services.longform_drain import suppressed_channel_ids
+        draining = suppressed_channel_ids(db)
+        if draining:
+            before = len(candidates)
+            candidates = [
+                c for c in candidates
+                if int(c.get("channel_id") or 0) not in draining
+            ]
+            if len(candidates) != before:
+                logger.info(
+                    "Planned slot deferred: %d canal(es) en drenaje de long-forms "
+                    "(%d candidato(s) filtrados)",
+                    len(draining), before - len(candidates),
+                )
+            if not candidates:
+                return None
+    except Exception as exc:  # noqa: BLE001 — el drenaje nunca rompe el plan
+        logger.warning("Long drain filter skipped: %s", exc)
+
     # Score each candidate and sort by priority (highest first)
     for c in candidates:
         c["_priority_score"] = _score_priority_slot(c, db, today_str)

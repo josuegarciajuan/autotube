@@ -40,16 +40,62 @@ class SafeFullReplanApply(BaseModel):
     confirmation_token: str
 
 
+class LongDrainUpdate(BaseModel):
+    mode: Optional[str] = None  # auto | on | off
+
+
+# ── Modo drenaje de long-forms (nov 2026) ─────────────────────
+
+@router.get("/long-drain")
+def get_long_drain():
+    """Estado del drenaje de long-forms por canal (cola y si genera o no)."""
+    from api.services.longform_drain import status
+    return status(get_db())
+
+
+@router.put("/long-drain")
+def set_long_drain(data: LongDrainUpdate):
+    """Cambia el modo: ``auto`` (histéresis), ``on`` (forzar) u ``off``."""
+    from api.services.longform_drain import set_mode, status
+    db = get_db()
+    if data.mode is not None:
+        try:
+            set_mode(db, data.mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    return status(db)
+
+
 # ── Config ────────────────────────────────────────────────────
 
 @router.get("/config")
 def get_planning_config():
-    """Get planning configuration for all active channels."""
+    """Get planning configuration for all active channels.
+
+    Incluye, además de los campos de planificación, los valores EFECTIVOS que
+    aplica el motor y su fuente (``effective_policy``), para que el panel no
+    tenga que adivinar cuál de las copias manda.
+    """
     db = get_db()
     channels = db.get_channels(active_only=True)
     result = []
     for ch in channels:
         cfg = db.get_channel_planning_config(ch["id"])
+        try:
+            from api.services.channel_policy import resolve_channel_policy_values
+            policy = resolve_channel_policy_values(ch["id"], db=db)
+            cfg["effective_policy"] = {
+                "public_videos_per_day": policy["public_longform_per_day"],
+                "base_public_videos_per_day": policy.get("base_longform_publish_cap"),
+                "native_shorts_per_day": policy["public_shorts_per_day"],
+                "longform_generation_per_day": policy.get("generation_per_day"),
+                "same_channel_publish_gap_h": policy.get("same_channel_publish_gap_h"),
+                "rotation_extra_longs": policy.get("rotation_extra_longs", 0),
+                "rotation_phase": policy.get("rotation_phase"),
+                "sources": policy.get("sources", {}),
+            }
+        except Exception:
+            cfg["effective_policy"] = None
         result.append(cfg)
     return result
 
@@ -91,8 +137,13 @@ def update_planning_config(channel_id: int, data: PlanningConfigUpdate):
     try:
         from api.services.channel_policy import apply_publish_override
         from api.services.planning_service import request_planning_replan
-        if data.public_videos_per_day is not None:
-            apply_publish_override(channel_id, db, longs_per_day=data.public_videos_per_day)
+        if data.public_videos_per_day is not None or data.longform_generation_per_day is not None:
+            # El override es la ÚNICA autoridad (config_json queda como espejo).
+            apply_publish_override(
+                channel_id, db,
+                longs_per_day=data.public_videos_per_day,
+                generation_per_day=data.longform_generation_per_day,
+            )
         else:
             request_planning_replan(db, channel_id, reason="planning_config_changed")
     except Exception:

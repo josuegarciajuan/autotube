@@ -47,6 +47,8 @@ def _db(tmp_path):
             conn.execute("ALTER TABLE videos ADD COLUMN status TEXT")
         if "is_marathon" not in cols:
             conn.execute("ALTER TABLE videos ADD COLUMN is_marathon INTEGER DEFAULT 0")
+        if "channel_id" not in cols:
+            conn.execute("ALTER TABLE videos ADD COLUMN channel_id INTEGER")
         conn.commit()
     return ExtendedDatabase(str(path))
 
@@ -57,8 +59,27 @@ def test_backlog_threshold_default_is_strike_4(tmp_path):
 
 
 def test_default_min_interval_is_36h():
-    """El suelo duro por canal baja a 36h para acelerar el drenaje de cola."""
+    """Fuera del drenaje el suelo duro por canal sigue en 36h."""
     assert ms._marathon_min_interval_hours({}) == 36
+
+
+def test_min_interval_drops_to_12h_while_longform_drain_is_active(tmp_path):
+    """Con drenaje activo el suelo baja a 12h para encadenar maratones."""
+    db = _db(tmp_path)
+    db.set_system_state("long_drain_mode", "on")
+    # Sin canales con cola el modo "on" no suprime nada; usamos una cola real.
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO channels (id, name, slug, config_json, active) "
+            "VALUES (1,'Uno','canal2','{}',1)"
+        )
+        for idx in range(3):
+            conn.execute(
+                "INSERT INTO videos (channel_id, canal, video_path, status, is_marathon) "
+                "VALUES (1,'canal2','', 'awaiting_upload',0)"
+            )
+        conn.commit()
+    assert ms._marathon_min_interval_hours({}, db) == 12
 
 
 def test_backlog_threshold_is_conservative_across_profiles(tmp_path):
@@ -115,14 +136,14 @@ def test_backlog_deep_counts_only_eligible_channels(tmp_path):
     assert ms.marathon_backlog_deep(db) is True
 
 
-def test_channel_configs_enable_marathons_only_for_approved_channels(monkeypatch):
+def test_channel_configs_enable_marathons_for_all_production_channels(monkeypatch):
     from config import config_bridge
 
     monkeypatch.setattr(config_bridge, "_load_db_config", lambda slug: None)
     config_bridge._config_cache.clear()
 
     assert config_bridge.get_channel_config("canal2", force_reload=True).MARATHON_ENABLED is True
-    assert config_bridge.get_channel_config("canal3", force_reload=True).MARATHON_ENABLED is False
+    assert config_bridge.get_channel_config("canal3", force_reload=True).MARATHON_ENABLED is True
     assert config_bridge.get_channel_config("canal4", force_reload=True).MARATHON_ENABLED is True
     assert config_bridge.get_channel_config("canal5", force_reload=True).MARATHON_ENABLED is True
 

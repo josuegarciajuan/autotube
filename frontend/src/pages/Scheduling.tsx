@@ -448,7 +448,14 @@ function PlanningSection() {
         const publicTarget = Number(c.public_videos_per_day ?? c.videos_per_day ?? 0)
         const shortTarget = Number(sc.shorts_native_per_day ?? 3)
         const genDay = Number(c.longform_generation_per_day ?? c.videos_per_day ?? 0)
-        const effPub = Number(p.longform_publish_cap ?? 0)
+        // Valores EFECTIVOS resueltos por el motor + su fuente (fuente única:
+        // override del panel). El panel dejaba de reflejar lo real cuando
+        // config_json y override_json se desincronizaban.
+        const eff = c.effective_policy || null
+        const effPub = Number(eff?.public_videos_per_day ?? p.longform_publish_cap ?? 0)
+        const basePub = Number(eff?.base_public_videos_per_day ?? effPub)
+        const rotationExtra = Number(eff?.rotation_extra_longs ?? 0)
+        const pubSource = String(eff?.sources?.public_videos_per_day ?? (p.manual_override ? 'override' : 'profile'))
         // Vídeos long-form/día que materializa el canal (objetivo de generación
         // acotado por el techo/override efectivo). Es el máximo real de virales.
         let dayLongs = genDay > 0 ? genDay : (publicTarget > 0 ? publicTarget : (effPub || 0))
@@ -471,6 +478,9 @@ function PlanningSection() {
           delivery_state: p.delivery_state || pacing?.active_profile || 'strike',
           manual_override: !!p.manual_override,
           pub_effective: effPub,
+          pub_base: basePub,
+          rotation_extra_longs: rotationExtra,
+          pub_source: pubSource,
           short_effective: Number(p.native_shorts_per_day ?? 0),
           profile_long_cap: Number(p.profile_longform_cap ?? 0),
           profile_short_cap: Number(p.profile_short_cap ?? 0),
@@ -550,9 +560,12 @@ function PlanningSection() {
                     title="Publicaciones/día objetivo (si supera el techo, activa override)" />
                 </div>
                 <p className="text-[10px] text-gray-500">
+                  Efectivo hoy: <strong className="text-gray-200">{r.pub_effective}/día</strong>
+                  {r.rotation_extra_longs > 0 && <> (base {r.pub_base} + {r.rotation_extra_longs} rotación)</>}
+                  {' '}· fuente: <strong className="text-gray-400">{r.pub_source}</strong>.
                   {isOverride
-                    ? <>Override: se publican <strong className="text-amber-300">{r.pub_effective}/día</strong> (objetivo autoritativo).</>
-                    : <>Techo del perfil <strong>{r.delivery_state}</strong>: <strong className="text-gray-300">{r.profile_long_cap}/día</strong>. Actual: <strong className="text-gray-300">{r.pub_effective}/día</strong></>}
+                    ? <> Override autoritativo.</>
+                    : <> Perfil <strong>{r.delivery_state}</strong> (techo {r.profile_long_cap}/día).</>}
                 </p>
                 {/* Generación y cap subida */}
                 <div className="grid grid-cols-2 gap-2">

@@ -13737,3 +13737,115 @@ def _migrate_v72(conn, logger):
 
     conn.commit()
     logger.info("Migration v72: P01 scene identity + selection provenance ready")
+
+    # ── Migration v75: fuente única de cadencia (nov 2026) ──────────
+    # Los caps de publicación vivían en config_json (espejo del panel), en
+    # system_state["channel_delivery_policy_N"] (política explícita legacy) y
+    # en channel_delivery_state.override_json (lo que leía el motor). El panel
+    # escribía en el primero y el motor leía el tercero → valores descuadrados.
+    # Se consolida en override_json y se fijan los objetivos del operador
+    # (2 long-forms y 3 shorts por canal y día).
+    try:
+        _done = conn.execute(
+            "SELECT value FROM system_state WHERE key='migration_v75_cadence_done'"
+        ).fetchone()
+        if _done and str(_done[0]) == "1":
+            logger.debug("Migration v75: ya aplicada")
+            raise StopIteration
+        TARGET_LONGS = int(os.getenv("MIGRATE_V75_LONGS_PER_DAY", "2") or 2)
+        TARGET_SHORTS = int(os.getenv("MIGRATE_V75_SHORTS_PER_DAY", "3") or 3)
+        # Canales de producción a los que se les fija el objetivo del operador.
+        PRODUCTION_SLUGS = {"canal2", "canal3", "canal4", "canal5"}
+        channels = conn.execute(
+            "SELECT id, slug, config_json FROM channels WHERE COALESCE(active,1)=1"
+        ).fetchall()
+        for ch in channels:
+            if (ch["slug"] or "") == "test":
+                continue
+            try:
+                cfg = json.loads(ch["config_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                cfg = {}
+            row = conn.execute(
+                "SELECT override_json FROM channel_delivery_state WHERE channel_id=?",
+                (ch["id"],),
+            ).fetchone()
+            try:
+                override = json.loads((row["override_json"] if row else None) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                override = {}
+            if not isinstance(override, dict):
+                override = {}
+
+            legacy_policy = {}
+            raw_policy = conn.execute(
+                "SELECT value FROM system_state WHERE key=?",
+                (f"channel_delivery_policy_{ch['id']}",),
+            ).fetchone()
+            if raw_policy and raw_policy["value"]:
+                try:
+                    legacy_policy = json.loads(raw_policy["value"]) or {}
+                except (json.JSONDecodeError, TypeError):
+                    legacy_policy = {}
+
+            def _pick(key, *fallbacks, default=None):
+                for source in (override, legacy_policy, cfg):
+                    if isinstance(source, dict) and source.get(key) not in (None, ""):
+                        try:
+                            return max(0, int(float(source[key])))
+                        except (TypeError, ValueError):
+                            continue
+                for key_fb in fallbacks:
+                    for source in (override, legacy_policy, cfg):
+                        if isinstance(source, dict) and source.get(key_fb) not in (None, ""):
+                            try:
+                                return max(0, int(float(source[key_fb])))
+                            except (TypeError, ValueError):
+                                continue
+                return default
+
+            # Objetivo del operador (nov 2026): 2 longs / 3 shorts en TODOS los
+            # canales de producción, aunque tuvieran un override anterior más
+            # conservador (p.ej. canal2 en 1/día). Es una migración de una sola
+            # pasada: el marcador evita pisar cambios posteriores del panel.
+            if (ch["slug"] or "") in PRODUCTION_SLUGS:
+                override["public_videos_per_day"] = TARGET_LONGS
+                override["native_shorts_per_day"] = TARGET_SHORTS
+            else:
+                if "public_videos_per_day" not in override and "longs_per_day" not in override:
+                    override["public_videos_per_day"] = TARGET_LONGS
+                if "native_shorts_per_day" not in override:
+                    override["native_shorts_per_day"] = TARGET_SHORTS
+            override.pop("longs_per_day", None)
+
+            gen = _pick("longform_generation_per_day")
+            if gen is not None and "longform_generation_per_day" not in override:
+                override["longform_generation_per_day"] = gen
+
+            conn.execute(
+                "INSERT INTO channel_delivery_state (channel_id, state, override_json) "
+                "VALUES (?, 'normal', ?) "
+                "ON CONFLICT(channel_id) DO UPDATE SET override_json=excluded.override_json",
+                (ch["id"], json.dumps(override, ensure_ascii=False)),
+            )
+
+            # Maratones: canal3 (slug 'canal3') se habilita para poder drenar la
+            # cola con maratones durante el modo drenaje. La DB manda sobre el .py.
+            if (ch["slug"] or "") in ("canal3", "canal4", "canal5"):
+                cfg = dict(cfg or {})
+                cfg["MARATHON_ENABLED"] = True
+                conn.execute(
+                    "UPDATE channels SET config_json=? WHERE id=?",
+                    (json.dumps(cfg, ensure_ascii=False), ch["id"]),
+                )
+        conn.execute(
+            "INSERT INTO system_state (key, value) VALUES ('migration_v75_cadence_done','1') "
+            "ON CONFLICT(key) DO UPDATE SET value='1'"
+        )
+        conn.commit()
+        logger.info("Migration v75: cadencia unificada en override_json (2 longs / 3 shorts)")
+    except StopIteration:
+        pass
+    except Exception as exc:  # noqa: BLE001 — no bloquear el arranque
+        logger.warning("Migration v75 cadencia unificada: %s", exc)
+

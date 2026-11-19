@@ -168,3 +168,30 @@ def test_strike_state_separates_history_from_active_block():
     db = FakeDB({"shorts_spam_strikes_13": "4", "shorts_spam_blocked_until_13": "900"})
     state = get_channel_strike_state(13, db=db, now=1000)
     assert state == {"historical_strikes": 4, "blocked_until": 900.0, "strike_active": False}
+
+
+def test_override_json_es_la_autoridad_unica_sobre_config_json():
+    """El panel escribe en override_json; config_json no debe ganarle.
+
+    Antes el panel escribía `config_json.public_videos_per_day` y el motor leía
+    `override_json`: cambiar el valor en el panel no cambiaba lo que se
+    publicaba (nov 2026). El override manda y la fuente se reporta.
+    """
+    db = FakeDB({
+        # Espejo del panel desincronizado (valor viejo).
+        "config_3": {"public_videos_per_day": 1},
+        "channel_delivery_override_3": '{"public_videos_per_day": 2}',
+    })
+    policy = resolve_channel_policy(3, db=db)
+    assert policy["longform_publish_cap"] == 2
+    assert policy["sources"]["public_videos_per_day"] == "override.public_videos_per_day"
+
+
+def test_generation_per_day_sale_del_override_si_existe():
+    db = FakeDB({
+        "config_3": {"longform_generation_per_day": 1},
+        "channel_delivery_override_3": '{"longform_generation_per_day": 2}',
+    })
+    policy = resolve_channel_policy(3, db=db)
+    assert policy["generation_per_day"] == 2
+    assert policy["sources"]["longform_generation_per_day"] == "override"

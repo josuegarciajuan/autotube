@@ -55,23 +55,40 @@ def _marathon_cooldown_hours(cfg: dict) -> float:
         return max(0.0, float(_DEFAULT_COOLDOWN_H))
 
 
-def _marathon_min_interval_hours(cfg: dict) -> float:
+def _marathon_min_interval_hours(cfg: dict, db=None) -> float:
     """Suelo duro de separación entre maratones del mismo canal (horas).
 
     Se lee de ``MARATHON_MIN_CHANNEL_INTERVAL_HOURS`` del config_json con fallback
     al default (36h). ``0`` es válido (= sin suelo) para tests/override manual.
+
+    Durante el MODO DRENAJE de long-forms el suelo baja a
+    ``MARATHON_DRAIN_MIN_INTERVAL_HOURS`` (12h): el objetivo operativo es vaciar
+    la cola generando maratones (que tardan horas), sin subir la cadencia de
+    publicación normal. Fuera del drenaje se mantiene el suelo antiban de 36h.
     """
     try:
-        from config.defaults import MARATHON_MIN_CHANNEL_INTERVAL_HOURS as _DEFAULT_MIN_H
+        from config.defaults import (
+            MARATHON_DRAIN_MIN_INTERVAL_HOURS as _DRAIN_MIN_H,
+            MARATHON_MIN_CHANNEL_INTERVAL_HOURS as _DEFAULT_MIN_H,
+        )
     except ImportError:
         _DEFAULT_MIN_H = 36
+        _DRAIN_MIN_H = 12
+    default_h = float(_DEFAULT_MIN_H)
+    if db is not None:
+        try:
+            from api.services.longform_drain import suppressed_channel_ids
+            if suppressed_channel_ids(db):
+                default_h = float(_DRAIN_MIN_H)
+        except Exception:
+            pass
     try:
-        raw = cfg.get("MARATHON_MIN_CHANNEL_INTERVAL_HOURS", _DEFAULT_MIN_H)
+        raw = cfg.get("MARATHON_MIN_CHANNEL_INTERVAL_HOURS", default_h)
         if raw is None or str(raw).strip() == "":
-            raw = _DEFAULT_MIN_H
+            raw = default_h
         return max(0.0, float(raw))
     except (TypeError, ValueError):
-        return max(0.0, float(_DEFAULT_MIN_H))
+        return max(0.0, default_h)
 
 
 def _channel_in_marathon_cooldown(db, channel_id: int, cfg: dict, now: datetime | None = None) -> bool:
@@ -85,7 +102,7 @@ def _channel_in_marathon_cooldown(db, channel_id: int, cfg: dict, now: datetime 
     try:
         cooldown_h = max(
             _marathon_cooldown_hours(cfg),
-            _marathon_min_interval_hours(cfg),
+            _marathon_min_interval_hours(cfg, db),
         )
         if cooldown_h <= 0:
             return False
