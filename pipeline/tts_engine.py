@@ -477,23 +477,37 @@ class TTSEngine:
                     logger.warning("    seg %d produced no audio — skipping", si)
                     continue
 
-                # Save to temp file
+                # Save to temp file. El ``finally`` garantiza que no queda basura
+                # en /tmp si pydub falla al decodificar un bloque (antes el
+                # NamedTemporaryFile se quedaba huérfano en cada fallo de TTS).
                 tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
-                tmp.write(b"".join(audio_data))
-                tmp.close()
+                tmp_name = tmp.name
+                try:
+                    tmp.write(b"".join(audio_data))
+                    tmp.close()
 
-                # Measure actual segment audio duration with pydub.
-                # WordBoundary timestamps from edge-tts exclude trailing silence
-                # and MP3 encoder padding (~1s per block). Using actual pydub
-                # duration prevents cumulative desync in marathons with 90+ blocks.
-                block_seg = AudioSegment.from_mp3(tmp.name)
+                    # Measure actual segment audio duration with pydub.
+                    # WordBoundary timestamps from edge-tts exclude trailing silence
+                    # and MP3 encoder padding (~1s per block). Using actual pydub
+                    # duration prevents cumulative desync in marathons with 90+ blocks.
+                    block_seg = AudioSegment.from_mp3(tmp_name)
+                finally:
+                    try:
+                        if not tmp.closed:
+                            tmp.close()
+                    except Exception:
+                        pass
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+
                 # edge-tts appends ~1s of silence/encoder padding per segment.
                 # Keep it out of the timeline so inter-block pauses are only the
                 # configured expressive pause (and the body matches narration).
                 block_seg = trim_trailing_silence(block_seg)
                 actual_dur_ms = len(block_seg)
                 temp_segments.append(block_seg)
-                os.unlink(tmp.name)  # loaded into memory, temp file no longer needed
 
                 # Adjust timestamps with cumulative offset
                 for ts in word_ts:

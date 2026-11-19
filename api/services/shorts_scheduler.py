@@ -2999,6 +2999,20 @@ def _fill_native_short_queue(db=None, loop=None) -> dict | None:
             "short_type": "native", "fill": True}
 
 
+def _resolve_shorts_coverage_dry(db, channel_id: int, slug: str, reason: str) -> None:
+    """Resuelve el aviso `shorts_coverage_dry` del canal cuando ya hay cobertura.
+
+    Antes la alerta se creaba pero nunca se cerraba: quedaba abierta días aunque
+    el canal volviera a tener shorts (nov 2026).
+    """
+    try:
+        n = db.resolve_alerts(alert_type="shorts_coverage_dry", channel_id=channel_id)
+        if n:
+            logger.info("[%s] shorts_coverage_dry resuelta (%s)", slug, reason)
+    except Exception as exc:
+        logger.debug("[%s] shorts coverage resolve skip: %s", slug, exc)
+
+
 def check_shorts_daily_coverage(db=None) -> dict:
     """Audita la cobertura diaria de shorts por canal (ago 2026).
 
@@ -3071,6 +3085,8 @@ def check_shorts_daily_coverage(db=None) -> dict:
             continue
 
         if pub > 0:
+            # Cobertura cumplida: cualquier aviso de "canal seco" previo ya no aplica.
+            _resolve_shorts_coverage_dry(db, ch_id, slug, "publicado hoy")
             continue  # cobertura cumplida
 
         if q > 0 or st > 0:
@@ -3079,6 +3095,7 @@ def check_shorts_daily_coverage(db=None) -> dict:
                 "[%s] Shorts coverage: 0 hoy, pero %d en cola + %d slots — ok (topes)",
                 slug, q, st,
             )
+            _resolve_shorts_coverage_dry(db, ch_id, slug, "contenido en cola/planificado")
             continue
 
         # Canal libre sin short publicado hoy y SIN nada en cola → cobertura seca.

@@ -36,6 +36,31 @@ def _get(cfg: Any, key: str, default=None):
     return getattr(cfg, key, default)
 
 
+def _edge_rate_base(canal_config: Any) -> float | None:
+    """Porcentaje base de edge-tts (``-12%``) si el canal usa edge-tts.
+
+    Devuelve ``None`` cuando el motor es Kokoro o el rate es un multiplicador:
+    ahí la semántica es distinta (``0.8`` ya es el factor de velocidad) y
+    aplicarlo dos veces acortaría los vídeos.
+    """
+    engine = str(_get(canal_config, "TTS_ENGINE", "") or "").lower()
+    if engine not in ("edgetts", "edge-tts", "edge"):
+        return None
+    tts = _get(canal_config, "TTS_STRATEGY", None)
+    rate = tts.get("rate_base") if isinstance(tts, dict) else None
+    if rate is None:
+        rate = _get(canal_config, "VOICE_RATE", None)
+    if not isinstance(rate, str):
+        return None
+    rate_str = rate.strip().lower()
+    if rate_str in ("", "default", "0%", "+0%"):
+        return None
+    try:
+        return float(rate_str.replace("%", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+
 def voice_speed_factor(canal_config: Any) -> float:
     """Return the speed multiplier for the channel's configured voice.
 
@@ -59,7 +84,16 @@ def voice_speed_factor(canal_config: Any) -> float:
                 if speeds:
                     avg_speed = sum(speeds) / len(speeds)
                     if avg_speed > 0:
-                        return 1.0 / avg_speed
+                        factor = 1.0 / avg_speed
+                        # edge-tts: el `rate_base` del canal (-12%, "+5%"…) se
+                        # suma ENCIMA de los perfiles de prosodia. Ignorarlo
+                        # predecía 161 wpm en canal5 cuando el real medido es
+                        # ~148 → guiones ~10% más largos que el objetivo
+                        # (origen de la deriva de duración, nov 2026).
+                        base = _edge_rate_base(canal_config)
+                        if base is not None:
+                            factor *= 1.0 + base / 100.0
+                        return factor
             except Exception:
                 pass  # fall back to the legacy rate_base path
 

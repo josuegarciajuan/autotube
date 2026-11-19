@@ -1368,8 +1368,18 @@ def _auto_retry_if_transient(job_id: int, video_id: int):
         "timeout", "memory guard", "broken pipe", "brokenpipe",
         "orphaned: process lost", "memory", "abortado: memoria",
         "dist_repair_exhausted", "local_fallback_deferred",
+        # TTS de edge-tts: un bloque sin WordBoundary coherente o un fallo de
+        # red puntual se resuelve al reintentar (nov 2026: 71 vídeos quedaron
+        # muertos en fase tts sin que nadie los reintentase).
+        "tts word timestamps do not cover",
+        "fallo la generacion de voz",
+        "tts segment failed",
     ]
-    is_transient = any(p in error_msg for p in TRANSIENT_PATTERNS)
+    # Un TTS sin nodos/certificado sanos no se arregla reintentando el mismo job.
+    TTS_INFRA_PATTERNS = ["no_certified_node", "sin nodos sanos"]
+    is_transient = any(p in error_msg for p in TRANSIENT_PATTERNS) and not any(
+        p in error_msg for p in TTS_INFRA_PATTERNS
+    )
     
     if not is_transient:
         return  # permanent failure — don't retry

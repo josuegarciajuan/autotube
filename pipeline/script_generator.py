@@ -2313,7 +2313,7 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
 
             total_words = sum(len(b.get("texto", "").split()) for b in all_bloques)
 
-            if total_words >= palabras_objetivo * 0.98:
+            if total_words >= palabras_objetivo * 0.99:
                 logger.info(
                     "generate_v2: target reached at batch %d (%d words ≥ %d)",
                     batch_num + 1, total_words, int(palabras_objetivo * 0.98),
@@ -2333,9 +2333,11 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
             else:
                 source_text = content_text[:window_size]
 
-            # Calculate word guidance for this batch
-            remaining = max(100, palabras_objetivo - total_words)
-            word_guidance = min(400, max(100, int(remaining * 0.5)))
+            # Calculate word guidance for this batch. El suelo era 100 palabras:
+            # con 20 palabras pendientes se pedía un lote de 100 → cada vídeo
+            # se pasaba ~3-7% del objetivo (deriva de duración, nov 2026).
+            remaining = max(40, palabras_objetivo - total_words)
+            word_guidance = min(400, max(40, int(remaining * 0.5)))
             context = all_bloques if all_bloques else None
 
             try:

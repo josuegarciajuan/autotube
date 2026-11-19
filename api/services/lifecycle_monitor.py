@@ -128,7 +128,7 @@ WARNING_ALERT_RETENTION_TYPES = (
 # Los diagnósticos agregados `error_<módulo>` se emiten por cada ERROR de log y
 # no tienen condición reevaluable. Red de seguridad: se cierran pasados N días
 # aunque sigan ocurriendo; si el problema persiste, se re-crean (cooldown 24h).
-ERROR_ALERT_RETENTION_DAYS = 7
+ERROR_ALERT_RETENTION_DAYS = int(os.getenv("ERROR_ALERT_RETENTION_DAYS", "3"))
 
 # ── UTC timestamp helper ──────────────────────────────────────
 def _utcnow():
@@ -611,7 +611,13 @@ def _auto_resolve_stale_warnings(db) -> int:
 
 
 def _auto_resolve_stale_error_alerts(db) -> int:
-    """Cierra diagnósticos de observabilidad ``error_*`` antiguos (red de seguridad)."""
+    """Cierra diagnósticos de observabilidad ``error_*`` sin recurrencia.
+
+    Ventana medida desde la ÚLTIMA ocurrencia (``metadata.last_seen`` que
+    escribe ``_ErrorAlertSink``), no desde la creación: así una alerta que
+    sigue disparando no se cierra a los 3 días, y una que dejó de ocurrir se
+    cierra sola sin esperar la retención larga (antes 7 días fijos).
+    """
     resolved = 0
     try:
         with db._connect() as conn:
@@ -619,10 +625,12 @@ def _auto_resolve_stale_error_alerts(db) -> int:
                 """UPDATE pipeline_alerts
                    SET resolved = 1, resolved_at = datetime('now'), acknowledged = 1,
                        message = COALESCE(message, '') ||
-                         ' [Auto-resuelto: retención de diagnósticos error_*]'
+                         ' [Auto-resuelto: sin recurrencia de error_*]'
                    WHERE resolved = 0
-                     AND alert_type LIKE 'error_%'
-                     AND created_at < datetime('now', ?)""",
+                     AND alert_type LIKE 'error\\_%' ESCAPE '\\'
+                     AND datetime(COALESCE(
+                           json_extract(metadata_json, '$.last_seen'),
+                           created_at)) < datetime('now', ?)""",
                 (f"-{ERROR_ALERT_RETENTION_DAYS} days",),
             )
             resolved = cur.rowcount
@@ -1300,14 +1308,54 @@ def _check_publish_delayed(db) -> int:
     return created
 
 
+def _ab_testing_enabled(db) -> bool:
+    """True si el A/B testing está activo (global o por canal).
+
+    Cuando está apagado no hay worker que ejecute el second check: alertar de
+    tests "stuck" es una falsa alarma (pasó en nov 2026 con ENABLE_AB_TESTING=false).
+    """
+    try:
+        from config.settings import ENABLE_AB_TESTING as global_flag
+    except Exception:
+        global_flag = False
+    if global_flag:
+        return True
+    try:
+        with db._connect() as conn:
+            rows = conn.execute("SELECT config_json FROM channels").fetchall()
+        for row in rows:
+            try:
+                cfg = json.loads(row[0] or "{}")
+            except Exception:
+                continue
+            if cfg.get("ENABLE_AB_TESTING"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _check_ab_test_stuck(db) -> int:
     """Alert on A/B tests stuck in rotation phase >72h without second check.
-    
+
     Detects videos that had their title or thumbnail changed via A/B testing
     but haven't progressed to the second check phase within 72 hours. This
     usually indicates the ABTestWorker is not running or has crashed.
+
+    Se saltan los vídeos ya publicados (el test solo tiene sentido mientras el
+    vídeo está en calentamiento) y el chequeo entero si ENABLE_AB_TESTING está
+    apagado.
     """
     created = 0
+    if not _ab_testing_enabled(db):
+        # A/B testing apagado: las alertas pendientes son falsas por definición.
+        try:
+            n = db.resolve_alerts(alert_type="ab_test_stuck")
+            if n:
+                logger.info("ab_test_stuck: %d alerta(s) resueltas (A/B testing apagado)", n)
+        except Exception as exc:
+            logger.debug("ab_test_stuck resolve skip: %s", exc)
+        return 0
     try:
         with db._connect() as conn:
             rows = conn.execute("""
@@ -1318,6 +1366,7 @@ def _check_ab_test_stuck(db) -> int:
                 JOIN videos v ON vab.video_id = v.id
                 JOIN channels ch ON vab.channel_id = ch.id
                 WHERE vab.phase IN ('title_rotated', 'thumbnail_rotated')
+                  AND COALESCE(v.status, '') NOT IN ('published', 'discarded')
                   AND (
                     (vab.phase = 'title_rotated' AND vab.title_rotated_at IS NOT NULL AND vab.title_rotated_at < datetime('now', '-72 hours'))
                     OR
