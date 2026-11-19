@@ -561,23 +561,26 @@ gaps), `publish_scheduler` (gap mismo-canal + tope diario repack), `spam_mitigat
 > - **Día natural:** caps de shorts y cuenta se cuentan por día **Madrid**
 >   (`madrid_day_range`), no por `localtime` del server.
 
-### 🔄 Estrategia de publicación circular (4 canales × 4 fases) — oct 2026
+### 🔄 Estrategia de publicación circular (4 canales, +1 long/día) — nov 2026
 
 **Spec completo:** `specs/estrategia-publicacion-circular.md`.
 
-- **Fases**: `normal` (programa base), `shorts+1` (+1 short), `largos+1`
-  (+1 long), `random+1` (+1 long **o** short, decidido una vez/día de forma
-  determinista y balanceada: 2 long + 2 short por bloque de 4 días).
-- **Rotación**: permutación inicial aleatoria persistida (sin fases repetidas) +
-  avance de una posición por día natural de Madrid. Los 4 canales mantienen
-  siempre fases distintas; en 4 días cada canal pasa por las 4 fases.
+- **Programa base (fuente única):** el panel fija **2 long-forms + 3 shorts por
+  canal y día** (`channel_delivery_state.override_json`, leído vía
+  `resolve_channel_policy_values`). `config_json` es solo un espejo.
+- **Bonus de rotación:** **+1 long-form** al canal que ese día está en la fase
+  `largos+1`. Solo hay UN canal con `largos+1` por día → cada canal publica 3
+  longs un día de cada 4. Total: **9 longs/día** con 4 canales.
+- Las fases `shorts+1` y `random+1` siguen en el ciclo (compatibilidad de las
+  claves persistidas) pero **ya no conceden bonus**: los shorts son fijos y
+  `random+1` no reparte extras.
+- **Gap factible:** el gap de publicación del mismo canal se deriva del cap
+  (`24h/cap`, mínimo 4h) cuando el cap es >1. El gap de subida y el perfil de
+  safety (strike/bloqueo, cuenta Google, warmup, content safety) NO se relajan.
 - **Autoridad**: la rotación manda sobre `smart_replan`, horizonte, top-up,
-  recovery, cobertura, repack, válvula de shorts, reconciliación de caps y
-  “Reprogramar Ahora”. El objetivo es `base + bonus` y todos los consumidores
-  resuelven el cap **por fecha** (`resolve_channel_policy_values(..., day=...)`).
-- **Seguridad intacta**: strike/bloqueo, cuota, gaps, cuenta Google, warmup y
-  content safety NO se relajan; si bloquean, el plan se difiere. Los maratones
-  quedan suprimidos mientras la rotación esté activa (publican fuera del plan).
+  recovery, cobertura, repack, reconciliación de caps y “Reprogramar Ahora”.
+  Todos los consumidores resuelven el cap **por fecha**
+  (`resolve_channel_policy_values(..., day=...)`).
 - **Persistencia** (sin migración): `system_state["rotation_strategy_v1"]` y
   `system_state["rotation_day_<YYYY-MM-DD>"]`.
 - **Reprogramación diaria**: loop `rotation_daily` en `api/main.py` (cada 5 min).
@@ -589,6 +592,32 @@ gaps), `publish_scheduler` (gap mismo-canal + tope diario repack), `spam_mitigat
   escribir la cadencia BASE (el bonus nunca se convierte en config permanente).
 - El boost aleatorio legacy (`videos_day_boost_weight`) y `alternate_pattern` se
   ignoran mientras la rotación está activa (evita doble extra).
+
+> **Migración v75 (nov 2026):** consolida la cadencia en `override_json` y fija
+> el objetivo 2 longs / 3 shorts en los canales de producción (canal2..canal5),
+> incluido canal2 que estaba en 1/día. Una sola pasada
+> (`system_state["migration_v75_cadence_done"]`); los cambios posteriores del
+> panel no se pisan.
+
+### 💧 Modo drenaje de long-forms (`long_drain_mode`) — `api/services/longform_drain.py`
+
+Cuando un canal acumula cola (`awaiting_upload`, sin maratones), su generación
+normal de long-forms se PAUSA para que la cola se vacíe y el servidor libere
+espacio. **No** frena subidas, shorts ni maratones (los maratones ocupan el
+hueco libre).
+
+- **Persistencia:** `system_state["long_drain_mode"]` (`auto` | `on` | `off`) y
+  el estado resuelto por canal en `system_state["long_drain_state"]`.
+- **Histéresis por canal (auto):** entra al superar
+  `LONG_DRAIN_CEILING_PER_CHANNEL` (6) y sale al bajar de
+  `LONG_DRAIN_FLOOR_PER_CHANNEL` (2). Con `on` drena todo canal con cola > 0;
+  con `off` (kill-switch) nunca frena.
+- **Qué se pausa:** slots `generate_only` de `planned_slots` (filtro en
+  `process_planned_slots`) y el colchón `_with_awaiting_upload_buffer`.
+- **Qué NO se toca:** `_process_upload_slots`, shorts y maratones.
+- **Endpoints:** `GET/PUT /api/planning/long-drain` (estado por canal, cola, ETA
+  y cambio de modo).
+
 
 ### 💧 Modo drenaje de shorts (`short_drain_mode`) — `api/services/shorts_scheduler.py`
 
@@ -676,7 +705,7 @@ tocar las subidas. Es el interruptor operativo para liberar potencia de cálculo
   long/día) en vez del override del panel + bonus de rotación y cancelan el plan
   del día cada 5 min. `sync_midday` compara contra GENERACIÓN de hoy
   (`count_videos_generated_today + pending`), no contra publicados.
-- **Maratones = "rueda" con separación mínima de 36h/canal**: mientras el
+- **Maratones = "rueda"** con separación mínima por canal: mientras el
   backlog **real** supere el umbral, se encola **un maratón a la vez** siguiendo
   el round-robin de canales. El check corre cada 10 min (`api/main.py`).
   - **Backlog real** = solo **no-maratones en `awaiting_upload`** (pendientes de
@@ -684,12 +713,14 @@ tocar las subidas. Es el interruptor operativo para liberar potencia de cálculo
     `uploaded_private`/warming (ya subidos, solo esperan publicarse). Lo calcula
     `marathon_service.calculate_backlog` vía `count_non_marathon_awaiting_upload`.
   - **Umbral** = `marathon_backlog_per_channel` (perfil de pacing, =4) × canales
-    con `MARATHON_ENABLED=True` (canal3 no cuenta). Hoy: 4×3 = 12.
+    con `MARATHON_ENABLED=True`. Desde nov 2026 están activos canal2, canal3,
+    canal4 y canal5 → 4×4 = 16.
   - **Separación por canal**: intervalo efectivo =
-    `max(MARATHON_COOLDOWN_HOURS, MARATHON_MIN_CHANNEL_INTERVAL_HOURS)`, con
-    `MARATHON_MIN_CHANNEL_INTERVAL_HOURS=36` como **suelo duro** siempre activo
-    (no evitable con `MARATHON_COOLDOWN_HOURS=0`). Máximo ~1 maratón por canal cada
-    36h. El reloj corre desde que el maratón termina/falla (`record_marathon`).
+    `max(MARATHON_COOLDOWN_HOURS, MARATHON_MIN_CHANNEL_INTERVAL_HOURS)`. El suelo
+    es **36h** en régimen normal y **12h** (`MARATHON_DRAIN_MIN_INTERVAL_HOURS`)
+    mientras el **modo drenaje de long-forms** está activo (algún canal con cola
+    sobre el techo). El reloj corre desde que el maratón termina/falla
+    (`record_marathon`).
 
 ## 🍃 Frescura en publicación (fábrica continua)
 Vídeos con > `FRESHNESS_REFRESH_DAYS` (7) en `awaiting_upload` se consideran
@@ -1009,3 +1040,17 @@ reglas duras (spec: `specs/narracion-integridad.md`):
     `render_recovery` en `api/main.py`) reencola una reassembly solo si el
     checkpoint tiene TODOS los medios; los vídeos con medios purgados se
     descartan con `scripts/discard_unrecoverable_videos.py`.
+12. **WordBoundary de edge-tts: normalización SIMÉTRICA (nov 2026).** La
+    validación de cobertura comparaba un texto esperado con los números
+    expandidos (`19` → `diecinueve`) contra un stream que devuelve el dígito
+    tal cual: la cobertura caía a ~0.8% en TODOS los bloques y el TTS moría en
+    bucle durante días. `pipeline.narration_verify.wordboundary_report`
+    canonicaliza números en AMBOS lados y tolera una sustitución puntual,
+    pero aborta ante un hueco contiguo de ≥3 palabras. Config:
+    `TTS_WB_MIN_COVERAGE` (0.95) y `TTS_WB_MAX_MISSING_RUN` (3).
+13. **Fallback a Kokoro tras fallo de edge-tts.** El fallback asignaba
+    `self.tts` (propiedad de solo lectura) → `can't set attribute 'tts'` y el
+    job moría. Ahora escribe `self._tts`. Un certificado TTS **caducado**
+    (`/var/lib/taildeck/tts_certification.json`) ya no provoca
+    `no_certified_node`: se ignora y manda la allowlist (modo legacy), con
+    warning en el log.
