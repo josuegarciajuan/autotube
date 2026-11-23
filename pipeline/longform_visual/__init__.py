@@ -1,14 +1,16 @@
-"""P01.2 — explicit, reversible opt-in for the long-form visual boundary.
+"""Long-form visual boundary (P01.2), semantic segmenter (P02.1) and scene
+integration (P02.2).
 
-This package is the integration boundary requested by P01.2. It deliberately
-does **not** implement semantic segmentation, LLM queries, global provider
-ranking, new fallbacks or visual generation. It only provides:
+The package is OFF by default and scoped to long-form:
 
-* an opt-in configuration that is OFF by default and scoped to long-form,
-* an immutable per-job snapshot of the visual-relevant configuration,
-* a typed/validated/serialisable scene contract for later phases.
+* an explicit, reversible opt-in and immutable per-job snapshot (P01.2),
+* a typed/validated/serialisable scene contract,
+* a WordBoundary-driven semantic fragmenter (P02.1),
+* conversion of fragments to the existing long-form scene-range contract and
+  opt-in wiring helpers (P02.2).
 
-Nothing in this package is imported by the shorts pipeline.
+Nothing in this package is imported by the shorts pipeline.  Provider ranking,
+LLM queries and visual generation are out of scope.
 """
 
 from .config import (
@@ -53,6 +55,15 @@ from .segmentation import (
     segment_narration_for_snapshot,
     split_sentences,
 )
+from .integration import (
+    SEMANTIC_SCENE_KEY,
+    build_semantic_scene_ranges,
+    is_semantic_scene,
+    resolve_scene_tolerance,
+    snapshot_visual_config,
+    try_build_semantic_scene_ranges,
+    validate_semantic_scene_ranges,
+)
 
 __all__ = [
     "DEFAULT_TIME_TOLERANCE_SEC",
@@ -72,6 +83,7 @@ __all__ = [
     "LongformVisualConfig",
     "NarrationWord",
     "OPTIN_ENV",
+    "SEMANTIC_SCENE_KEY",
     "SNAPSHOT_CHECKPOINT_KEY",
     "SNAPSHOT_SCHEMA_VERSION",
     "SegmentationResult",
@@ -84,9 +96,15 @@ __all__ = [
     "build_visual_contract",
     "build_visual_contracts",
     "build_visual_snapshot",
+    "build_semantic_scene_ranges",
+    "is_semantic_scene",
     "resolve_job_visual_snapshot",
     "resolve_longform_visual_config",
+    "resolve_scene_tolerance",
     "segment_narration",
     "segment_narration_for_snapshot",
+    "snapshot_visual_config",
     "split_sentences",
+    "try_build_semantic_scene_ranges",
+    "validate_semantic_scene_ranges",
 ]

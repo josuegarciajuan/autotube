@@ -1230,13 +1230,39 @@ class MediaFetcher:
         self._visual_contract_errors = []
         if self._visual_snapshot is not None:
             try:
-                from pipeline.longform_visual import build_visual_contracts
+                from pipeline.longform_visual import (
+                    VisualContractError,
+                    VisualSceneContract,
+                    build_visual_contract,
+                )
 
                 raw_tolerance = dict(self._visual_snapshot.visual_fields).get(
                     "SCENE_SYNC_TOLERANCE_SEC", 0.15
                 )
                 tolerance = float(raw_tolerance if raw_tolerance is not None else 0.15)
-                contracts = build_visual_contracts(scenes, tolerance=tolerance)
+                # P02.2 semantic scenes already carry the richer P02.1 contract
+                # (sentence count, exception reasons, WordBoundary indexes).
+                # Rebuilding it from the flat P01.2 fields would silently drop
+                # that metadata, so preserve the semantic payload verbatim and
+                # only build contracts for legacy ranges.
+                contracts = []
+                seen_request_ids: set[str] = set()
+                for index, scene in enumerate(scenes):
+                    payload = scene.get("visual_contract")
+                    if scene.get("semantic_fragment") and isinstance(payload, dict):
+                        contract = VisualSceneContract.from_dict(
+                            payload, tolerance=tolerance,
+                        )
+                    else:
+                        contract = build_visual_contract(
+                            scene, index=index, tolerance=tolerance,
+                        )
+                    if contract.media_request_id in seen_request_ids:
+                        raise VisualContractError(
+                            f"duplicate media_request_id {contract.media_request_id!r}"
+                        )
+                    seen_request_ids.add(contract.media_request_id)
+                    contracts.append(contract)
                 for scene, contract in zip(scenes, contracts):
                     scene["visual_contract"] = contract.to_dict()
                 self._visual_contracts = contracts
@@ -1788,7 +1814,10 @@ class MediaFetcher:
         own [start, end] range, therefore subsequent timestamps are unchanged.
         """
         from pipeline.scene_planner import ScenePlanner
+        from pipeline.longform_visual.integration import is_semantic_scene
+
         planner = ScenePlanner(self._config)
+        semantic_image_max = planner.limits("image")[1]
 
         expanded_scenes: list[dict] = []
         expanded_assets: list[dict] = []
@@ -1804,6 +1833,25 @@ class MediaFetcher:
             if actual_type != "image":
                 expanded_scenes.append(scene)
                 expanded_assets.append(asset)
+                continue
+
+            # P02.2: a semantic fragment is an indivisible narrative/visual
+            # identity.  A video→image fallback may change the resource type,
+            # but it must NOT create extra scenes/requests for sub-intervals:
+            # the fragment keeps its timeline, id, text and context.  The
+            # existing soft-exception flag records an overlong image instead
+            # of silently resplitting the narration.
+            if is_semantic_scene(scene):
+                scene = dict(scene)
+                # The integration already set soft_exception from the
+                # snapshot-authoritative limits.  Only provide a fallback when
+                # a caller built the semantic scene manually without it.
+                if "soft_exception" not in scene and duration > semantic_image_max + 1e-9:
+                    scene["soft_exception"] = True
+                self._sync_asset_motion_duration(asset, duration)
+                expanded_scenes.append(scene)
+                expanded_assets.append(asset)
+                video_identity_tokens.update(self._asset_identity_tokens(asset))
                 continue
 
             # Decide how many image scenes this narration region should become,

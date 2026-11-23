@@ -2026,6 +2026,66 @@ class PipelineOrchestrator:
         """
         return None
 
+    def _compute_scene_ranges_for_media(
+        self,
+        bloques: list[dict],
+        timestamps: list[dict],
+        audio_data: Optional[dict] = None,
+    ) -> list[dict]:
+        """Return the enforceable visual timeline for the media phase.
+
+        P02.2: when the persisted P01.2 visual snapshot is enabled, the
+        semantic fragmenter is the authority.  Its fragments are converted to
+        the existing scene-range contract without splitting/merging them.
+        Any semantic failure falls back to the legacy
+        ``VideoEditor._compute_block_ranges`` timeline; a disabled/absent
+        snapshot never invokes the new path.
+        """
+        _voice_dur = None
+        try:
+            _ap = (audio_data or {}).get("audio_path")
+            if _ap:
+                _voice_dur = self.video_editor._get_voice_duration(Path(_ap))
+        except Exception:  # noqa: BLE001
+            _voice_dur = None
+
+        if self._visual_snapshot is not None and timestamps and bloques:
+            try:
+                from pipeline.longform_visual.integration import (
+                    resolve_scene_tolerance,
+                    try_build_semantic_scene_ranges,
+                )
+
+                tolerance = resolve_scene_tolerance(self.config, self._visual_snapshot)
+                semantic_ranges = try_build_semantic_scene_ranges(
+                    bloques,
+                    timestamps,
+                    audio_duration=_voice_dur,
+                    config=self.config,
+                    snapshot=self._visual_snapshot,
+                    tolerance=tolerance,
+                )
+                if semantic_ranges:
+                    logger.info(
+                        "[%s] P02.2 semantic scene ranges: %d fragments "
+                        "(snapshot=%s)",
+                        self.canal,
+                        len(semantic_ranges),
+                        getattr(self._visual_snapshot, "snapshot_id", "-"),
+                    )
+                    return semantic_ranges
+            except Exception as exc:  # noqa: BLE001 - fail-open to legacy
+                logger.warning(
+                    "[%s] P02.2 semantic scene planning failed "
+                    "(fail-open to legacy timeline): %s",
+                    self.canal,
+                    exc,
+                )
+
+        return self.video_editor._compute_block_ranges(
+            bloques, timestamps, audio_duration=_voice_dur,
+        )
+
     def phase_media(self, script: dict, audio_data: Optional[dict] = None, job_id: int = None) -> Optional[list[dict]]:
         """Fetch media (video/image) for each enforceable scene range.
 
@@ -2056,15 +2116,8 @@ class PipelineOrchestrator:
             timestamps = audio_data.get("timestamps") if audio_data else None
             if timestamps and bloques:
                 try:
-                    _voice_dur = None
-                    try:
-                        _ap = (audio_data or {}).get("audio_path")
-                        if _ap:
-                            _voice_dur = self.video_editor._get_voice_duration(Path(_ap))
-                    except Exception:  # noqa: BLE001
-                        _voice_dur = None
-                    scene_ranges = self.video_editor._compute_block_ranges(
-                        bloques, timestamps, audio_duration=_voice_dur,
+                    scene_ranges = self._compute_scene_ranges_for_media(
+                        bloques, timestamps, audio_data,
                     )
                     logger.info("[%s] Computed %d scene ranges from TTS timestamps "
                                 "(each subscene gets its own media)", self.canal, len(scene_ranges))
