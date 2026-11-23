@@ -565,10 +565,8 @@ ejecutó con la lista curada anterior.
 - El coste por imagen de Pollo AI no está documentado en el repo.
 - La latencia/calidad real de `local_sd` y `stable_horde` no se midió; solo se
   conoce lo declarado en metadata y comentarios.
-- Las definiciones literales de `AC-P01-01..05/09` no están en el repositorio
-  (no aparece ningún `AC-P01-*` en docs/specs). La tabla §13 las mapea a los
-  entregables de P01.1 en orden; si el plan canónico usa otra numeración, debe
-  reconciliarse sin cambiar la evidencia.
+- La numeración oficial de `AC-P01-01..05/09` se recibió en P01.2 y se aplicó
+  en la tabla §13; los hallazgos y estados de la investigación no cambiaron.
 
 ## 12. Recomendaciones para P01.2 (documental, sin implementar)
 
