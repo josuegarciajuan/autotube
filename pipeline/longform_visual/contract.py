@@ -17,6 +17,14 @@ from typing import Any, Iterable, Mapping
 
 DEFAULT_TIME_TOLERANCE_SEC = 0.15
 ALLOWED_MEDIA_TYPES = frozenset({"image", "video", "placeholder", "unknown"})
+ALLOWED_TIMING_SOURCES = frozenset({
+    "word_boundary",
+    "repaired_word_boundary",
+    "word_count_partition",
+    "interpolated",
+    "proportional_fallback",
+    "unavailable",
+})
 
 _IMAGE_TYPES = frozenset({"imagen", "image", "photo", "foto", "stock_image", "ai_image"})
 _VIDEO_TYPES = frozenset({"video", "clip", "stock_video"})
@@ -82,6 +90,20 @@ class VisualSceneContract:
     search_context: str
     media_type: str
     media_request_id: str
+    # ── P02.1 additive metadata (optional; legacy payloads round-trip) ──
+    # ``order`` is the fragment position in the narration, while
+    # ``sentence_count`` records how many complete sentences were grouped.
+    # ``exception_reasons`` is empty when the preferred 1-2 sentence shape and
+    # the existing numeric scene limits are both satisfied.  ``timing_source``
+    # and the inclusive WordBoundary indexes keep the fragment traceable to the
+    # authoritative narration timeline.
+    order: int = 0
+    sentence_count: int = 1
+    exception_reasons: tuple[str, ...] = ()
+    requires_policy_decision: bool = False
+    timing_source: str = "word_boundary"
+    word_start_index: int = -1
+    word_end_index: int = -1
 
     def __post_init__(self) -> None:
         if not str(self.parent_block_id).strip():
@@ -105,6 +127,35 @@ class VisualSceneContract:
             )
         if duration <= 0.0:
             raise VisualContractError(f"duration must be > 0, got {duration}")
+        if int(self.order) < 0:
+            raise VisualContractError(f"order must be >= 0, got {self.order}")
+        if int(self.sentence_count) < 1:
+            raise VisualContractError(
+                f"sentence_count must be >= 1, got {self.sentence_count}"
+            )
+        if self.timing_source not in ALLOWED_TIMING_SOURCES:
+            raise VisualContractError(
+                f"timing_source {self.timing_source!r} is not one of "
+                f"{sorted(ALLOWED_TIMING_SOURCES)}"
+            )
+        reasons = self.exception_reasons
+        if isinstance(reasons, str):
+            reasons = (reasons,) if reasons.strip() else ()
+        else:
+            reasons = tuple(str(reason) for reason in (reasons or ()) if str(reason).strip())
+        object.__setattr__(self, "exception_reasons", reasons)
+        start_word = int(self.word_start_index)
+        end_word = int(self.word_end_index)
+        if (start_word == -1) != (end_word == -1):
+            raise VisualContractError(
+                "word_start_index and word_end_index must both be -1 or both be >= 0"
+            )
+        if start_word != -1 and (start_word < 0 or end_word < start_word):
+            raise VisualContractError(
+                "word indexes must satisfy 0 <= word_start_index <= word_end_index"
+            )
+        object.__setattr__(self, "word_start_index", start_word)
+        object.__setattr__(self, "word_end_index", end_word)
 
     def duration_matches_tolerance(self, tolerance: float = DEFAULT_TIME_TOLERANCE_SEC) -> bool:
         if tolerance < 0.0:
@@ -123,6 +174,13 @@ class VisualSceneContract:
             "search_context": str(self.search_context),
             "media_type": str(self.media_type),
             "media_request_id": str(self.media_request_id),
+            "order": int(self.order),
+            "sentence_count": int(self.sentence_count),
+            "exception_reasons": list(self.exception_reasons),
+            "requires_policy_decision": bool(self.requires_policy_decision),
+            "timing_source": str(self.timing_source),
+            "word_start_index": int(self.word_start_index),
+            "word_end_index": int(self.word_end_index),
         }
 
     @classmethod
@@ -145,6 +203,13 @@ class VisualSceneContract:
                 search_context=str(payload.get("search_context", "")),
                 media_type=str(payload.get("media_type", "unknown")),
                 media_request_id=str(payload["media_request_id"]),
+                order=payload.get("order", 0),
+                sentence_count=payload.get("sentence_count", 1),
+                exception_reasons=payload.get("exception_reasons", ()),
+                requires_policy_decision=bool(payload.get("requires_policy_decision", False)),
+                timing_source=str(payload.get("timing_source", "word_boundary")),
+                word_start_index=payload.get("word_start_index", -1),
+                word_end_index=payload.get("word_end_index", -1),
             )
         except KeyError as exc:
             raise VisualContractError(f"missing contract field: {exc}") from exc
