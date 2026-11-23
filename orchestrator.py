@@ -79,7 +79,8 @@ class PipelineOrchestrator:
     def __init__(self, canal: str, db_path: str = None, db_video_id: Optional[int] = None,
                  progress_callback: Optional[callable] = None,
                  source_mode: str = "original", viral_candidate_id: Optional[int] = None,
-                 is_marathon: bool = False, marathon_config: dict = None):
+                 is_marathon: bool = False, marathon_config: dict = None,
+                 visual_snapshot: object = None):
         self.canal = canal
         self.db_video_id = db_video_id  # Si != None, modo API: update en vez de insert
         self._progress_cb = progress_callback  # (percent, phase, message) → None
@@ -87,6 +88,11 @@ class PipelineOrchestrator:
         self.viral_candidate_id = viral_candidate_id  # raw_content.id for viral mode
         self.is_marathon = is_marathon  # flag for marathon ~1h video mode
         self.marathon_config = marathon_config or {}  # {duration_target, num_sections, narrative_format, ...}
+
+        # P01.2: immutable visual configuration snapshot for this generation.
+        # None (default) keeps the exact legacy media path. It is resolved by
+        # the job runner, never mutated here, and never used by shorts.
+        self._visual_snapshot = visual_snapshot
 
         # Phase timing tracking
         self._timing: dict = {"phases": {}}
@@ -2095,6 +2101,7 @@ class PipelineOrchestrator:
                 bloques=bloques,
                 scene_ranges=scene_ranges,
                 progress_cb=_media_progress,
+                visual_snapshot=self._visual_snapshot,
             )
             self._last_media_assets = media_assets
 

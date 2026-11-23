@@ -1,0 +1,250 @@
+"""Typed, validated and serialisable scene contract for the long-form boundary.
+
+The contract is built **from existing scene ranges** (legacy blocks or
+`VideoEditor._compute_block_ranges` output). It does not create new fragments,
+change timings or call any provider. It is intentionally provider-agnostic so
+P02–P05 can consume it later without leaking provider details into the scene
+identity.
+
+Timing tolerance reuses the project's existing ``SCENE_SYNC_TOLERANCE_SEC``
+(default 0.15 s). No extra precision is invented.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
+
+DEFAULT_TIME_TOLERANCE_SEC = 0.15
+ALLOWED_MEDIA_TYPES = frozenset({"image", "video", "placeholder", "unknown"})
+
+_IMAGE_TYPES = frozenset({"imagen", "image", "photo", "foto", "stock_image", "ai_image"})
+_VIDEO_TYPES = frozenset({"video", "clip", "stock_video"})
+_PLACEHOLDER_TYPES = frozenset({"placeholder", "none", "sin_media"})
+
+
+class VisualContractError(ValueError):
+    """Raised when a scene cannot be represented by the visual contract."""
+
+
+def _as_float(value: Any, field: str) -> float:
+    if value is None or isinstance(value, bool):
+        raise VisualContractError(f"{field} must be a number, got {value!r}")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise VisualContractError(f"{field} must be a number, got {value!r}") from exc
+
+
+def _seconds(scene: Mapping[str, Any], prefix: str) -> float | None:
+    """Read ``start``/``end`` (seconds) or legacy ``start_ms``/``end_ms``."""
+    value = scene.get(prefix)
+    if value is not None:
+        return _as_float(value, prefix)
+    value_ms = scene.get(f"{prefix}_ms")
+    if value_ms is not None:
+        return _as_float(value_ms, f"{prefix}_ms") / 1000.0
+    return None
+
+
+def _normalise_media_type(scene: Mapping[str, Any]) -> str:
+    raw = scene.get("media_type")
+    if raw is None:
+        raw = scene.get("media_tipo")
+    if raw is None:
+        return "image"
+    normalised = str(raw).strip().lower()
+    if normalised in _IMAGE_TYPES:
+        return "image"
+    if normalised in _VIDEO_TYPES:
+        return "video"
+    if normalised in _PLACEHOLDER_TYPES:
+        return "placeholder"
+    # Legacy values are tolerated as opaque, never silently renamed to image.
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class VisualSceneContract:
+    """One visual request for one final scene.
+
+    ``parent_block_id`` is the original narrative block (legacy ``asset_idx``).
+    ``fragment_id`` / ``media_request_id`` are stable within the generation;
+    sub-scenes already receive ``"<block>:<index>"`` from the timing layer.
+    """
+
+    parent_block_id: str
+    fragment_id: str
+    narrative_fragment: str
+    start_time: float
+    end_time: float
+    duration: float
+    search_context: str
+    media_type: str
+    media_request_id: str
+
+    def __post_init__(self) -> None:
+        if not str(self.parent_block_id).strip():
+            raise VisualContractError("parent_block_id is required")
+        if not str(self.fragment_id).strip():
+            raise VisualContractError("fragment_id is required")
+        if not str(self.media_request_id).strip():
+            raise VisualContractError("media_request_id is required")
+        if self.media_type not in ALLOWED_MEDIA_TYPES:
+            raise VisualContractError(
+                f"media_type {self.media_type!r} is not one of {sorted(ALLOWED_MEDIA_TYPES)}"
+            )
+        start = _as_float(self.start_time, "start_time")
+        end = _as_float(self.end_time, "end_time")
+        duration = _as_float(self.duration, "duration")
+        if start < 0.0:
+            raise VisualContractError(f"start_time must be >= 0, got {start}")
+        if end <= start:
+            raise VisualContractError(
+                f"end_time ({end}) must be greater than start_time ({start})"
+            )
+        if duration <= 0.0:
+            raise VisualContractError(f"duration must be > 0, got {duration}")
+
+    def duration_matches_tolerance(self, tolerance: float = DEFAULT_TIME_TOLERANCE_SEC) -> bool:
+        if tolerance < 0.0:
+            raise VisualContractError("tolerance must be >= 0")
+        expected = float(self.end_time) - float(self.start_time)
+        return abs(float(self.duration) - expected) <= float(tolerance) + 1e-9
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "parent_block_id": str(self.parent_block_id),
+            "fragment_id": str(self.fragment_id),
+            "narrative_fragment": str(self.narrative_fragment),
+            "start_time": float(self.start_time),
+            "end_time": float(self.end_time),
+            "duration": float(self.duration),
+            "search_context": str(self.search_context),
+            "media_type": str(self.media_type),
+            "media_request_id": str(self.media_request_id),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        tolerance: float = DEFAULT_TIME_TOLERANCE_SEC,
+    ) -> "VisualSceneContract":
+        if not isinstance(payload, Mapping):
+            raise VisualContractError("visual contract payload must be a mapping")
+        try:
+            contract = cls(
+                parent_block_id=str(payload["parent_block_id"]),
+                fragment_id=str(payload["fragment_id"]),
+                narrative_fragment=str(payload.get("narrative_fragment", "")),
+                start_time=payload["start_time"],
+                end_time=payload["end_time"],
+                duration=payload["duration"],
+                search_context=str(payload.get("search_context", "")),
+                media_type=str(payload.get("media_type", "unknown")),
+                media_request_id=str(payload["media_request_id"]),
+            )
+        except KeyError as exc:
+            raise VisualContractError(f"missing contract field: {exc}") from exc
+        if not contract.duration_matches_tolerance(tolerance):
+            raise VisualContractError(
+                "duration does not match end_time - start_time within tolerance "
+                f"{tolerance}s"
+            )
+        return contract
+
+
+def build_visual_contract(
+    scene: Mapping[str, Any],
+    index: int = 0,
+    *,
+    tolerance: float = DEFAULT_TIME_TOLERANCE_SEC,
+) -> VisualSceneContract:
+    """Build one validated contract from a legacy/final scene range."""
+    if not isinstance(scene, Mapping):
+        raise VisualContractError(f"scene {index} must be a mapping")
+
+    parent_raw = scene.get("asset_idx")
+    if parent_raw is None:
+        parent_raw = scene.get("block_idx")
+    if parent_raw is None:
+        parent_raw = index
+    parent_block_id = str(parent_raw)
+
+    media_request_id = str(scene.get("media_request_id") or "").strip()
+    if not media_request_id:
+        media_request_id = f"{parent_block_id}:{index}"
+
+    fragment_id = str(scene.get("fragment_id") or media_request_id)
+
+    narrative_fragment = str(
+        scene.get("fragment_text")
+        or scene.get("query_context")
+        or scene.get("texto")
+        or scene.get("narrative_fragment")
+        or ""
+    )
+
+    start = _seconds(scene, "start")
+    end = _seconds(scene, "end")
+    raw_duration = scene.get("duration")
+    duration = _as_float(raw_duration, "duration") if raw_duration is not None else None
+
+    if start is None and end is None and duration is None:
+        raise VisualContractError(
+            f"scene {index} has no start/end/duration timing information"
+        )
+    if start is None:
+        start = 0.0
+    if end is None:
+        if duration is None:
+            raise VisualContractError(f"scene {index} has no end_time or duration")
+        end = start + duration
+    if duration is None:
+        duration = end - start
+
+    if abs(duration - (end - start)) > float(tolerance) + 1e-9:
+        raise VisualContractError(
+            f"scene {index} duration {duration} does not match end_time - "
+            f"start_time ({end - start}) within {tolerance}s"
+        )
+
+    search_context = str(
+        scene.get("search_query_en")
+        or scene.get("search_context")
+        or scene.get("query_context")
+        or ""
+    )
+
+    return VisualSceneContract(
+        parent_block_id=parent_block_id,
+        fragment_id=fragment_id,
+        narrative_fragment=narrative_fragment,
+        start_time=start,
+        end_time=end,
+        duration=duration,
+        search_context=search_context,
+        media_type=_normalise_media_type(scene),
+        media_request_id=media_request_id,
+    )
+
+
+def build_visual_contracts(
+    scenes: Iterable[Mapping[str, Any]],
+    *,
+    tolerance: float = DEFAULT_TIME_TOLERANCE_SEC,
+) -> list[VisualSceneContract]:
+    """Build one contract per scene and enforce unique media request ids."""
+    contracts: list[VisualSceneContract] = []
+    seen: set[str] = set()
+    for index, scene in enumerate(scenes):
+        contract = build_visual_contract(scene, index=index, tolerance=tolerance)
+        if contract.media_request_id in seen:
+            raise VisualContractError(
+                f"duplicate media_request_id {contract.media_request_id!r}"
+            )
+        seen.add(contract.media_request_id)
+        contracts.append(contract)
+    return contracts

@@ -1221,6 +1221,46 @@ def run_job(
                         error_message=f"Config error: {exc}")
         return False
 
+    # ── 8b. P01.2: immutable visual snapshot for this generation ──
+    # Resolved ONCE from the already-merged config (defaults → channel Python
+    # → DB), before any test-profile mutation. Resumed jobs restore the stored
+    # snapshot and never re-resolve flags. Disabled (default) means no snapshot
+    # and the exact legacy path; nothing is written for legacy generations.
+    visual_snapshot = None
+    try:
+        from pipeline.longform_visual import resolve_job_visual_snapshot
+
+        visual_snapshot, _visual_status = resolve_job_visual_snapshot(
+            config=config,
+            job_id=job_id,
+            checkpoint=checkpoint,
+            is_resume=(last_idx >= 0 or action == "upload_only"),
+            channel_slug=canal,
+        )
+        if visual_snapshot is not None and not visual_snapshot.enabled:
+            # Disabled is the default: keep the exact legacy path and do not
+            # hand an inactive object to the orchestrator.
+            visual_snapshot = None
+        if (
+            _visual_status == "created"
+            and visual_snapshot is not None
+            and visual_snapshot.enabled
+        ):
+            _save_checkpoint(
+                video_id, "visual_snapshot", visual_snapshot.to_dict(), db
+            )
+        logger.info(
+            "P01.2 visual boundary: status=%s enabled=%s snapshot=%s",
+            _visual_status,
+            bool(getattr(visual_snapshot, "enabled", False)),
+            getattr(visual_snapshot, "snapshot_id", "-"),
+        )
+    except Exception as exc:  # fail-open: never block a generation
+        logger.warning(
+            "P01.2 visual snapshot unavailable (legacy path used): %s", exc
+        )
+        visual_snapshot = None
+
     if test_mode:
         try:
             from config.test_profile import apply_test_profile
@@ -1346,6 +1386,7 @@ def run_job(
             viral_candidate_id=viral_candidate_id,
             is_marathon=is_marathon,
             marathon_config=marathon_config,
+            visual_snapshot=visual_snapshot,
         )
         if test_mode:
             orch.config = config

@@ -171,6 +171,13 @@ class MediaFetcher:
         self._p04_current_target_dur: float = 5.0
         if self._p04_enabled:
             logger.info("P04 source router ENABLED (opt-in; MEDIA_SELECTOR unchanged)")
+
+        # ── P01.2: long-form visual boundary (explicit opt-in, OFF default) ──
+        # The snapshot is supplied by the long-form orchestrator/worker. When
+        # absent or disabled, fetch_for_script keeps the exact legacy path.
+        self._visual_snapshot = None
+        self._visual_contracts: list = []
+        self._visual_contract_errors: list[str] = []
         logger.info(
             "Media selector mode=%s shadow=%s threshold=%.2f",
             self._semantic_config.mode,
@@ -1117,6 +1124,7 @@ class MediaFetcher:
         theme_context=None,
         scene_ranges: list[dict] | None = None,
         progress_cb: callable = None,
+        visual_snapshot=None,
     ) -> list[dict]:
         """Fetch media for every scene in a script.
 
@@ -1131,6 +1139,9 @@ class MediaFetcher:
             theme_context: Optional ThemeContext for enriched queries.
             scene_ranges: List of enforceable scene range dicts (post merge/split)
                           from ``video_editor._compute_block_ranges``.
+            visual_snapshot: Optional P01.2 ``VisualSnapshot``. Only an enabled
+                             snapshot attaches the typed scene contract; media
+                             selection and tier order are never changed.
 
         Returns:
             List of asset info dicts (same order as scene_ranges).
@@ -1206,6 +1217,41 @@ class MediaFetcher:
         except Exception as exc:  # fail-open: legacy behaviour must survive
             logger.warning("P01 SceneSpec attachment failed (fail-open): %s", exc)
             self._scene_specs = []
+
+        # ── P01.2: long-form visual contract (opt-in, selection untouched) ──
+        # This block only builds/validates metadata. It never chooses a
+        # provider, changes a tier, calls an LLM or generates an image.
+        self._visual_snapshot = (
+            visual_snapshot
+            if getattr(visual_snapshot, "enabled", False)
+            else None
+        )
+        self._visual_contracts = []
+        self._visual_contract_errors = []
+        if self._visual_snapshot is not None:
+            try:
+                from pipeline.longform_visual import build_visual_contracts
+
+                raw_tolerance = dict(self._visual_snapshot.visual_fields).get(
+                    "SCENE_SYNC_TOLERANCE_SEC", 0.15
+                )
+                tolerance = float(raw_tolerance if raw_tolerance is not None else 0.15)
+                contracts = build_visual_contracts(scenes, tolerance=tolerance)
+                for scene, contract in zip(scenes, contracts):
+                    scene["visual_contract"] = contract.to_dict()
+                self._visual_contracts = contracts
+                logger.info(
+                    "P01.2 visual contract attached to %d scenes (snapshot=%s, "
+                    "selection unchanged)",
+                    len(contracts), self._visual_snapshot.snapshot_id,
+                )
+            except Exception as exc:  # fail-open: legacy selection continues
+                self._visual_contracts = []
+                self._visual_contract_errors.append(str(exc))
+                logger.warning(
+                    "P01.2 visual contract build failed (fail-open, selection "
+                    "unchanged): %s", exc,
+                )
 
         # ── Phase 2: Classify scenes (video_priority vs stock_image vs ai_image) ──
         video_scenes, stock_image_scenes, scene_types = self._classify_scenes(scenes)

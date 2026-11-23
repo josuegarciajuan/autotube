@@ -641,17 +641,18 @@ para checkpoint, `scene_spec.py:197-206`) y no debe cambiar la firma de
 
 ## 13. Matriz de aceptación P01.1
 
-> Las definiciones literales de los AC no están en el repositorio; se mapean al
-> alcance de P01.1 en el orden del encargo. Cualquier discrepancia con el plan
-> canónico se resuelve sin alterar la evidencia.
+> Correspondencia oficial de los criterios P01 (plan
+> `e576b0f8-0cb2-4c9f-bc2a-1b1e2b354ff6`). Esta tabla se corrigió en P01.2 para
+> alinear las descripciones con los números oficiales; los hallazgos y estados
+> de la investigación original se conservan sin cambios.
 
 | Criterio | Qué exige | Evidencia | Estado |
 |---|---|---|---|
-| **AC-P01-01** | Investigar y documentar el flujo real de medios (MediaFetcher: `_fetch_with_ai_tiers`, `_try_video_providers`, `_try_all_video_providers`, `_interleaved_providers`, paginación, entrada long-form) | §1-§3; `pipeline/media_fetcher.py:1033,1114,2519,2795,2894,4186,4959`; `orchestrator.py:2094` | **VERIFIED** |
-| **AC-P01-02** | Documentar paneo/zoom/Ken Burns, su implementación y si long-form lo usa; componentes compartidos con shorts y riesgos | §4; `pipeline/video_editor.py:2244,2381,2478,2494`; `pipeline/shorts_media.py:1675-1689` | **VERIFIED** |
-| **AC-P01-03** | Clasificar generación gratuita (`local_sd`, `stable_horde`) con requisitos, límites, autenticación y disponibilidad, sin llamadas externas | §5; `pipeline/providers/local_sd_provider.py:49-288`; `pipeline/providers/stable_horde_provider.py:51-205` | **PARTIAL** (código verificado; operatividad real no acreditada) |
-| **AC-P01-04** | Inspeccionar Pollo AI: adaptador, posición, precedencia, reintentos/timeouts, fallos, límites y riesgos de coste, sin invocarlo | §6; `pipeline/providers/pollo_image.py:16`; `pipeline/ai_image_generator.py:353-700`; `tools/pollo_image_worker.py:786-820` | **PARTIAL** (implementación verificada; coste/cuota no verificados) |
-| **AC-P01-05** | Documentar precedencia de configuración y proponer aislamiento opt-in + snapshot por job + contrato de escena para P01.2 | §7, §12; `config/config_bridge.py:246-412`; `pipeline/media_semantics/scoping.py` | **VERIFIED** (propuesta documental) |
+| **AC-P01-01** | Orden de fallbacks y puntos de entrada del flujo real de medios (MediaFetcher: `_fetch_with_ai_tiers`, `_try_video_providers`, `_try_all_video_providers`, `_interleaved_providers`, paginación, entrada long-form) | §1-§2; `pipeline/media_fetcher.py:1033,1114,2519,2795,2894,4186,4959`; `orchestrator.py:2094` | **VERIFIED** |
+| **AC-P01-02** | Comparación secuencial o global entre proveedores (legacy por página/proveedor vs. pool global semántico) | §3.1; `pipeline/media_fetcher.py:4186-4284,4645-4810`; `config/defaults.py:489` | **VERIFIED** |
+| **AC-P01-03** | Mecanismo de paneo y activación (Ken Burns, `make_frame`, perfiles, parámetros y uso long-form) | §4; `pipeline/video_editor.py:2244,2381,2478,2494`; `config/defaults.py:325-331` | **VERIFIED** |
+| **AC-P01-04** | Generadores gratuitos, requisitos y disponibilidad (`local_sd`, `stable_horde`) sin llamadas externas | §5; `pipeline/providers/local_sd_provider.py:49-288`; `pipeline/providers/stable_horde_provider.py:51-205` | **PARTIAL** (código verificado; operatividad real no acreditada) |
+| **AC-P01-05** | Integración de Pollo AI y riesgos (adaptador, posición, precedencia, reintentos/timeouts, fallos, coste) sin invocarlo | §6; `pipeline/providers/pollo_image.py:16`; `pipeline/ai_image_generator.py:353-700`; `tools/pollo_image_worker.py:786-820` | **PARTIAL** (implementación verificada; coste/cuota no verificados) |
 | **AC-P01-09** | Ejecutar baseline de tests/gates offline y registrar comandos, resultados y exclusiones; nada no ejecutado como PASS | §8; 566 passed, 1 skipped, 1 deselected; hardcodes 0 findings; exclusiones NOT_RUN explícitas | **VERIFIED** |
 
 ## 14. Cierre
