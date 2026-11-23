@@ -232,6 +232,15 @@ subprocesos, scripts de política de publicación y auditorías de egress que
 invocan procesos. Se usó la selección segura de P01.1 ampliada (590 tests) y se
 documentan las exclusiones. No se declara PASS para lo no ejecutado.
 
+### Re-verificación idempotente (2026-11-23)
+
+Se repitió la comprobación sin cambios de código: **25 passed**
+(`tests/test_longform_visual_optin.py`), **15 passed** (shorts Ken Burns,
+renderer y `stable_horde`), **1 passed** (test de MediaFetcher aislado, antes
+peligroso), **91 passed** (MediaFetcher/config/escenas) y hardcode gate con
+**0 findings**. Worktree limpio; `git diff --check` sin errores. Sin cambios
+funcionales ni activación de funcionalidades futuras.
+
 ## 12. Diff y archivos modificados
 
 Commit `b824ec07` (`feat: aislamiento opt-in y snapshot visual por generación long-form`):
