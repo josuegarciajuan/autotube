@@ -313,6 +313,30 @@ def test_incomplete_and_inconsistent_word_boundaries_are_repaired_and_flagged():
     _assert_contiguous(result)
 
 
+def test_missing_wordboundary_record_is_detected_as_incomplete():
+    text = "Primera frase completa. Segunda frase completa."
+    tokens = text.split()
+    words = []
+    cursor = 0.0
+    for index, token in enumerate(tokens):
+        if index == 3:
+            continue  # a whole WordBoundary record is missing
+        words.append({"word": token, "start": cursor, "end": cursor + 0.5})
+        cursor += 0.5
+
+    result = segment_narration(
+        [{"texto": text, "media_tipo": "imagen"}],
+        words,
+        audio_duration=cursor + 0.5,
+        config=_config(image_min=2.0, image_max=7.0),
+    )
+
+    assert any("WordBoundary stream is incomplete" in issue for issue in result.issues)
+    reasons = {reason for fragment in result.fragments for reason in fragment.exception_reasons}
+    assert EXC_PARTIAL_WORD_BOUNDARIES in reasons
+    _assert_contiguous(result)
+
+
 # ── 10. Temporal coverage without gaps/overlaps ──────────────────
 
 

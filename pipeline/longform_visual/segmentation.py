@@ -536,6 +536,38 @@ def _normalise_words(
     return words, issues
 
 
+def _wordboundary_coverage_issues(
+    blocks: Sequence[Mapping[str, Any]],
+    words: Sequence[NarrationWord],
+) -> list[str]:
+    """Reuse the project's symmetric WordBoundary/text coverage check.
+
+    A missing boundary record (not just a missing timestamp) would otherwise
+    look like ordinary text and silently shift a sentence anchor.  The check
+    is textual only (no ASR/model); numbers are canonicalised on both sides.
+    """
+
+    if not words:
+        return []
+    try:
+        from pipeline.narration_verify import wordboundary_report
+
+        report = wordboundary_report(
+            list(blocks),
+            [{"word": word.text} for word in words],
+        )
+    except Exception:  # noqa: BLE001 - never fail segmentation on a report
+        return []
+    if report.get("ok"):
+        return []
+    return [
+        "WordBoundary stream is incomplete for the narration text "
+        f"(coverage={report.get('coverage')}, "
+        f"max_missing_run={report.get('max_missing_run')}, "
+        f"reason={report.get('reason') or 'unknown'})"
+    ]
+
+
 # ── Alignment: text tokens → narrative blocks → WordBoundary ──────
 
 
@@ -1234,7 +1266,8 @@ def segment_narration(
 
     words, word_issues = _normalise_words(word_boundaries, tolerance=tolerance)
     narration_end, end_issues = _narration_end(words, audio_duration, tolerance)
-    issues: list[str] = [*word_issues, *end_issues]
+    coverage_issues = _wordboundary_coverage_issues(blocks, words)
+    issues: list[str] = [*word_issues, *coverage_issues, *end_issues]
 
     has_timing = any(word.has_timing for word in words)
     word_blocks, alignment_issues, alignment_source = _assign_words_to_blocks(
@@ -1261,14 +1294,15 @@ def segment_narration(
         )
     issues.extend(timeline_issues)
 
-    if word_issues:
+    if word_issues or coverage_issues:
         for sentence in sentences:
             if any(
                 "missing timing" in issue
                 or "missing start" in issue
                 or "missing end" in issue
+                or "WordBoundary stream is incomplete" in issue
                 for issue in word_issues
-            ):
+            ) or coverage_issues:
                 if EXC_PARTIAL_WORD_BOUNDARIES not in sentence.reasons:
                     sentence.reasons.append(EXC_PARTIAL_WORD_BOUNDARIES)
             if any("overlap" in issue or "end < start" in issue for issue in word_issues):
