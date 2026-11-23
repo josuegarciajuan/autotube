@@ -250,7 +250,8 @@ Commit `b824ec07` (`feat: aislamiento opt-in y snapshot visual por generación l
  10 files changed, 1485 insertions(+), 14 deletions(-)
 ```
 
-El commit documental de cierre añade únicamente este archivo.
+Los commits documentales de cierre añaden este archivo y una corrección de
+supuestos en `docs/P01_1_visual_baseline.md`; no tocan código ni tests.
 
 ## 13. Notas de decisión
 
