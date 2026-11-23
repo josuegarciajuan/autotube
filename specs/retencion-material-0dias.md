@@ -94,8 +94,8 @@ fichero local. No quedan referencias colgantes a rutas borradas.
   versionadas en `deploy/autotube-media-retention.{service,timer}`.
   Ejecuta en una pasada, con `flock` anti-solapamiento y prioridad baja
   (`Nice=10`, IO best-effort):
-  1. `scripts/cleanup_residuals_batch.py --execute --min-age-hours 24`
-     (material de entidades subidas + huérfanos/caché),
+  1. `scripts/cleanup_residuals_batch.py --execute --entity-videos --entity-shorts --dead-videos --orphans --min-age-hours 24`
+     (material de entidades **confirmadas públicas** + huérfanos/caché),
   2. `scripts/purge_logs_and_backups.py --execute --days 14`
      (logs rotados + backups de BD viejos; **los archivos trackeados en git se
      omiten**, p. ej. los `autotube.db.bak*` versionados, para no ensuciar el árbol).
@@ -111,6 +111,10 @@ fichero local. No quedan referencias colgantes a rutas borradas.
 ## 6. Reglas de seguridad (nunca relajadas)
 
 1. Nunca borrar material de una entidad **no** confirmada como subida.
+   Se exige evidencia de publicación pública en YouTube
+   (`yt_visibility='public'` o `actual_published_at`/`published_verified_at`
+   no nulos, y `status='published'` en shorts). Un `yt_video_id` privado,
+   programado o en revisión **no** autoriza el borrado.
 2. Nunca borrar un asset **compartido** que otra entidad pendiente referencia
    (`protected_refs`).
 3. Nunca borrar rutas en `media_file_locks` ni de vídeos en `error` recientes

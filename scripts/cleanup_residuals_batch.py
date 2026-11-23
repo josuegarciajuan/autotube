@@ -127,8 +127,17 @@ def format_size(bytes_val: float) -> str:
 
 
 def _uploaded_videos(db, canal=None):
+    """Vídeos con publicación confirmada en YouTube.
+
+    Solo se considera seguro borrar el material de un vídeo cuando YouTube ya
+    lo sirve públicamente. `yt_video_id` a secas no basta: una subida privada,
+    programada o pendiente de revisión todavía puede necesitar el MP4.
+    """
     q = ("SELECT v.id FROM videos v LEFT JOIN channels c ON v.channel_id=c.id "
-         "WHERE v.yt_video_id IS NOT NULL AND v.yt_video_id != ''")
+         "WHERE v.yt_video_id IS NOT NULL AND v.yt_video_id != '' "
+         "  AND (v.yt_visibility = 'public' "
+         "       OR v.actual_published_at IS NOT NULL "
+         "       OR v.published_verified_at IS NOT NULL)")
     params = ()
     if canal:
         q += " AND c.slug = ?"
@@ -137,8 +146,11 @@ def _uploaded_videos(db, canal=None):
 
 
 def _uploaded_shorts(db, canal=None):
+    """Shorts con publicación real confirmada (mismo criterio que los vídeos)."""
     q = ("SELECT s.id FROM shorts s LEFT JOIN channels c ON s.channel_id=c.id "
-         "WHERE s.youtube_id IS NOT NULL AND s.youtube_id != ''")
+         "WHERE s.youtube_id IS NOT NULL AND s.youtube_id != '' "
+         "  AND s.status = 'published' "
+         "  AND (s.actual_published_at IS NOT NULL OR s.yt_visibility = 'public')")
     params = ()
     if canal:
         q += " AND c.slug = ?"
