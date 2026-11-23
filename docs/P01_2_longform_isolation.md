@@ -308,14 +308,14 @@ supuestos en `docs/P01_1_visual_baseline.md`; no tocan código ni tests.
 
 ## 16. Matriz de aceptación P01.2
 
-> Correspondencia de los AC de P01.2 según el alcance de esta subfase. Las
-> definiciones literales no están en el repositorio; se documenta el mapeo.
+> La numeración oficial de AC-P01-06..08 se recibió en P01.3. Esta tabla se
+> corrigió para alinearla, conservando toda la evidencia y los tests originales.
 
 | Criterio | Qué exige | Evidencia | Estado |
 |---|---|---|---|
-| **AC-P01-06** | Opt-in explícito, OFF por defecto, limitado a long-form y reversible; sin reutilizar flags existentes | §3, §15; `pipeline/longform_visual/config.py`; tests `test_default_disabled`, `test_strategy_activation_is_explicit`, `test_env_activation_requires_job_scope`, `test_existing_flags_do_not_enable_longform_optin` | **VERIFIED** |
-| **AC-P01-07** | Snapshot inmutable por generación, aislado entre jobs, constante entre fases/reanudaciones o límite documentado | §4, §6-§8; `pipeline/longform_visual/snapshot.py`; `api/services/full_pipeline_worker.py:1224-1259`; tests `test_snapshot_is_scoped_to_one_job`, `test_snapshots_do_not_contaminate_each_other`, `test_snapshot_is_immutable_and_integrity_checked`, `test_resume_restores_snapshot_and_never_retro_enables` | **VERIFIED** (worker subprocess; límite in-process documentado en §7/§14) |
-| **AC-P01-08** | Contrato de escena tipado, validable y serializable; legacy OFF y shorts intactos | §5-§6, §9-§10; `pipeline/longform_visual/contract.py`; tests del contrato, `test_legacy_off_path_is_equivalent`, `test_shorts_do_not_adopt_longform_contract` | **VERIFIED** |
+| **AC-P01-06** | Aislamiento explícito y reversible: opt-in OFF por defecto, sin propagación a shorts, snapshot inmutable por generación, reanudación coherente, contrato tipado/serializable, sin activar P02–P05 | §3-§8, §15; `pipeline/longform_visual/{config,snapshot,contract}.py`; tests `test_default_disabled`, `test_env_activation_requires_job_scope`, `test_snapshot_is_immutable_and_integrity_checked`, `test_checkpoint_helpers_persist_and_restore_snapshot`, `test_resume_restores_snapshot_and_never_retro_enables` | **VERIFIED** (worker subprocess; límite in-process documentado en §7/§14) |
+| **AC-P01-07** | Equivalencia legacy con opt-in OFF: mismo punto de entrada, orden de proveedores/fallbacks, escenas, timestamps, IDs y entradas del renderizador; sin LLM/IA/Pollo adicionales | §9; `test_legacy_off_path_is_equivalent`, `test_media_fetcher.py`, `test_scene_timing.py`, `test_scene_ranges.py` | **VERIFIED** |
+| **AC-P01-08** | Shorts intactos: no adoptan contrato ni flag, sin cambios de duración/zoompan/timestamps/publicación/upload ni defaults | §10; `test_shorts_do_not_adopt_longform_contract`, `test_shorts_kenburns_duration.py`, `test_shorts_renderer_regression.py`, `test_shorts_atomic_publish.py`; `git diff` sin archivos de shorts | **VERIFIED** |
 
 ## 17. Cierre
 

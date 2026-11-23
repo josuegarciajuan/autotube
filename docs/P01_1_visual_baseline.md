@@ -24,6 +24,11 @@ Stable Diffusion (sin abrir los pesos ni descargar nada). No se han hecho
 `checkout`, `reset`, `clean`, `rebase`, `merge`, `push` ni commit de cambios
 ajenos.
 
+> **Nota de referencias (P01.3):** los números de línea de este documento
+> corresponden al snapshot de P01.1 (`de49bdc4`). Tras la integración de P01.2
+> los offsets de `pipeline/media_fetcher.py` se desplazaron; la referencia
+> estable es el **nombre de función**, verificado en el código actual.
+
 ## 1. Puntos de entrada del flujo long-form
 
 El pipeline de vídeo largo no llama a `MediaFetcher` desde el renderizador, sino
