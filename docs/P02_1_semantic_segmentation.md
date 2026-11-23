@@ -15,8 +15,8 @@
 | Rama | `work/20261122033558-autotube-plan-e576b0f8` |
 | Worktree | `/root/.opencode-worktrees/autotube/20261122033558-autotube-plan-e576b0f8` |
 | HEAD inicial de P02.1 | `6f862fe6c4ec402835120bd76ee4acdaed7fd4af` |
-| HEAD de código/tests | `9846dca89babb80ca31ad1d1501399377be0756f` |
-| HEAD final de la subfase | commit documental que añade este archivo (hijo de `9846dca8`); `git rev-parse HEAD` lo muestra |
+| HEAD de código/tests | `1c66956bbea840b1a7811ed2863f9f3742457a55` |
+| HEAD final de la subfase | commit documental que actualiza este archivo (hijo de `1c66956b`); `git rev-parse HEAD` lo muestra |
 | Estado inicial | limpio (`git status --short` vacío, `git diff --check` vacío) |
 
 No se accedió al repositorio principal, a bases de datos productivas, a
@@ -45,13 +45,18 @@ No implementado (P02.2):
 
 ## 3. Archivos modificados
 
-Commit `9846dca8` (`feat: segmentación semántica long-form basada en WordBoundary`):
+Commits funcionales de P02.1:
+
+- `9846dca8` (`feat: segmentación semántica long-form basada en WordBoundary`)
+  añade el segmentador, el contrato ampliado y los tests.
+- `1c66956b` (`fix: detectar WordBoundary incompletos en segmentación long-form`)
+  añade la comprobación simétrica texto↔WordBoundary y su test de regresión.
 
 ```text
  pipeline/longform_visual/__init__.py    |   36 ++
  pipeline/longform_visual/contract.py    |   65 ++
- pipeline/longform_visual/segmentation.py | ~1300 (nuevo)
- tests/test_p02_semantic_segmentation.py |  ~620 (nuevo)
+ pipeline/longform_visual/segmentation.py | ~1350 (nuevo)
+ tests/test_p02_semantic_segmentation.py |  ~650 (nuevo)
 ```
 
 El commit documental añade únicamente este informe. No hay cambios en
@@ -85,6 +90,11 @@ shorts, TTS, scheduling, upload, publicación ni SuperServer.
 5. Los WordBoundary sin timing se conservan para el texto, pero no se usan como
    ancla temporal; las frases afectadas se marcan
    `partial_word_boundaries`.
+6. Se reutiliza `narration_verify.wordboundary_report` (sin ASR ni modelo) para
+   detectar **registros ausentes** en el stream: si la cobertura cae por debajo
+   del umbral vigente o hay una omisión contigua, los fragmentos se marcan
+   `partial_word_boundaries`. La comprobación es simétrica con la expansión de
+   números, así que no produce falsos positivos por “1935” ↔ “mil novecientos…”.
 
 ### 4.3 Alineación texto ↔ bloques ↔ WordBoundary
 
@@ -229,7 +239,7 @@ silencio.
 
 | Comando | Resultado |
 |---|---|
-| `python3 -m pytest -q tests/test_p02_semantic_segmentation.py` | **21 passed** |
+| `python3 -m pytest -q tests/test_p02_semantic_segmentation.py` | **22 passed** |
 | `python3 -m pytest -q tests/test_longform_visual_optin.py tests/test_scene_timing.py tests/test_scene_ranges.py` | **47 passed** |
 | `python3 -m pytest -q tests/test_media_fetcher.py tests/test_media_fetcher_optimizations.py tests/test_media_budget_degrade.py tests/test_config_bridge_canonical.py tests/test_scene_ranges.py tests/test_scene_timing.py` | **91 passed** |
 | `python3 -m pytest -q tests/test_video_editor.py tests/test_shorts.py tests/test_shorts_atomic_publish.py tests/test_shorts_kenburns_duration.py tests/test_shorts_renderer_regression.py` | **91 passed, 1 skipped** |
@@ -250,6 +260,7 @@ silencio.
 | 7 | Duraciones muy diferentes | `test_very_different_sentence_durations_use_real_word_times` |
 | 8 | WordBoundary no uniformes | `test_non_uniform_word_boundaries_are_respected_exactly` |
 | 9 | WordBoundary incompletos/inconsistentes | `test_incomplete_and_inconsistent_word_boundaries_are_repaired_and_flagged` |
+| 9b | Registro de WordBoundary ausente | `test_missing_wordboundary_record_is_detected_as_incomplete` |
 | 10 | Cobertura sin huecos/solapamientos | `test_temporal_coverage_is_contiguous_across_blocks` + helper en todos los tests |
 | 11 | Integridad y orden del texto | `test_narration_text_is_preserved_without_loss_or_duplication` |
 | 12 | IDs deterministas y únicos | `test_fragment_ids_are_deterministic_unique_and_ordered` |
