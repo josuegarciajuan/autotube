@@ -572,6 +572,44 @@ def test_resume_restores_snapshot_and_never_retro_enables(clean_env):
     assert status == "resume_without_snapshot"
 
 
+def test_checkpoint_helpers_persist_and_restore_snapshot(clean_env):
+    """The durable path is videos.checkpoint_data, exercised end to end."""
+    from api.services.full_pipeline_worker import _load_checkpoint, _save_checkpoint
+
+    class _FakeDB:
+        def __init__(self):
+            self.row = {"checkpoint_data": "{}", "progress_phase": "scrape"}
+
+        def get_video(self, video_id):
+            return dict(self.row)
+
+        def update_video(self, video_id, **updates):
+            self.row.update(updates)
+            return True
+
+    snapshot = build_visual_snapshot(
+        _config(longform_visual_optin=True), job_id="903", env={}
+    )
+    db = _FakeDB()
+
+    assert _save_checkpoint(1, SNAPSHOT_CHECKPOINT_KEY, snapshot.to_dict(), db) is True
+    assert isinstance(db.row.get("checkpoint_data"), str)
+    assert "visual_snapshot" in db.row["checkpoint_data"]
+
+    checkpoint, _, _ = _load_checkpoint(1, db)
+    assert checkpoint[SNAPSHOT_CHECKPOINT_KEY] == snapshot.to_dict()
+
+    restored, status = resolve_job_visual_snapshot(
+        config=_config(),
+        job_id="903",
+        checkpoint=checkpoint,
+        is_resume=True,
+        env={},
+    )
+    assert status == "restored"
+    assert restored == snapshot
+
+
 def test_snapshot_requires_a_job_id(clean_env):
     with pytest.raises(VisualSnapshotError):
         build_visual_snapshot(_config(), job_id="", env={})
