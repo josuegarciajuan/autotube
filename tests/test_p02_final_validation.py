@@ -25,10 +25,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from moviepy import ColorClip, CompositeVideoClip
 from orchestrator import PipelineOrchestrator
 from pipeline.longform_visual import (
-    EXC_BELOW_HARD_MIN_LIMIT,
+    DURATION_EXCEPTION_BLOCK_BOUNDARY,
+    DURATION_EXCEPTION_DOMINANT_SENTENCE,
+    DURATION_EXCEPTION_NARRATIVE_CLOSURE,
+    SEMANTIC_DURATION_FLOOR_SEC,
+    SemanticDurationFloorError,
     VisualSnapshot,
     build_visual_snapshot,
+    segment_narration,
     try_build_semantic_scene_ranges,
+    validate_semantic_scene_ranges,
 )
 from pipeline.media_fetcher import MediaFetcher
 from pipeline.video_editor import VideoEditor
@@ -40,8 +46,12 @@ def _config(
     image_max: float = 7.0,
     video_min: float = 2.0,
     video_max: float = 7.0,
+    scene_min: float = 8.0,
+    scene_max: float = 16.0,
 ) -> dict:
     return {
+        "SCENE_DURATION_MIN": scene_min,
+        "SCENE_DURATION_MAX": scene_max,
         "IMAGE_SCENE_DURATION_MIN": image_min,
         "IMAGE_SCENE_DURATION_MAX": image_max,
         "VIDEO_SCENE_DURATION_MIN": video_min,
@@ -234,110 +244,203 @@ def test_legacy_overlay_span_is_unchanged_without_new_fields():
     )
 
 
-# ── Hard-minimum audit (AGR-015) ────────────────────────────────
+# ── AGR-015 duration policy ─────────────────────────────────────
 
 
-def test_legacy_merges_a_short_block_but_semantic_path_keeps_the_hard_min_gap():
-    """Characterises the unresolved AGR-015 gap with independent expectations."""
+def _single_sentence(duration: float, *, tokens: int = 10):
+    text = " ".join(f"p{i}" for i in range(tokens))
+    words, end = _words(text, step=duration / tokens)
+    return text, words, end
 
-    config = _config(image_min=5.0, image_max=7.0)
-    blocks = _blocks(
-        "Corta.",
-        "Una frase mucho mas larga que ocupa bastante tiempo en la narracion completa.",
+
+def _semantic_one(duration: float, config=None):
+    text, words, end = _single_sentence(duration)
+    return _semantic(_blocks(text), words, end, config=config), end
+
+
+@pytest.mark.parametrize(
+    "duration,needs_exception",
+    [
+        (2.0, True),
+        (2.5, True),
+        (4.0, True),
+        (7.9, True),
+        (8.0, False),
+    ],
+)
+def test_agr015_floor_and_legacy_minimum_boundaries(duration, needs_exception):
+    ranges, end = _semantic_one(duration, config=_config(image_min=2.0, image_max=7.0))
+    scene = ranges[0]
+
+    assert float(scene["duration"]) == pytest.approx(duration)
+    assert scene["duration_policy"] == "semantic_floor_2s"
+    assert float(scene["duration_floor_sec"]) == pytest.approx(SEMANTIC_DURATION_FLOOR_SEC)
+    assert bool(scene["legacy_min_exception"]) is needs_exception
+    if needs_exception:
+        assert scene["duration_exception_reasons"]
+        assert DURATION_EXCEPTION_DOMINANT_SENTENCE in scene["duration_exception_reasons"]
+        assert scene["requires_policy_decision"] is False
+    else:
+        assert scene["duration_exception_reasons"] == []
+    assert float(scene["end"]) == pytest.approx(end)
+
+
+@pytest.mark.parametrize("duration", [1.9, 0.4])
+def test_agr015_below_technical_floor_is_a_controlled_failure(duration):
+    text, words, end = _single_sentence(duration, tokens=1)
+    with pytest.raises(SemanticDurationFloorError, match="technical floor"):
+        _semantic(_blocks(text), words, end)
+
+
+def test_agr015_short_fragment_is_resolved_inside_its_own_block():
+    first_text = "Corta."
+    second_text = "Una frase larga de cinco palabras."
+    first_words, first_end = _words(first_text, step=0.4)
+    second_words, end = _words(second_text, step=1.0, start=first_end)
+    words = first_words + second_words
+    blocks = _blocks(first_text + " " + second_text)
+
+    ranges = _semantic(blocks, words, end, config=_config(image_min=2.0, image_max=7.0))
+
+    # The 0.4 s sentence is grouped with the following sentence of the same
+    # block; no cross-block fusion, no invented time, no sub-2 scene.
+    assert len(ranges) == 1
+    scene = ranges[0]
+    assert float(scene["duration"]) >= SEMANTIC_DURATION_FLOOR_SEC
+    assert scene["legacy_min_exception"] is True
+    assert scene["fragment_sentence_count"] == 2
+    assert scene["duration_exception_reasons"]
+    assert DURATION_EXCEPTION_DOMINANT_SENTENCE in scene["duration_exception_reasons"]
+
+
+def test_agr015_isolated_short_block_stops_semantic_planning():
+    text, words, end = _single_sentence(0.4, tokens=1)
+    with pytest.raises(SemanticDurationFloorError, match="technical floor"):
+        _semantic(_blocks(text), words, end)
+
+
+def test_agr015_causes_are_deterministic_for_multiple_child_scenes():
+    text = "Uno dos tres cuatro cinco. Seis siete ocho nueve diez. Once doce trece catorce quince. Dieciseis diecisiete dieciocho diecinueve veinte."
+    words, end = _words(text, step=1.0)
+    ranges = _semantic(
+        _blocks(text), words, end, config=_config(image_min=2.0, image_max=7.0)
     )
-    words = []
-    cursor = 0.0
-    for block in blocks:
-        block_words, cursor = _words(block["texto"], step=0.4, start=cursor)
-        words.extend(block_words)
-
-    legacy_editor = VideoEditor(config)
-    legacy = legacy_editor._compute_block_ranges(blocks, words, audio_duration=cursor)
-    assert len(legacy) == 1
-    assert legacy[0]["duration"] == pytest.approx(cursor)
-    assert legacy[0]["duration"] >= config["IMAGE_SCENE_DURATION_MIN"]
-
-    semantic = _semantic(blocks, words, cursor, config=config)
-    assert len(semantic) == 2
-    assert semantic[0]["duration"] == pytest.approx(0.4)
-    assert semantic[0]["hard_min_exception"] is True
-    assert EXC_BELOW_HARD_MIN_LIMIT in semantic[0]["semantic_exception_reasons"]
+    assert len(ranges) == 4
+    assert DURATION_EXCEPTION_BLOCK_BOUNDARY in ranges[0]["duration_exception_reasons"]
+    assert ranges[1]["duration_exception_reasons"] == [DURATION_EXCEPTION_DOMINANT_SENTENCE]
+    assert ranges[2]["duration_exception_reasons"] == [DURATION_EXCEPTION_DOMINANT_SENTENCE]
+    assert DURATION_EXCEPTION_NARRATIVE_CLOSURE in ranges[3]["duration_exception_reasons"]
+    assert DURATION_EXCEPTION_BLOCK_BOUNDARY in ranges[3]["duration_exception_reasons"]
 
 
-def test_legacy_single_short_block_also_exposes_the_preexisting_hard_min_gap():
-    """The min is not an end-to-end renderer guard, even on the legacy path."""
+def test_agr015_multiple_causes_survive_contract_serialization():
+    from pipeline.longform_visual import VisualSceneContract
 
-    config = _config(image_min=5.0, image_max=7.0)
+    text = "Uno dos tres cuatro cinco. Seis siete ocho nueve diez. Once doce trece catorce quince. Dieciseis diecisiete dieciocho diecinueve veinte."
+    words, end = _words(text, step=1.0)
+    result = segment_narration(
+        _blocks(text), words, audio_duration=end, config=_config(image_min=2.0, image_max=7.0)
+    )
+    last = result.fragments[-1]
+    assert DURATION_EXCEPTION_NARRATIVE_CLOSURE in last.duration_exception_reasons
+    assert DURATION_EXCEPTION_BLOCK_BOUNDARY in last.duration_exception_reasons
+    restored = VisualSceneContract.from_dict(last.to_dict())
+    assert restored == last
+    assert restored.duration_exception_reasons == last.duration_exception_reasons
+    assert json.loads(json.dumps(last.to_dict()))["duration_exception_reasons"] == list(
+        last.duration_exception_reasons
+    )
+
+
+def test_agr015_missing_or_invalid_cause_is_rejected():
+    ranges, _end = _semantic_one(4.0, config=_config(image_min=2.0, image_max=7.0))
+    missing = [dict(scene) for scene in ranges]
+    missing[0]["duration_exception_reasons"] = []
+    with pytest.raises(ValueError, match="duration exception"):
+        validate_semantic_scene_ranges(missing)
+
+    invalid = [dict(scene) for scene in ranges]
+    invalid[0]["duration_exception_reasons"] = ["other"]
+    with pytest.raises(ValueError, match="invalid duration"):
+        validate_semantic_scene_ranges(invalid)
+
+
+def test_agr015_four_short_sentences_are_split_within_the_block():
+    text = "Uno dos. Tres cuatro. Cinco seis. Siete ocho."
+    words, end = _words(text, step=1.0)
+    ranges = _semantic(
+        _blocks(text), words, end, config=_config(image_min=2.0, image_max=7.0)
+    )
+    assert len(ranges) == 2
+    assert [scene["fragment_sentence_count"] for scene in ranges] == [2, 2]
+    assert all(float(scene["duration"]) == pytest.approx(4.0) for scene in ranges)
+    assert all(scene["legacy_min_exception"] is True for scene in ranges)
+
+
+def test_agr015_long_complete_sentence_keeps_soft_max_exception_without_policy_block():
+    text, words, end = _single_sentence(10.0, tokens=10)
+    ranges = _semantic(_blocks(text), words, end, config=_config(image_min=2.0, image_max=7.0))
+    scene = ranges[0]
+    assert float(scene["duration"]) == pytest.approx(10.0)
+    assert scene["soft_exception"] is True
+    assert scene["requires_policy_decision"] is False
+    assert scene["legacy_min_exception"] is False
+
+
+def test_agr015_legacy_and_shorts_limits_are_unchanged():
+    from config import defaults
+
+    assert defaults.SCENE_DURATION_MIN == 8.0
+    assert defaults.SCENE_DURATION_MAX == 16.0
+    # Legacy still uses its own media limits and is not given the semantic floor.
+    legacy_editor = VideoEditor(_config(image_min=5.0, image_max=7.0))
     blocks = _blocks("Corta.")
-    words, cursor = _words(blocks[0]["texto"], step=0.4)
-    legacy = VideoEditor(config)._compute_block_ranges(
-        blocks, words, audio_duration=cursor,
-    )
-
+    words, end = _words(blocks[0]["texto"], step=0.4)
+    legacy = legacy_editor._compute_block_ranges(blocks, words, audio_duration=end)
     assert len(legacy) == 1
     assert legacy[0]["duration"] == pytest.approx(0.4)
-    assert legacy[0]["duration"] < config["IMAGE_SCENE_DURATION_MIN"]
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AGR-015 blocker: the semantic opt-in path emits a 0.4 s scene below the "
-        "hard minimum instead of using an authorised merge"
-    ),
-)
-def test_semantic_path_should_not_emit_a_scene_below_the_hard_minimum():
-    config = _config(image_min=5.0, image_max=7.0)
-    blocks = _blocks(
-        "Corta.",
-        "Una frase mucho mas larga que ocupa bastante tiempo en la narracion completa.",
-    )
-    words = []
-    cursor = 0.0
-    for block in blocks:
-        block_words, cursor = _words(block["texto"], step=0.4, start=cursor)
-        words.extend(block_words)
-    semantic = _semantic(blocks, words, cursor, config=config)
-
-    assert all(
-        float(scene["duration"]) >= config["IMAGE_SCENE_DURATION_MIN"]
-        for scene in semantic
-    )
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg unavailable")
-def test_renderer_accepts_a_short_interval_but_that_does_not_authorise_it(tmp_path):
-    """Technical viability only: the product hard-min contract is still open."""
-
-    image_path = tmp_path / "short.jpg"
+def test_agr015_two_second_scene_is_renderable(tmp_path):
+    image_path = tmp_path / "two.jpg"
     Image.new("RGB", (320, 180), (90, 50, 20)).save(image_path)
-    output = tmp_path / "short_segment.mp4"
+    output = tmp_path / "two_segment.mp4"
     editor = VideoEditor({**_config(), "FFMPEG_PRESET": "ultrafast"})
     block = {
         "start": 0.0,
-        "end": 0.4,
-        "duration": 0.4,
-        "texto": "Corta.",
+        "end": 2.0,
+        "duration": 2.0,
+        "texto": "Dos segundos.",
         "media_tipo": "imagen",
-        "search_query_en": "short test",
+        "search_query_en": "two second test",
     }
     asset = {"type": "image", "path": str(image_path)}
 
     rendered = editor._render_scene_segment(block, asset, str(output), 0, [])
-
     assert rendered is not None
     assert Path(rendered).exists()
     assert editor._probe_video_duration([rendered]) > 0
-    assert editor._segment_matches_planned_duration(rendered, 0.4)
+    assert editor._segment_matches_planned_duration(rendered, 2.0)
 
 
-def test_concat_preserves_the_planned_short_duration_without_audio_loss():
-    filter_complex, _label = VideoEditor._build_duration_preserving_concat_filter(
-        1, film_grain_opacity=0, vignette_intensity=0,
-        planned_durations=[0.4], fps=24,
+def test_agr015_authorised_sub_legacy_image_scene_keeps_identity():
+    text = "Uno dos tres cuatro cinco seis siete ocho."
+    words, end = _words(text, step=0.5)  # 4 s
+    ranges = _semantic(_blocks(text), words, end, config=_config(image_min=2.0, image_max=7.0))
+    assert len(ranges) == 1
+    assert float(ranges[0]["duration"]) == pytest.approx(4.0)
+    asset = {"type": "image", "path": "/tmp/agr015.jpg"}
+    reconciled, assets = _fetcher()._reconcile_actual_image_fallbacks(
+        [dict(ranges[0])], [asset],
+        fetch_distinct_image=lambda _scene: (_ for _ in ()).throw(
+            AssertionError("no extra request")
+        ),
     )
-    assert "tpad=stop_mode=clone" in filter_complex
-    assert "trim=start=0:end=0.4" in filter_complex or "trim=start=0:end=0.399" in filter_complex
+    assert len(reconciled) == len(assets) == 1
+    assert reconciled[0]["fragment_id"] == ranges[0]["fragment_id"]
+    assert reconciled[0]["media_request_id"] == ranges[0]["media_request_id"]
+    assert reconciled[0]["duration_exception_reasons"] == ranges[0]["duration_exception_reasons"]
 
 
 # ── Fallbacks / traceability ────────────────────────────────────
@@ -399,7 +502,7 @@ def test_resume_from_persisted_snapshot_and_media_checkpoint_is_stable():
     words = []
     cursor = 0.0
     for block in blocks:
-        block_words, cursor = _words(block["texto"], step=0.8, start=cursor)
+        block_words, cursor = _words(block["texto"], step=1.0, start=cursor)
         words.extend(block_words)
     snapshot = _snapshot(_config())
     ranges = _semantic(blocks, words, cursor)

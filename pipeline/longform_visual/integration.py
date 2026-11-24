@@ -28,11 +28,16 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from pipeline.scene_planner import ScenePlanner
 
-from .contract import VisualSceneContract
+from .contract import (
+    ALLOWED_DURATION_EXCEPTION_REASONS,
+    SEMANTIC_DURATION_FLOOR_SEC,
+    VisualSceneContract,
+)
 from .segmentation import (
+    DEFAULT_LEGACY_SCENE_MIN_SEC,
     EXC_ABOVE_SOFT_MAX_LIMIT,
-    EXC_BELOW_HARD_MIN_LIMIT,
     SegmentationResult,
+    SemanticDurationFloorError,
     segment_narration_for_snapshot,
 )
 
@@ -265,16 +270,12 @@ def build_semantic_scene_ranges(
             },
             total_duration,
         )
-        hard_min, soft_max = effective_planner.limits(media_type)
+        _media_hard_min, soft_max = effective_planner.limits(media_type)
         target_dur = effective_planner.target(phase_id, media_type)
         duration = float(fragment.duration)
         above_soft = (
             EXC_ABOVE_SOFT_MAX_LIMIT in fragment.exception_reasons
             or duration > soft_max + tolerance
-        )
-        below_hard = (
-            EXC_BELOW_HARD_MIN_LIMIT in fragment.exception_reasons
-            or duration < hard_min - tolerance
         )
         is_subscene = len(group) > 1
         overlay = _overlay_fields(block, group, group_position)
@@ -302,7 +303,9 @@ def build_semantic_scene_ranges(
             "parent_tipo": tipo,
             "target_dur": float(target_dur),
             "soft_exception": bool(above_soft),
-            "hard_min_exception": bool(below_hard),
+            # Backwards-compatible alias for the old field; AGR-015 uses the
+            # legacy block minimum (8 s) as the exception threshold.
+            "hard_min_exception": bool(fragment.legacy_min_exception),
             "media_request_id": fragment.media_request_id,
             # ── P02.2 semantic identity / traceability ──
             "fragment_id": fragment.fragment_id,
@@ -312,10 +315,14 @@ def build_semantic_scene_ranges(
             "semantic_fragment": True,
             "semantic_order": int(fragment.order),
             "semantic_exception_reasons": list(fragment.exception_reasons),
-            "requires_policy_decision": bool(fragment.requires_policy_decision),
+            "requires_policy_decision": False,
             "timing_source": fragment.timing_source,
             "word_start_index": int(fragment.word_start_index),
             "word_end_index": int(fragment.word_end_index),
+            "duration_policy": fragment.duration_policy,
+            "duration_floor_sec": float(fragment.duration_floor_sec),
+            "legacy_min_exception": bool(fragment.legacy_min_exception),
+            "duration_exception_reasons": list(fragment.duration_exception_reasons),
             "visual_contract": fragment.to_dict(),
         }
         scene.update(overlay)
@@ -371,6 +378,38 @@ def validate_semantic_scene_ranges(
             raise ValueError(
                 f"semantic scene {scene.get('fragment_id')!r} duration mismatch"
             )
+        policy = str(scene.get("duration_policy", "semantic_floor_2s"))
+        floor = float(scene.get("duration_floor_sec", SEMANTIC_DURATION_FLOOR_SEC))
+        if policy == "semantic_floor_2s" and duration < floor - 1e-6:
+            raise SemanticDurationFloorError(
+                f"semantic scene {scene.get('fragment_id')!r} lasts {duration:.3f}s "
+                f"< {floor:.1f}s technical floor"
+            )
+        legacy_min_exception = bool(scene.get("legacy_min_exception", False))
+        duration_reasons = tuple(scene.get("duration_exception_reasons") or ())
+        invalid_reasons = set(duration_reasons) - ALLOWED_DURATION_EXCEPTION_REASONS
+        if invalid_reasons:
+            raise ValueError(
+                f"semantic scene {scene.get('fragment_id')!r} has invalid duration "
+                f"exception reasons {sorted(invalid_reasons)}"
+            )
+        if duration < DEFAULT_LEGACY_SCENE_MIN_SEC - 1e-6:
+            if not legacy_min_exception or not duration_reasons:
+                raise ValueError(
+                    f"semantic scene {scene.get('fragment_id')!r} is below "
+                    f"{DEFAULT_LEGACY_SCENE_MIN_SEC:.1f}s without an authorised "
+                    "duration exception cause"
+                )
+        if legacy_min_exception and not duration_reasons:
+            raise ValueError(
+                f"semantic scene {scene.get('fragment_id')!r} uses the legacy "
+                "minimum exception without a cause"
+            )
+        if duration_reasons and not legacy_min_exception:
+            raise ValueError(
+                f"semantic scene {scene.get('fragment_id')!r} has duration causes "
+                "without legacy_min_exception=True"
+            )
         media_id = str(scene["media_request_id"])
         fragment_id = str(scene["fragment_id"])
         if media_id in seen_media:
@@ -409,6 +448,18 @@ def validate_semantic_scene_ranges(
             if str(scene["parent_block_id"]) != fragment.parent_block_id:
                 raise ValueError(
                     f"semantic scene {fragment.fragment_id!r} lost its parent block"
+                )
+            if bool(scene.get("legacy_min_exception")) != fragment.legacy_min_exception:
+                raise ValueError(
+                    f"semantic scene {fragment.fragment_id!r} lost its AGR-015 "
+                    "duration exception flag"
+                )
+            if list(scene.get("duration_exception_reasons") or ()) != list(
+                fragment.duration_exception_reasons
+            ):
+                raise ValueError(
+                    f"semantic scene {fragment.fragment_id!r} lost its AGR-015 "
+                    "duration exception causes"
                 )
 
 

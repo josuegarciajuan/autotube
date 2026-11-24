@@ -2050,6 +2050,8 @@ class PipelineOrchestrator:
             _voice_dur = None
 
         if self._visual_snapshot is not None and timestamps and bloques:
+            from pipeline.longform_visual.segmentation import SemanticDurationFloorError
+
             try:
                 from pipeline.longform_visual.integration import (
                     resolve_scene_tolerance,
@@ -2074,6 +2076,16 @@ class PipelineOrchestrator:
                         getattr(self._visual_snapshot, "snapshot_id", "-"),
                     )
                     return semantic_ranges
+            except SemanticDurationFloorError:
+                # AGR-015: a semantic scene below 2 s cannot be produced without
+                # fusing blocks or inventing time.  Never fall back to legacy
+                # here: that would silently use the legacy merge path.
+                logger.error(
+                    "[%s] P02.3 semantic duration floor violation — aborting "
+                    "semantic planning instead of delegating to legacy",
+                    self.canal,
+                )
+                raise
             except Exception as exc:  # noqa: BLE001 - fail-open to legacy
                 logger.warning(
                     "[%s] P02.2 semantic scene planning failed "
@@ -2098,6 +2110,7 @@ class PipelineOrchestrator:
 
         try:
             import json
+            from pipeline.longform_visual.segmentation import SemanticDurationFloorError
 
             # Get bloques from script
             bloques_raw = script.get("bloques") or script.get("bloques_json")
@@ -2121,6 +2134,8 @@ class PipelineOrchestrator:
                     )
                     logger.info("[%s] Computed %d scene ranges from TTS timestamps "
                                 "(each subscene gets its own media)", self.canal, len(scene_ranges))
+                except SemanticDurationFloorError:
+                    raise
                 except Exception as e:
                     logger.warning("[%s] Could not compute scene ranges: %s", self.canal, e)
 

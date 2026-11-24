@@ -22,7 +22,12 @@ from .config import (
     resolve_longform_visual_config,
 )
 from .contract import (
+    ALLOWED_DURATION_EXCEPTION_REASONS,
     DEFAULT_TIME_TOLERANCE_SEC,
+    DURATION_EXCEPTION_BLOCK_BOUNDARY,
+    DURATION_EXCEPTION_DOMINANT_SENTENCE,
+    DURATION_EXCEPTION_NARRATIVE_CLOSURE,
+    SEMANTIC_DURATION_FLOOR_SEC,
     VisualContractError,
     VisualSceneContract,
     build_visual_contract,
@@ -49,6 +54,7 @@ from .segmentation import (
     EXC_ZERO_DURATION_SENTENCE_MERGED,
     NarrationWord,
     SegmentationResult,
+    SemanticDurationFloorError,
     SemanticSegmentationError,
     SentenceSpan,
     segment_narration,
@@ -66,7 +72,11 @@ from .integration import (
 )
 
 __all__ = [
+    "ALLOWED_DURATION_EXCEPTION_REASONS",
     "DEFAULT_TIME_TOLERANCE_SEC",
+    "DURATION_EXCEPTION_BLOCK_BOUNDARY",
+    "DURATION_EXCEPTION_DOMINANT_SENTENCE",
+    "DURATION_EXCEPTION_NARRATIVE_CLOSURE",
     "EXC_ABOVE_SOFT_MAX_LIMIT",
     "EXC_BELOW_HARD_MIN_LIMIT",
     "EXC_BLOCK_ALIGNMENT_FALLBACK",
@@ -86,7 +96,9 @@ __all__ = [
     "SEMANTIC_SCENE_KEY",
     "SNAPSHOT_CHECKPOINT_KEY",
     "SNAPSHOT_SCHEMA_VERSION",
+    "SEMANTIC_DURATION_FLOOR_SEC",
     "SegmentationResult",
+    "SemanticDurationFloorError",
     "SemanticSegmentationError",
     "SentenceSpan",
     "VisualContractError",

@@ -20,10 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from orchestrator import PipelineOrchestrator
 from pipeline.longform_visual import (
+    DURATION_EXCEPTION_BLOCK_BOUNDARY,
+    DURATION_EXCEPTION_DOMINANT_SENTENCE,
+    DURATION_EXCEPTION_NARRATIVE_CLOSURE,
     EXC_ABOVE_SOFT_MAX_LIMIT,
-    EXC_BELOW_HARD_MIN_LIMIT,
     EXC_SHORT_SENTENCES_GROUPED,
     SEMANTIC_SCENE_KEY,
+    SemanticDurationFloorError,
     VisualSnapshot,
     build_visual_snapshot,
     resolve_longform_visual_config,
@@ -42,8 +45,12 @@ def _config(
     video_min: float = 4.0,
     video_max: float = 6.0,
     tolerance: float = 0.15,
+    scene_min: float = 8.0,
+    scene_max: float = 16.0,
 ) -> dict:
     return {
+        "SCENE_DURATION_MIN": scene_min,
+        "SCENE_DURATION_MAX": scene_max,
         "IMAGE_SCENE_DURATION_MIN": image_min,
         "IMAGE_SCENE_DURATION_MAX": image_max,
         "VIDEO_SCENE_DURATION_MIN": video_min,
@@ -265,16 +272,28 @@ def test_audio_and_subtitles_are_not_touched_by_the_integration_module():
 # ── Durations ───────────────────────────────────────────────────
 
 
-def test_scene_below_hard_min_is_preserved_and_flagged():
-    blocks = _blocks("Corta.")
-    words, end = _words(blocks[0]["texto"], step=0.4)
+def test_scene_below_legacy_min_at_floor_is_authorised_with_causes():
+    blocks = _blocks("Dos palabras.")
+    words, end = _words(blocks[0]["texto"], step=1.0)
     ranges = _build(blocks, words, end, _snapshot(config=_config(image_min=5.0, image_max=7.0)))
 
     scene = ranges[0]
+    assert scene["duration"] == pytest.approx(2.0)
+    assert scene["legacy_min_exception"] is True
     assert scene["hard_min_exception"] is True
-    assert scene["requires_policy_decision"] is True
-    assert EXC_BELOW_HARD_MIN_LIMIT in scene["semantic_exception_reasons"]
-    assert scene["duration"] == pytest.approx(0.4)
+    assert scene["requires_policy_decision"] is False
+    assert scene["duration_policy"] == "semantic_floor_2s"
+    assert scene["duration_floor_sec"] == pytest.approx(2.0)
+    assert DURATION_EXCEPTION_DOMINANT_SENTENCE in scene["duration_exception_reasons"]
+    assert DURATION_EXCEPTION_NARRATIVE_CLOSURE in scene["duration_exception_reasons"]
+    assert DURATION_EXCEPTION_BLOCK_BOUNDARY in scene["duration_exception_reasons"]
+
+
+def test_scene_below_technical_floor_is_a_controlled_failure():
+    blocks = _blocks("Corta.")
+    words, end = _words(blocks[0]["texto"], step=0.4)
+    with pytest.raises(SemanticDurationFloorError, match="technical floor"):
+        _build(blocks, words, end, _snapshot(config=_config(image_min=5.0, image_max=7.0)))
 
 
 def test_scene_above_soft_max_is_preserved_and_flagged():
@@ -286,7 +305,8 @@ def test_scene_above_soft_max_is_preserved_and_flagged():
     scene = ranges[0]
     assert len(ranges) == 1
     assert scene["soft_exception"] is True
-    assert scene["requires_policy_decision"] is True
+    assert scene["requires_policy_decision"] is False
+    assert scene["legacy_min_exception"] is False
     assert EXC_ABOVE_SOFT_MAX_LIMIT in scene["semantic_exception_reasons"]
     assert scene["duration"] == pytest.approx(end)
 
@@ -638,20 +658,32 @@ def test_orchestrator_uses_semantic_path_when_snapshot_enabled():
 
     assert ranges and ranges[0][SEMANTIC_SCENE_KEY] is True
     assert orch.video_editor.legacy_calls == 0
-    assert ranges[0]["hard_min_exception"] is False
+    assert ranges[0]["legacy_min_exception"] is True
+    assert ranges[0]["duration_exception_reasons"]
+
+
+def test_orchestrator_aborts_floor_violation_instead_of_legacy():
+    blocks = _blocks("Corta.")
+    words, end = _words(blocks[0]["texto"], step=0.4)
+    snapshot = _snapshot(config=_config(image_min=2.0, image_max=7.0))
+    orch = _orchestrator(_config(image_min=5.0, image_max=7.0), snapshot)
+
+    with pytest.raises(SemanticDurationFloorError, match="technical floor"):
+        orch._compute_scene_ranges_for_media(blocks, words, {"timestamps": words})
+    assert orch.video_editor.legacy_calls == 0
 
 
 def test_orchestrator_snapshot_wins_over_mutable_config_limits():
-    blocks = _blocks("Una frase de tres palabras.")
+    blocks = _blocks("uno dos tres cuatro cinco seis siete ocho nueve")
     words, end = _words(blocks[0]["texto"], step=1.0)
-    # Snapshot says min 2 s; the mutable channel config says min 5 s.
-    snapshot = _snapshot(config=_config(image_min=2.0, image_max=10.0))
-    orch = _orchestrator(_config(image_min=5.0, image_max=7.0), snapshot)
+    # Snapshot says soft max 10 s; the mutable channel config says 7 s.
+    snapshot = _snapshot(config=_config(image_min=2.0, image_max=10.0, scene_min=8.0))
+    orch = _orchestrator(_config(image_min=5.0, image_max=7.0, scene_min=8.0), snapshot)
 
     ranges = orch._compute_scene_ranges_for_media(blocks, words, {"timestamps": words})
 
-    assert ranges[0]["hard_min_exception"] is False
-    assert EXC_BELOW_HARD_MIN_LIMIT not in ranges[0]["semantic_exception_reasons"]
+    assert ranges[0]["soft_exception"] is False
+    assert EXC_ABOVE_SOFT_MAX_LIMIT not in ranges[0]["semantic_exception_reasons"]
 
 
 def test_orchestrator_falls_back_to_legacy_when_snapshot_disabled():

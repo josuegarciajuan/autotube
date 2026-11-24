@@ -25,6 +25,21 @@ ALLOWED_TIMING_SOURCES = frozenset({
     "proportional_fallback",
     "unavailable",
 })
+ALLOWED_DURATION_POLICIES = frozenset({"legacy", "semantic_floor_2s"})
+
+# AGR-015 (operator-approved): semantic long-form scenes may be shorter than
+# the legacy 8 s block minimum, but never below the 2 s technical floor.  Every
+# such scene must carry at least one of these causes.
+DURATION_EXCEPTION_DOMINANT_SENTENCE = "dominant_complete_sentence"
+DURATION_EXCEPTION_NARRATIVE_CLOSURE = "narrative_closure"
+DURATION_EXCEPTION_BLOCK_BOUNDARY = "block_boundary"
+DURATION_EXCEPTION_ORDER = (
+    DURATION_EXCEPTION_DOMINANT_SENTENCE,
+    DURATION_EXCEPTION_NARRATIVE_CLOSURE,
+    DURATION_EXCEPTION_BLOCK_BOUNDARY,
+)
+ALLOWED_DURATION_EXCEPTION_REASONS = frozenset(DURATION_EXCEPTION_ORDER)
+SEMANTIC_DURATION_FLOOR_SEC = 2.0
 
 _IMAGE_TYPES = frozenset({"imagen", "image", "photo", "foto", "stock_image", "ai_image"})
 _VIDEO_TYPES = frozenset({"video", "clip", "stock_video"})
@@ -93,10 +108,11 @@ class VisualSceneContract:
     # ── P02.1 additive metadata (optional; legacy payloads round-trip) ──
     # ``order`` is the fragment position in the narration, while
     # ``sentence_count`` records how many complete sentences were grouped.
-    # ``exception_reasons`` is empty when the preferred 1-2 sentence shape and
-    # the existing numeric scene limits are both satisfied.  ``timing_source``
-    # and the inclusive WordBoundary indexes keep the fragment traceable to the
-    # authoritative narration timeline.
+    # ``exception_reasons`` holds the historical P02.1 semantic exceptions.
+    # AGR-015 duration exceptions live in ``legacy_min_exception`` +
+    # ``duration_exception_reasons`` so they are never confused with the
+    # historical reasons.  ``timing_source`` and the inclusive WordBoundary
+    # indexes keep the fragment traceable to the authoritative timeline.
     order: int = 0
     sentence_count: int = 1
     exception_reasons: tuple[str, ...] = ()
@@ -104,6 +120,11 @@ class VisualSceneContract:
     timing_source: str = "word_boundary"
     word_start_index: int = -1
     word_end_index: int = -1
+    # ── P02.3 AGR-015 duration policy (additive) ──
+    duration_policy: str = "legacy"
+    duration_floor_sec: float = 0.0
+    legacy_min_exception: bool = False
+    duration_exception_reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not str(self.parent_block_id).strip():
@@ -156,6 +177,44 @@ class VisualSceneContract:
             )
         object.__setattr__(self, "word_start_index", start_word)
         object.__setattr__(self, "word_end_index", end_word)
+        if self.duration_policy not in ALLOWED_DURATION_POLICIES:
+            raise VisualContractError(
+                f"duration_policy {self.duration_policy!r} is not one of "
+                f"{sorted(ALLOWED_DURATION_POLICIES)}"
+            )
+        floor = _as_float(self.duration_floor_sec, "duration_floor_sec")
+        if floor < 0.0:
+            raise VisualContractError("duration_floor_sec must be >= 0")
+        if self.duration_policy == "semantic_floor_2s" and floor < SEMANTIC_DURATION_FLOOR_SEC:
+            raise VisualContractError(
+                "semantic_floor_2s duration_policy requires duration_floor_sec >= 2.0"
+            )
+        duration_reasons = self.duration_exception_reasons
+        if isinstance(duration_reasons, str):
+            duration_reasons = (duration_reasons,) if duration_reasons.strip() else ()
+        else:
+            duration_reasons = tuple(
+                str(reason) for reason in (duration_reasons or ()) if str(reason).strip()
+            )
+        invalid = set(duration_reasons) - ALLOWED_DURATION_EXCEPTION_REASONS
+        if invalid:
+            raise VisualContractError(
+                f"invalid duration exception reasons: {sorted(invalid)}"
+            )
+        if self.legacy_min_exception and not duration_reasons:
+            raise VisualContractError(
+                "legacy_min_exception requires at least one duration exception reason"
+            )
+        if duration_reasons and not self.legacy_min_exception:
+            raise VisualContractError(
+                "duration exception reasons require legacy_min_exception=True"
+            )
+        if self.duration_policy == "semantic_floor_2s" and duration < floor - 1e-6:
+            raise VisualContractError(
+                f"semantic scene duration {duration} is below the technical floor {floor}"
+            )
+        object.__setattr__(self, "duration_floor_sec", floor)
+        object.__setattr__(self, "duration_exception_reasons", duration_reasons)
 
     def duration_matches_tolerance(self, tolerance: float = DEFAULT_TIME_TOLERANCE_SEC) -> bool:
         if tolerance < 0.0:
@@ -181,6 +240,10 @@ class VisualSceneContract:
             "timing_source": str(self.timing_source),
             "word_start_index": int(self.word_start_index),
             "word_end_index": int(self.word_end_index),
+            "duration_policy": str(self.duration_policy),
+            "duration_floor_sec": float(self.duration_floor_sec),
+            "legacy_min_exception": bool(self.legacy_min_exception),
+            "duration_exception_reasons": list(self.duration_exception_reasons),
         }
 
     @classmethod
@@ -210,6 +273,10 @@ class VisualSceneContract:
                 timing_source=str(payload.get("timing_source", "word_boundary")),
                 word_start_index=payload.get("word_start_index", -1),
                 word_end_index=payload.get("word_end_index", -1),
+                duration_policy=str(payload.get("duration_policy", "legacy")),
+                duration_floor_sec=payload.get("duration_floor_sec", 0.0),
+                legacy_min_exception=bool(payload.get("legacy_min_exception", False)),
+                duration_exception_reasons=payload.get("duration_exception_reasons", ()),
             )
         except KeyError as exc:
             raise VisualContractError(f"missing contract field: {exc}") from exc

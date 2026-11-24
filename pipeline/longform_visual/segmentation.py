@@ -15,10 +15,13 @@ Design rules
   sentences are allowed only with an explicit, stable exception reason (very
   short sentences merged to satisfy the existing hard minimum, missing word
   boundaries, etc.).
-* Existing numeric limits are read from ``ScenePlanner`` / channel config.  No
-  limit is modified here.  A hard/soft conflict is reported through
-  ``exception_reasons`` + ``requires_policy_decision`` instead of being
-  silently resolved (AGR-015).
+* AGR-015 (operator-approved): long-form semantic scenes may be shorter than
+  the legacy block minimum (8 s by default), but never below a hard technical
+  floor of 2.0 s.  Every scene below the legacy minimum must carry at least one
+  authorised cause (dominant complete sentence, narrative closure, block
+  boundary).  The legacy 8/16 limits remain untouched for legacy and shorts.
+  A scene below 2 s is a controlled failure: the planner never fuses blocks,
+  invents time or delegates to the legacy duration reconciliation.
 * When the data is insufficient, the fallback is explicit.  With no reliable
   word timing at all, proportional allocation over the known audio duration is
   the last resort and every affected fragment is flagged
@@ -34,11 +37,16 @@ from __future__ import annotations
 import difflib
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Sequence
 
 from .contract import (
     DEFAULT_TIME_TOLERANCE_SEC,
+    DURATION_EXCEPTION_BLOCK_BOUNDARY,
+    DURATION_EXCEPTION_DOMINANT_SENTENCE,
+    DURATION_EXCEPTION_NARRATIVE_CLOSURE,
+    DURATION_EXCEPTION_ORDER,
+    SEMANTIC_DURATION_FLOOR_SEC,
     VisualSceneContract,
     _normalise_media_type,
 )
@@ -79,6 +87,13 @@ REASON_ORDER = (
 class SemanticSegmentationError(ValueError):
     """Raised when an honest temporal timeline cannot be produced."""
 
+
+class SemanticDurationFloorError(SemanticSegmentationError):
+    """Raised when a semantic scene would fall below the 2 s technical floor."""
+
+
+DEFAULT_LEGACY_SCENE_MIN_SEC = 8.0
+SEMANTIC_DURATION_POLICY = "semantic_floor_2s"
 
 # ── Public result types ──────────────────────────────────────────
 
@@ -234,6 +249,7 @@ class _BlockInfo:
     text: str
     search_context: str
     media_type: str
+    tipo: str
 
 
 # ── Text helpers ─────────────────────────────────────────────────
@@ -403,6 +419,7 @@ def _build_text_model(
                 text=text,
                 search_context=_block_search_context(block),
                 media_type=_block_media_type(block, media_type),
+                tipo=str(block.get("tipo", "desarrollo")),
             )
         )
         if not text:
@@ -1055,11 +1072,11 @@ def _group_duration(group: Sequence[_Sentence]) -> float:
 
 def _valid_partition(
     group: Sequence[_Sentence],
-    hard_min: float,
+    floor_min: float,
     soft_max: float,
     tolerance: float,
 ) -> list[list[_Sentence]] | None:
-    """Return a valid 1–2+ chunk partition, or None when hard min blocks it."""
+    """Return a valid 1–2+ chunk partition, or None when the floor blocks it."""
 
     count = len(group)
     if count < 2:
@@ -1073,7 +1090,7 @@ def _valid_partition(
             duration = float(group[end - 1].end) - float(group[start].start)
             if duration > soft_max + tolerance:
                 break
-            if duration < hard_min - tolerance:
+            if duration < floor_min - 1e-6:
                 continue
             if reachable[end] is None:
                 reachable[end] = [*reachable[start], end]
@@ -1089,7 +1106,7 @@ def _valid_partition(
 
 def _initial_groups(
     sentences: Sequence[_Sentence],
-    hard_min: float,
+    floor_min: float,
     soft_max: float,
     tolerance: float,
 ) -> list[list[_Sentence]]:
@@ -1103,7 +1120,7 @@ def _initial_groups(
             groups.append([sentence])
             index += 1
             continue
-        if duration >= hard_min - tolerance:
+        if duration >= floor_min - 1e-6:
             if index + 1 < count:
                 combined = float(sentences[index + 1].end) - float(sentence.start)
                 if combined <= soft_max + tolerance:
@@ -1116,26 +1133,26 @@ def _initial_groups(
 
         end = index
         total = duration
-        while total < hard_min - tolerance and end + 1 < count:
+        while total < floor_min - 1e-6 and end + 1 < count:
             end += 1
             total = float(sentences[end].end) - float(sentence.start)
-            if total >= hard_min - tolerance:
+            if total >= floor_min - 1e-6:
                 break
         groups.append(list(sentences[index:end + 1]))
         index = end + 1
     return groups
 
 
-def _merge_below_hard_min(
+def _merge_below_floor(
     groups: list[list[_Sentence]],
-    hard_min: float,
+    floor_min: float,
     tolerance: float,
 ) -> list[list[_Sentence]]:
     result: list[list[_Sentence]] = []
     index = 0
     while index < len(groups):
         group = groups[index]
-        if _group_duration(group) < hard_min - tolerance:
+        if _group_duration(group) < floor_min - 1e-6:
             if result:
                 result[-1] = [*result[-1], *group]
             elif index + 1 < len(groups):
@@ -1152,10 +1169,11 @@ def _merge_below_hard_min(
 def _group_reasons(
     group: Sequence[_Sentence],
     *,
-    hard_min: float,
+    floor_min: float,
+    legacy_min: float,
     soft_max: float,
     tolerance: float,
-) -> tuple[tuple[str, ...], bool]:
+) -> tuple[tuple[str, ...], bool, bool]:
     reasons: list[str] = []
     for sentence in group:
         for reason in sentence.reasons:
@@ -1167,24 +1185,27 @@ def _group_reasons(
     requires_policy_decision = False
     if duration > soft_max + tolerance:
         reasons.append(EXC_ABOVE_SOFT_MAX_LIMIT)
-        requires_policy_decision = True
-    if duration < hard_min - tolerance:
+        # Soft max is a soft contract; a complete sentence may exceed it when
+        # splitting would break semantic integrity.  This is not an unresolved
+        # product decision (AGR-015 resolves the hard minimum only).
+    if duration < floor_min - 1e-6:
         reasons.append(EXC_BELOW_HARD_MIN_LIMIT)
         requires_policy_decision = True
     ordered = [reason for reason in REASON_ORDER if reason in reasons]
     ordered.extend(reason for reason in reasons if reason not in ordered)
-    return tuple(ordered), requires_policy_decision
+    legacy_min_exception = duration < legacy_min - 1e-6
+    return tuple(ordered), requires_policy_decision, legacy_min_exception
 
 
 def _select_groups(
     sentences: Sequence[_Sentence],
     *,
-    hard_min: float,
+    floor_min: float,
     soft_max: float,
     tolerance: float,
 ) -> list[list[_Sentence]]:
-    groups = _initial_groups(sentences, hard_min, soft_max, tolerance)
-    groups = _merge_below_hard_min(groups, hard_min, tolerance)
+    groups = _initial_groups(sentences, floor_min, soft_max, tolerance)
+    groups = _merge_below_floor(groups, floor_min, tolerance)
 
     rebalanced: list[list[_Sentence]] = []
     for group in groups:
@@ -1192,12 +1213,72 @@ def _select_groups(
             len(group) > 1
             and _group_duration(group) > soft_max + tolerance
         ):
-            partition = _valid_partition(group, hard_min, soft_max, tolerance)
+            partition = _valid_partition(group, floor_min, soft_max, tolerance)
             if partition:
                 rebalanced.extend(partition)
                 continue
         rebalanced.append(group)
     return rebalanced
+
+
+def _assign_duration_exception_reasons(
+    fragments: Sequence[VisualSceneContract],
+    block_infos: Sequence[_BlockInfo],
+    legacy_min: float,
+) -> list[VisualSceneContract]:
+    """Apply the operator-approved AGR-015 duration policy to fragments.
+
+    Every semantic scene below the legacy block minimum must carry at least one
+    authorised cause.  The causes are deterministic and serialisable; the
+    technical 2 s floor is enforced before this function builds a contract.
+    """
+
+    if not fragments:
+        return []
+    block_tipo = {
+        info.parent_block_id: info.tipo for info in block_infos
+    }
+    groups: dict[str, list[VisualSceneContract]] = {}
+    for fragment in fragments:
+        groups.setdefault(fragment.parent_block_id, []).append(fragment)
+    last_fragment_id = fragments[-1].fragment_id
+
+    updated: list[VisualSceneContract] = []
+    for fragment in fragments:
+        if fragment.duration < SEMANTIC_DURATION_FLOOR_SEC - 1e-6:
+            raise SemanticDurationFloorError(
+                f"semantic scene {fragment.fragment_id!r} lasts "
+                f"{fragment.duration:.3f}s < {SEMANTIC_DURATION_FLOOR_SEC:.1f}s "
+                "technical floor"
+            )
+        if not fragment.legacy_min_exception:
+            updated.append(fragment)
+            continue
+
+        group = groups[fragment.parent_block_id]
+        reasons: list[str] = [DURATION_EXCEPTION_DOMINANT_SENTENCE]
+        if fragment.fragment_id in (group[0].fragment_id, group[-1].fragment_id):
+            reasons.append(DURATION_EXCEPTION_BLOCK_BOUNDARY)
+        if fragment.fragment_id == last_fragment_id or (
+            block_tipo.get(fragment.parent_block_id, "") in ("cierre", "reflexion")
+            and fragment.fragment_id == group[-1].fragment_id
+        ):
+            reasons.append(DURATION_EXCEPTION_NARRATIVE_CLOSURE)
+        ordered = tuple(
+            reason for reason in DURATION_EXCEPTION_ORDER if reason in reasons
+        )
+        if not ordered:
+            raise SemanticSegmentationError(
+                f"semantic scene {fragment.fragment_id!r} uses the legacy minimum "
+                "exception without an authorised cause"
+            )
+        if fragment.duration < legacy_min - 1e-6 and not ordered:
+            raise SemanticSegmentationError(
+                f"semantic scene {fragment.fragment_id!r} is below {legacy_min:.1f}s "
+                "without a duration exception cause"
+            )
+        updated.append(replace(fragment, duration_exception_reasons=ordered))
+    return updated
 
 
 # ── Public API ───────────────────────────────────────────────────
@@ -1212,6 +1293,26 @@ def _planner(config: Any):
         except Exception:  # noqa: BLE001 - pure fallback for isolated tests
             config = {}
     return ScenePlanner(config)
+
+
+def _config_value(config: Any, name: str, default: Any = None) -> Any:
+    if config is None:
+        return default
+    if isinstance(config, Mapping):
+        return config.get(name, default)
+    return getattr(config, name, default)
+
+
+def _legacy_scene_min(config: Any) -> float:
+    """Legacy block minimum (8 s by default), kept only as exception threshold."""
+
+    try:
+        value = float(
+            _config_value(config, "SCENE_DURATION_MIN", DEFAULT_LEGACY_SCENE_MIN_SEC)
+        )
+    except (TypeError, ValueError):
+        value = DEFAULT_LEGACY_SCENE_MIN_SEC
+    return max(SEMANTIC_DURATION_FLOOR_SEC, value)
 
 
 def _combine_timing_sources(fragments: Sequence[VisualSceneContract]) -> str:
@@ -1324,6 +1425,8 @@ def segment_narration(
     sentences = _repair_zero_durations(sentences, narration_end, tolerance)
 
     planner = _planner(config)
+    legacy_min = _legacy_scene_min(config)
+    floor_min = SEMANTIC_DURATION_FLOOR_SEC
     fragments: list[VisualSceneContract] = []
     seen_ids: set[str] = set()
     order = 0
@@ -1335,9 +1438,9 @@ def segment_narration(
             run_end += 1
         run = sentences[index:run_end]
         block_info = block_infos[block_index]
-        hard_min, soft_max = planner.limits(block_info.media_type)
+        _media_hard_min, soft_max = planner.limits(block_info.media_type)
         groups = _select_groups(
-            run, hard_min=hard_min, soft_max=soft_max, tolerance=tolerance
+            run, floor_min=floor_min, soft_max=soft_max, tolerance=tolerance
         )
 
         for local_index, group in enumerate(groups):
@@ -1347,9 +1450,18 @@ def segment_narration(
                 raise SemanticSegmentationError(
                     f"block {block_index} fragment {local_index}: non-positive duration"
                 )
-            reasons, requires_policy = _group_reasons(
+            duration = end - start
+            if duration < floor_min - 1e-6:
+                raise SemanticDurationFloorError(
+                    f"block {block_index} fragment {local_index} lasts "
+                    f"{duration:.3f}s < {floor_min:.1f}s technical floor; "
+                    "the semantic planner cannot produce a valid scene without "
+                    "fusing blocks or inventing time"
+                )
+            reasons, requires_policy, legacy_exception = _group_reasons(
                 group,
-                hard_min=hard_min,
+                floor_min=floor_min,
+                legacy_min=legacy_min,
                 soft_max=soft_max,
                 tolerance=tolerance,
             )
@@ -1411,11 +1523,20 @@ def segment_narration(
                     timing_source=timing_source,
                     word_start_index=word_start,
                     word_end_index=word_end,
+                    duration_policy=SEMANTIC_DURATION_POLICY,
+                    duration_floor_sec=floor_min,
+                    legacy_min_exception=legacy_exception,
+                    duration_exception_reasons=(
+                        (DURATION_EXCEPTION_DOMINANT_SENTENCE,)
+                        if legacy_exception
+                        else ()
+                    ),
                 )
             )
             order += 1
         index = run_end
 
+    fragments = _assign_duration_exception_reasons(fragments, block_infos, legacy_min)
     _validate_fragments(fragments, narration_end)
     _validate_text_integrity(fragments, block_infos)
 

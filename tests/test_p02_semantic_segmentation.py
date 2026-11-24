@@ -19,14 +19,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pipeline.longform_visual import (
+    DURATION_EXCEPTION_BLOCK_BOUNDARY,
+    DURATION_EXCEPTION_DOMINANT_SENTENCE,
+    DURATION_EXCEPTION_NARRATIVE_CLOSURE,
     EXC_ABOVE_SOFT_MAX_LIMIT,
-    EXC_BELOW_HARD_MIN_LIMIT,
     EXC_MISSING_WORD_BOUNDARIES,
     EXC_PARTIAL_WORD_BOUNDARIES,
     EXC_SHORT_SENTENCES_GROUPED,
     EXC_TEMPORAL_FALLBACK_PROPORTIONAL,
     EXC_WORD_BOUNDARY_REPAIRED,
     SegmentationResult,
+    SemanticDurationFloorError,
     SemanticSegmentationError,
     VisualSceneContract,
     build_visual_snapshot,
@@ -44,8 +47,12 @@ def _config(
     image_max: float = 7.0,
     video_min: float = 4.0,
     video_max: float = 6.0,
+    scene_min: float = 8.0,
+    scene_max: float = 16.0,
 ) -> dict:
     return {
+        "SCENE_DURATION_MIN": scene_min,
+        "SCENE_DURATION_MAX": scene_max,
         "IMAGE_SCENE_DURATION_MIN": image_min,
         "IMAGE_SCENE_DURATION_MAX": image_max,
         "VIDEO_SCENE_DURATION_MIN": video_min,
@@ -100,7 +107,7 @@ def _assert_contiguous(result: SegmentationResult) -> None:
 # ── 1. Short sentence ────────────────────────────────────────────
 
 
-def test_single_short_sentence_is_one_fragment_with_limit_exception():
+def test_single_short_sentence_at_technical_floor_uses_agr015_exception():
     text = "Una frase muy corta."
     words, end = _words(text, step=0.5)
     result = segment_narration(
@@ -116,8 +123,14 @@ def test_single_short_sentence_is_one_fragment_with_limit_exception():
     assert fragment.narrative_fragment == text
     assert fragment.start_time == 0.0
     assert fragment.end_time == pytest.approx(end)
-    assert EXC_BELOW_HARD_MIN_LIMIT in fragment.exception_reasons
-    assert fragment.requires_policy_decision is True
+    assert fragment.duration == pytest.approx(2.0)
+    assert fragment.requires_policy_decision is False
+    assert fragment.duration_policy == "semantic_floor_2s"
+    assert fragment.duration_floor_sec == pytest.approx(2.0)
+    assert fragment.legacy_min_exception is True
+    assert DURATION_EXCEPTION_DOMINANT_SENTENCE in fragment.duration_exception_reasons
+    assert DURATION_EXCEPTION_NARRATIVE_CLOSURE in fragment.duration_exception_reasons
+    assert DURATION_EXCEPTION_BLOCK_BOUNDARY in fragment.duration_exception_reasons
     assert fragment.timing_source == "word_boundary"
     _assert_contiguous(result)
 
@@ -185,7 +198,8 @@ def test_long_sentence_is_not_split_without_a_real_boundary():
     assert fragment.sentence_count == 1
     assert fragment.narrative_fragment == text
     assert EXC_ABOVE_SOFT_MAX_LIMIT in fragment.exception_reasons
-    assert fragment.requires_policy_decision is True
+    assert fragment.requires_policy_decision is False
+    assert fragment.legacy_min_exception is False
     _assert_contiguous(result)
 
 
@@ -446,18 +460,18 @@ def test_exception_registry_distinguishes_soft_and_hard_limit_conflicts():
         config=_config(image_min=5.0, image_max=7.0),
     )
     assert EXC_ABOVE_SOFT_MAX_LIMIT in long_result.fragments[0].exception_reasons
-    assert long_result.fragments[0].requires_policy_decision is True
+    assert long_result.fragments[0].requires_policy_decision is False
+    assert long_result.fragments[0].legacy_min_exception is False
 
     tiny_text = "Corta."
     tiny_words, tiny_end = _words(tiny_text, step=0.4)
-    tiny_result = segment_narration(
-        [{"texto": tiny_text, "media_tipo": "imagen"}],
-        tiny_words,
-        audio_duration=tiny_end,
-        config=_config(image_min=5.0, image_max=7.0),
-    )
-    assert EXC_BELOW_HARD_MIN_LIMIT in tiny_result.fragments[0].exception_reasons
-    assert tiny_result.fragments[0].requires_policy_decision is True
+    with pytest.raises(SemanticDurationFloorError, match="technical floor"):
+        segment_narration(
+            [{"texto": tiny_text, "media_tipo": "imagen"}],
+            tiny_words,
+            audio_duration=tiny_end,
+            config=_config(image_min=5.0, image_max=7.0),
+        )
 
 
 def test_missing_word_boundaries_use_explicit_proportional_fallback():
