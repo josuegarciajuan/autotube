@@ -1,5 +1,11 @@
 # P02.1 — Segmentación semántica visual basada en WordBoundary
 
+> **Actualización P02.3 (AGR-015 resuelto).** La política de duración descrita
+> en las secciones 4.5, 6 y 9 es histórica. En el modo semántico long-form
+> actual rige un suelo técnico absoluto de **2,0 s**; las escenas de 2–8 s son
+> válidas con causa obligatoria y se prohíbe fusionar bloques. Ver
+> `docs/P02_3_final_validation.md`.
+
 > Checkpoint de la subfase **P02.1**. Construye y prueba un segmentador
 > long-form aislado que agrupa frases completas y usa los WordBoundary reales
 > como fuente temporal. **No** se conecta al pipeline productivo, **no** se

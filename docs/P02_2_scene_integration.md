@@ -1,5 +1,11 @@
 # P02.2 — Integración de duración, ScenePlanner y fallbacks visuales
 
+> **Actualización P02.3 (AGR-015 resuelto).** El tratamiento de las escenas
+> semánticas por debajo del mínimo legacy cambió: rige un suelo técnico de
+> **2,0 s**, las escenas de 2–8 s se autorizan con causa explícita y no se
+> fusionan bloques ni se delega en la reconciliación legacy. Ver
+> `docs/P02_3_final_validation.md`.
+
 > Checkpoint de la subfase **P02.2**. Conecta el segmentador semántico de P02.1
 > con la planificación visual long-form, la correspondencia
 > fragmento→escena→recurso, el fallback vídeo→imagen y los overlays. Todo el
