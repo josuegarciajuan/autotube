@@ -1,5 +1,5 @@
-"""Long-form visual boundary (P01.2), semantic segmenter (P02.1) and scene
-integration (P02.2).
+"""Long-form visual boundary (P01.2), semantic segmenter (P02.1), scene
+integration (P02.2) and per-fragment visual queries (P03.1).
 
 The package is OFF by default and scoped to long-form:
 
@@ -7,10 +7,11 @@ The package is OFF by default and scoped to long-form:
 * a typed/validated/serialisable scene contract,
 * a WordBoundary-driven semantic fragmenter (P02.1),
 * conversion of fragments to the existing long-form scene-range contract and
-  opt-in wiring helpers (P02.2).
+  opt-in wiring helpers (P02.2),
+* per-subscene LLM visual queries with deterministic fallback (P03.1).
 
 Nothing in this package is imported by the shorts pipeline.  Provider ranking,
-LLM queries and visual generation are out of scope.
+provider ranking and visual generation are out of scope.
 """
 
 from .config import (
@@ -70,9 +71,22 @@ from .integration import (
     try_build_semantic_scene_ranges,
     validate_semantic_scene_ranges,
 )
+from .fragment_queries import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_MAX_QUERY_CHARS,
+    FragmentQuery,
+    FragmentQueryStats,
+    SOURCE_DETERMINISTIC,
+    SOURCE_INHERITED,
+    SOURCE_LLM,
+    build_fragment_queries,
+    validate_fragment_query,
+)
 
 __all__ = [
     "ALLOWED_DURATION_EXCEPTION_REASONS",
+    "DEFAULT_BATCH_SIZE",
+    "DEFAULT_MAX_QUERY_CHARS",
     "DEFAULT_TIME_TOLERANCE_SEC",
     "DURATION_EXCEPTION_BLOCK_BOUNDARY",
     "DURATION_EXCEPTION_DOMINANT_SENTENCE",
@@ -87,6 +101,8 @@ __all__ = [
     "EXC_TEMPORAL_FALLBACK_PROPORTIONAL",
     "EXC_WORD_BOUNDARY_REPAIRED",
     "EXC_ZERO_DURATION_SENTENCE_MERGED",
+    "FragmentQuery",
+    "FragmentQueryStats",
     "JOB_IDS_ENV",
     "JOB_ID_ENV",
     "LONGFORM_VISUAL_CONFIG_KEY",
@@ -97,6 +113,9 @@ __all__ = [
     "SNAPSHOT_CHECKPOINT_KEY",
     "SNAPSHOT_SCHEMA_VERSION",
     "SEMANTIC_DURATION_FLOOR_SEC",
+    "SOURCE_DETERMINISTIC",
+    "SOURCE_INHERITED",
+    "SOURCE_LLM",
     "SegmentationResult",
     "SemanticDurationFloorError",
     "SemanticSegmentationError",
@@ -107,6 +126,7 @@ __all__ = [
     "VisualSnapshotError",
     "build_visual_contract",
     "build_visual_contracts",
+    "build_fragment_queries",
     "build_visual_snapshot",
     "build_semantic_scene_ranges",
     "is_semantic_scene",
@@ -118,5 +138,6 @@ __all__ = [
     "snapshot_visual_config",
     "split_sentences",
     "try_build_semantic_scene_ranges",
+    "validate_fragment_query",
     "validate_semantic_scene_ranges",
 ]

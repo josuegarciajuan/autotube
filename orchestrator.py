@@ -2068,6 +2068,11 @@ class PipelineOrchestrator:
                     tolerance=tolerance,
                 )
                 if semantic_ranges:
+                    # P03.1: attach one visual query per semantic subscene.
+                    # The P01.2 snapshot is the opt-in flag for the whole
+                    # long-form visual path; with it disabled this helper is
+                    # never reached and the legacy block query is untouched.
+                    self._maybe_enrich_fragment_queries(semantic_ranges, bloques)
                     logger.info(
                         "[%s] P02.2 semantic scene ranges: %d fragments "
                         "(snapshot=%s)",
@@ -2096,6 +2101,79 @@ class PipelineOrchestrator:
 
         return self.video_editor._compute_block_ranges(
             bloques, timestamps, audio_duration=_voice_dur,
+        )
+
+    def _maybe_enrich_fragment_queries(
+        self,
+        scene_ranges: list[dict],
+        bloques: list[dict],
+    ) -> None:
+        """P03.1 — attach ``fragment_query`` to each semantic subscene.
+
+        This is deliberately fail-open and side-effect free for media
+        selection: it only writes ``fragment_query`` /
+        ``fragment_query_source`` on the already-built scenes and reuses the
+        existing script-generator LLM failover client.  ``search_query_en`` is
+        left untouched; P03.2 will connect the new field to
+        ``MediaFetcher._build_query_pool``.
+        """
+        if not scene_ranges or not bloques:
+            return
+
+        # Do not instantiate the script generator from a partially-built
+        # orchestrator (unit tests / legacy callers).  By the media phase the
+        # real pipeline has already generated the script, so it is present.
+        script_gen = getattr(self, "_script_gen", None)
+        if script_gen is None:
+            return
+
+        try:
+            from pipeline.longform_visual.fragment_queries import (
+                FragmentQueryStats,
+                build_fragment_queries,
+            )
+
+            stats = FragmentQueryStats(enabled=True)
+
+            def _llm_call(**kwargs):
+                return script_gen._call_with_failover(
+                    phase="fragment_queries",
+                    thinking=False,
+                    **kwargs,
+                )
+
+            queries = build_fragment_queries(
+                scene_ranges,
+                narrative_context=bloques,
+                theme_context=getattr(self, "_theme_context", None),
+                llm_call=_llm_call,
+                enabled=True,
+                stats=stats,
+            )
+        except Exception as exc:  # noqa: BLE001 - never break media planning
+            logger.warning(
+                "[%s] P03.1 fragment query enrichment failed (fail-open, "
+                "legacy queries remain authoritative): %s",
+                self.canal, exc,
+            )
+            return
+
+        by_fragment = {query.fragment_id: query for query in queries}
+        for scene in scene_ranges:
+            fragment_id = str(scene.get("fragment_id") or "")
+            query = by_fragment.get(fragment_id)
+            if query is None:
+                continue
+            scene["fragment_query"] = query.query
+            scene["fragment_query_source"] = query.source
+
+        self._last_fragment_query_stats = stats.to_dict()
+        logger.info(
+            "[%s] P03.1 fragment queries attached to %d/%d scenes (%s)",
+            self.canal,
+            len(by_fragment),
+            len(scene_ranges),
+            stats.to_dict(),
         )
 
     def phase_media(self, script: dict, audio_data: Optional[dict] = None, job_id: int = None) -> Optional[list[dict]]:
