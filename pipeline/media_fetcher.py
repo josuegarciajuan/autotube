@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 # P03.2 — sentinel to distinguish "no P01.2 snapshot attribute" (unit/legacy
 # callers built with ``object.__new__``) from an explicit ``None`` (flag OFF).
 _VISUAL_SNAPSHOT_UNSET = object()
-_P03_FRAGMENT_QUERY_SOURCE_LLM = "llm"
 
 # ── Pollinations circuit breaker (oct 2026) ───────────────────────────────
 # The free Pollinations endpoint is frequently walled with HTTP 402 (Payment
@@ -3677,10 +3676,12 @@ class MediaFetcher:
           - the era anchor is appended to EVERY non-timeless variant;
           - deduplicated, every variant fits the provider ``max_len``.
 
-        P03.2: a valid P03.1 ``fragment_query`` (source ``llm``) is prepended
-        when the long-form visual flag is enabled.  The rest of the legacy
-        ladder is kept as fallback and the final list is exact-deduplicated.
-        Without that override the returned list is byte-equivalent to legacy.
+        P03.2/P03.3: a valid P03.1 ``fragment_query`` (source ``llm``) is
+        prepended when the long-form visual flag is enabled.  P03.3 selects
+        deterministically among several declared candidates.  The rest of the
+        legacy ladder is kept as fallback and the final list is
+        exact-deduplicated.  Without an override the returned list is
+        byte-equivalent to legacy.
 
         Returns deduplicated list of non-empty queries.
         """
@@ -3887,12 +3888,16 @@ class MediaFetcher:
         return ordered
 
     def _preferred_fragment_query(self, scene: dict, ctx) -> str:
-        """Return a valid P03.1 ``fragment_query`` or ``""``.
+        """Return a valid P03.1/P03.3 fragment query or ``""``.
 
-        The override is used only when:
-        * the P01.2 long-form flag is enabled;
-        * the scene carries ``fragment_query_source == "llm"`` (or no source);
-        * the query passes the existing P03.1 validator.
+        P03.3 adds deterministic selection among several candidates while
+        preserving P03.2 exactly for a single ``fragment_query``:
+
+        * the P01.2 long-form flag must be enabled;
+        * only ``fragment_query_source == "llm"`` candidates are eligible
+          (missing source remains accepted for P03.2 compatibility);
+        * every candidate passes the P03.1 validator;
+        * the first valid candidate in discovery order wins.
 
         P03.1 fallbacks (``inherited`` / ``deterministic``) and invalid queries
         return ``""`` so ``_build_query_pool`` keeps the exact legacy output.
@@ -3900,34 +3905,28 @@ class MediaFetcher:
 
         if not isinstance(scene, dict):
             return ""
-        normalised = self._normalise_query_text(scene.get("fragment_query"))
-        if not normalised:
-            return ""
-        source = self._normalise_query_text(
-            scene.get("fragment_query_source") or ""
-        ).lower()
-        if source and source != _P03_FRAGMENT_QUERY_SOURCE_LLM:
-            return ""
         if not self._fragment_query_opt_in_active():
             return ""
 
         try:
             from pipeline.longform_visual.fragment_queries import (
-                validate_fragment_query,
+                select_fragment_query,
             )
 
-            error = validate_fragment_query(
-                normalised, max_chars=100, theme_context=ctx,
+            selected = select_fragment_query(
+                scene, ctx, enabled=True, max_chars=100,
             )
         except Exception:  # noqa: BLE001 - fail-open to legacy pool
-            error = None if "\n" not in normalised and len(normalised) <= 100 else "invalid"
-        if error:
-            logger.debug(
-                "P03.2 ignoring fragment_query %r (%s) — legacy pool kept",
-                normalised[:80], error,
-            )
             return ""
-        return normalised
+        if selected is None:
+            if self._normalise_query_text(scene.get("fragment_query")):
+                logger.debug(
+                    "P03.2/P03.3 ignoring fragment query for scene %s — "
+                    "legacy pool kept",
+                    scene.get("fragment_id", "-"),
+                )
+            return ""
+        return self._normalise_query_text(selected.query)
 
     # ── Relevance & anachronism filtering (v9) ─────────────────
 

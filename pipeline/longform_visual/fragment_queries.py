@@ -24,6 +24,11 @@ Integration (P03.2): the orchestrator stores the result on each scene as
 the valid ``llm`` query in ``_build_query_pool`` (and ``fetch_for_block``),
 then falls back to the unchanged legacy pool.  Queries from a P03.1 fallback
 are ignored so the legacy output stays byte-equivalent.
+
+P03.3 adds :func:`select_fragment_query` for scenes that declare several
+candidates.  Selection stays deterministic (first valid ``llm`` candidate in
+declared order) and the provider/benchmark harness lives in
+``fragment_query_benchmark`` (opt-in, injected callables, no real calls here).
 """
 
 from __future__ import annotations
@@ -53,6 +58,19 @@ _FRAGMENT_ID_KEYS = ("fragment_id", "media_request_id", "id")
 _LOCAL_TEXT_KEYS = ("fragment_text", "texto", "narrative_fragment", "text", "narration")
 _INHERITED_QUERY_KEYS = ("search_query_en", "search_context", "query_context")
 _PARENT_ID_KEYS = ("parent_block_id", "asset_idx", "block_idx")
+_FRAGMENT_QUERY_CANDIDATE_KEYS = (
+    "fragment_query_candidates",
+    "fragment_queries",
+    "query_candidates",
+)
+_FRAGMENT_QUERY_SOURCE_KEYS = ("fragment_query_source", "query_source", "source")
+_FRAGMENT_QUERY_VALUE_KEYS = (
+    "query",
+    "fragment_query",
+    "search_query_en",
+    "search_query",
+    "text",
+)
 
 # Separators that would break provider-side query concatenation.
 _INVALID_SEPARATORS = re.compile(r"[|;`{}<>]")
@@ -124,6 +142,27 @@ class FragmentQuery:
             "source": self.source,
             "parent_block_id": self.parent_block_id,
             "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class FragmentQueryCandidate:
+    """One declarative query candidate found on a final scene.
+
+    ``source`` is normalised lowercase (``llm`` / ``inherited`` /
+    ``deterministic`` / empty).  ``index`` is the original discovery order and
+    is used only for deterministic tie-breaking.
+    """
+
+    query: str
+    source: str = ""
+    index: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "query": self.query,
+            "source": self.source,
+            "index": int(self.index),
         }
 
 
@@ -513,6 +552,161 @@ def validate_fragment_query(
         anchor = None
     if anchor and anachronism_hits(text):
         return "anachronism"
+    return None
+
+
+def _normalise_query_value(value: Any) -> str:
+    """Minimal query normalisation shared by P03.2/P03.3 selection."""
+
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def inherited_query_for_scene(scene: Any) -> str:
+    """Return the scene's legacy inherited query (search_query_en/context)."""
+
+    if not isinstance(scene, Mapping):
+        return ""
+    return _scene_inherited_query(scene)
+
+
+def _candidate_query_value(item: Any) -> str:
+    if isinstance(item, Mapping):
+        for key in _FRAGMENT_QUERY_VALUE_KEYS:
+            if key in item:
+                value = item.get(key)
+                if value is not None:
+                    return _normalise_query_value(value)
+        return ""
+    return _normalise_query_value(item)
+
+
+def _candidate_source_value(item: Any, scene_source: str) -> str:
+    raw: Any = None
+    if isinstance(item, Mapping):
+        for key in _FRAGMENT_QUERY_SOURCE_KEYS:
+            if key in item and item.get(key) is not None:
+                raw = item.get(key)
+                break
+    if raw is None:
+        raw = scene_source
+    return _normalise_query_value(raw).lower()
+
+
+def _scene_query_source(scene: Mapping[str, Any]) -> str:
+    for key in ("fragment_query_source", "query_source"):
+        value = scene.get(key)
+        if value is not None and str(value).strip():
+            return _normalise_query_value(value).lower()
+    return ""
+
+
+def collect_fragment_query_candidates(scene: Any) -> list[FragmentQueryCandidate]:
+    """Collect all declarative fragment-query candidates from a scene.
+
+    Discovery order is deterministic and preserves the P03.2 precedence:
+
+    1. the single ``fragment_query`` field;
+    2. ``fragment_query_candidates``;
+    3. ``fragment_queries``;
+    4. ``query_candidates``.
+
+    Each container may be a string, a candidate mapping or a list/tuple of
+    those.  Exact duplicate ``(query, source)`` pairs are removed preserving
+    the first appearance.  No query is validated here; selection does that.
+    """
+
+    if not isinstance(scene, Mapping):
+        return []
+
+    scene_source = _scene_query_source(scene)
+    raw_items: list[Any] = []
+
+    single = scene.get("fragment_query")
+    if single is not None:
+        if isinstance(single, (list, tuple)):
+            raw_items.extend(single)
+        else:
+            raw_items.append(single)
+
+    for key in _FRAGMENT_QUERY_CANDIDATE_KEYS:
+        value = scene.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            raw_items.extend(value)
+        elif isinstance(value, Mapping):
+            # A candidate object, or a deterministic ``id -> query`` mapping.
+            if any(name in value for name in _FRAGMENT_QUERY_VALUE_KEYS):
+                raw_items.append(value)
+            else:
+                raw_items.extend(value.values())
+        else:
+            raw_items.append(value)
+
+    candidates: list[FragmentQueryCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(raw_items):
+        query = _candidate_query_value(item)
+        if not query:
+            continue
+        source = _candidate_source_value(item, scene_source)
+        key = (query, source)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            FragmentQueryCandidate(
+                query=query,
+                source=source,
+                index=index,
+            )
+        )
+    return candidates
+
+
+def select_fragment_query(
+    scene: Any,
+    theme_context: Any = None,
+    *,
+    enabled: bool = False,
+    max_chars: int = DEFAULT_MAX_QUERY_CHARS,
+) -> FragmentQuery | None:
+    """Deterministically select one valid ``llm`` fragment query.
+
+    Selection rules (P03.3, preserving P03.2):
+
+    * ``enabled=False`` (default) never selects anything;
+    * only candidates whose source is ``llm`` (or absent, for P03.2
+      compatibility) are eligible;
+    * every candidate must pass :func:`validate_fragment_query`;
+    * the first eligible candidate in discovery order wins
+      (``fragment_query`` → candidate list order).
+
+    Returns ``None`` when no eligible/valid candidate exists, so callers can
+    fall back to the unchanged P03.2/legacy behavior.
+    """
+
+    if not enabled or not isinstance(scene, Mapping):
+        return None
+
+    parent_block_id = _scene_parent_id(scene, 0)
+    fragment_id = _scene_fragment_id(scene, 0)
+    limit = max(1, int(max_chars or DEFAULT_MAX_QUERY_CHARS))
+
+    for candidate in collect_fragment_query_candidates(scene):
+        if candidate.source and candidate.source != SOURCE_LLM:
+            continue
+        error = validate_fragment_query(
+            candidate.query, max_chars=limit, theme_context=theme_context,
+        )
+        if error:
+            continue
+        return FragmentQuery(
+            fragment_id=fragment_id,
+            query=candidate.query,
+            source=SOURCE_LLM,
+            parent_block_id=parent_block_id,
+        )
     return None
 
 
@@ -927,11 +1121,15 @@ def build_fragment_queries(
 __all__ = [
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_MAX_QUERY_CHARS",
+    "FragmentQueryCandidate",
     "FragmentQuery",
     "FragmentQueryStats",
     "SOURCE_DETERMINISTIC",
     "SOURCE_INHERITED",
     "SOURCE_LLM",
     "build_fragment_queries",
+    "collect_fragment_query_candidates",
+    "inherited_query_for_scene",
+    "select_fragment_query",
     "validate_fragment_query",
 ]

@@ -1,7 +1,7 @@
-"""P03.1 — offline tests for per-fragment long-form visual queries.
+"""P03.1–P03.3 — offline tests for per-fragment long-form visual queries.
 
-All tests are deterministic: the LLM is always a local fake and no provider,
-network, TTS, audio or database service is touched.
+All tests are deterministic: the LLM is always a local fake, providers are
+injected callables and no network, TTS, audio or database service is touched.
 """
 
 from __future__ import annotations
@@ -20,7 +20,17 @@ from pipeline.longform_visual.fragment_queries import (
     SOURCE_INHERITED,
     SOURCE_LLM,
     build_fragment_queries,
+    collect_fragment_query_candidates,
+    inherited_query_for_scene,
+    select_fragment_query,
     validate_fragment_query,
+)
+from pipeline.longform_visual.fragment_query_benchmark import (
+    PROVIDER_FALLBACK,
+    QUERY_SOURCE_INHERITED,
+    QUERY_SOURCE_LLM,
+    benchmark_fragment_queries,
+    collect_benchmark_queries,
 )
 from pipeline.theme_extractor import ThemeContext
 from pipeline.longform_visual import build_visual_snapshot
@@ -469,6 +479,7 @@ def test_shorts_query_builder_is_not_wired_to_the_new_module(monkeypatch):
 
     source = inspect.getsource(shorts_media)
     assert "fragment_queries" not in source
+    assert "fragment_query_benchmark" not in source
     assert "longform_visual" not in source
 
     def forbidden(*_args, **_kwargs):
@@ -807,3 +818,249 @@ def test_p03_2_shorts_query_pool_ignores_fragment_query():
     assert build_shorts_pool(with_fragment, theme_ctx=None) == build_shorts_pool(
         block, theme_ctx=None,
     )
+
+
+# ── P03.3: deterministic selection among fragment-query candidates ──
+
+
+def test_p03_3_collect_candidates_keeps_declared_order_and_sources():
+    scene = _pool_scene(
+        fragment_query_source=SOURCE_LLM,
+        fragment_queries=[
+            "consulta de escena en español",
+            {"query": "merchant weighing gold scale", "fragment_query_source": SOURCE_INHERITED},
+            {"query": "merchant weighing gold scale", "fragment_query_source": SOURCE_LLM},
+            {"query": "archer shooting arrows medieval", "fragment_query_source": SOURCE_LLM},
+        ],
+    )
+
+    candidates = collect_fragment_query_candidates(scene)
+
+    assert [candidate.query for candidate in candidates] == [
+        "consulta de escena en español",
+        "merchant weighing gold scale",
+        "merchant weighing gold scale",
+        "archer shooting arrows medieval",
+    ]
+    assert [candidate.source for candidate in candidates] == [
+        SOURCE_LLM, SOURCE_INHERITED, SOURCE_LLM, SOURCE_LLM,
+    ]
+
+
+def test_p03_3_selects_first_valid_llm_candidate_deterministically():
+    scene = _pool_scene(
+        fragment_query_source=SOURCE_LLM,
+        fragment_queries=[
+            "consulta de escena en español",
+            {"query": "merchant weighing gold scale", "fragment_query_source": SOURCE_INHERITED},
+            {"query": "merchant weighing gold scale", "fragment_query_source": SOURCE_LLM},
+            {"query": "archer shooting arrows medieval", "fragment_query_source": SOURCE_LLM},
+        ],
+    )
+
+    selected = select_fragment_query(scene, enabled=True)
+
+    assert selected is not None
+    assert selected.query == "merchant weighing gold scale"
+    assert selected.source == SOURCE_LLM
+
+
+def test_p03_3_single_fragment_query_keeps_p03_2_priority():
+    scene = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+        fragment_queries=["archer shooting arrows medieval"],
+    )
+
+    selected = select_fragment_query(scene, enabled=True)
+
+    assert selected is not None
+    assert selected.query == "merchant weighing gold scale"
+
+
+def test_p03_3_selection_gate_and_invalid_candidates_return_none():
+    valid = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+    )
+    assert select_fragment_query(valid, enabled=False) is None
+
+    inherited_only = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_INHERITED,
+    )
+    assert select_fragment_query(inherited_only, enabled=True) is None
+
+    invalid = _pool_scene(
+        fragment_query="consulta de escena en español",
+        fragment_query_source=SOURCE_LLM,
+    )
+    assert select_fragment_query(invalid, enabled=True) is None
+
+
+def test_p03_3_media_fetcher_pool_uses_selected_candidate_list():
+    fetcher = _longform_fetcher(True)
+    scene = _pool_scene(
+        search_query_en="legacy query",
+        fragment_query_source=SOURCE_LLM,
+        fragment_queries=[
+            "consulta de escena en español",
+            "merchant weighing gold scale",
+            "archer shooting arrows medieval",
+        ],
+    )
+
+    pool = fetcher._build_query_pool(scene, None)
+
+    assert pool[0] == "merchant weighing gold scale"
+    assert any("legacy" in query for query in pool)
+
+
+# ── P03.3: opt-in provider/benchmark layer ──────────────────────
+
+
+def _benchmark_scene() -> dict:
+    return _pool_scene(
+        search_query_en="legacy query",
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+        fragment_id="0:1",
+    )
+
+
+def _score_candidate(candidate, _scene):
+    ident = candidate.get("id")
+    if ident == 3:
+        return 0.5
+    return 1.0
+
+
+def test_p03_3_benchmark_is_off_by_default_and_makes_no_calls():
+    calls: list[str] = []
+    bench = benchmark_fragment_queries(
+        [_benchmark_scene()],
+        {"fake": lambda query, _scene: calls.append(query) or [{"id": 1}]},
+        enabled=False,
+    )
+
+    assert calls == []
+    assert bench.enabled is False
+    assert bench.queries == 0
+    assert bench.provider_calls == 0
+    assert bench.results == []
+
+
+def test_p03_3_benchmark_compares_queries_and_providers_deterministically():
+    def alpha(query, _scene):
+        if "merchant" in query:
+            return [{"id": 1}, {"id": 2}]
+        return [{"id": 3}]
+
+    def beta(_query, _scene):
+        return [{"id": 4}]
+
+    bench = benchmark_fragment_queries(
+        [_benchmark_scene()],
+        {"alpha": alpha, "beta": beta},
+        scorer=_score_candidate,
+        enabled=True,
+    )
+
+    assert bench.enabled is True
+    assert bench.queries == 2
+    assert bench.provider_calls == 4
+    assert bench.errors == 0
+    assert bench.fallbacks == 0
+    assert bench.best_query == "merchant weighing gold scale"
+    assert bench.best_query_source == QUERY_SOURCE_LLM
+    assert bench.best_provider == "beta"
+    assert [row["source"] for row in bench.query_summaries] == [
+        QUERY_SOURCE_LLM, QUERY_SOURCE_INHERITED,
+    ]
+    assert bench.query_summaries[0]["mean_score"] == pytest.approx(1.0)
+    assert bench.query_summaries[1]["mean_score"] == pytest.approx(0.75)
+
+
+def test_p03_3_benchmark_fallback_is_safe_on_provider_exception():
+    def broken(_query, _scene):
+        raise RuntimeError("provider down")
+
+    bench = benchmark_fragment_queries(
+        [_benchmark_scene()],
+        {"broken": broken},
+        enabled=True,
+    )
+
+    assert bench.provider_calls == 2
+    assert bench.errors == 2
+    assert bench.fallbacks == 2
+    assert all(
+        result.error for result in bench.results
+        if result.provider == "broken"
+    )
+    assert any(
+        result.fallback and result.provider == PROVIDER_FALLBACK
+        for result in bench.results
+    )
+
+
+def test_p03_3_benchmark_fallback_is_safe_on_scorer_exception():
+    def bad_scorer(_candidate, _scene):
+        raise ValueError("bad scorer")
+
+    bench = benchmark_fragment_queries(
+        [_benchmark_scene()],
+        {"fake": lambda _query, _scene: [{"id": 1}]},
+        scorer=bad_scorer,
+        enabled=True,
+    )
+
+    assert bench.errors == 2
+    assert bench.fallbacks == 2
+    assert bench.best_query == ""
+    assert bench.best_provider == ""
+
+
+def test_p03_3_benchmark_only_sends_valid_llm_queries_to_providers():
+    scene = _pool_scene(
+        search_query_en="legacy query",
+        fragment_query="consulta de escena en español",
+        fragment_query_source=SOURCE_LLM,
+    )
+    calls: list[str] = []
+    bench = benchmark_fragment_queries(
+        [scene],
+        {"fake": lambda query, _scene: calls.append(query) or [{"id": 1}]},
+        enabled=True,
+    )
+
+    assert calls == ["legacy query"]
+    assert bench.queries == 1
+    assert bench.best_query == "legacy query"
+    assert bench.best_query_source == QUERY_SOURCE_INHERITED
+
+
+def test_p03_3_benchmark_does_not_mutate_scene():
+    scene = _benchmark_scene()
+    before = copy.deepcopy(scene)
+
+    benchmark_fragment_queries(
+        [scene],
+        {"fake": lambda _query, _scene: [{"id": 1}]},
+        enabled=True,
+    )
+
+    assert scene == before
+
+
+def test_p03_3_collect_benchmark_queries_returns_llm_then_inherited():
+    queries = collect_benchmark_queries(
+        _benchmark_scene(), enabled=True,
+    )
+
+    assert [query.source for query in queries] == [
+        QUERY_SOURCE_LLM, QUERY_SOURCE_INHERITED,
+    ]
+    assert queries[0].query == "merchant weighing gold scale"
+    assert queries[1].query == "legacy query"
+    assert inherited_query_for_scene(_benchmark_scene()) == "legacy query"

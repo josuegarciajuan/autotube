@@ -1,5 +1,5 @@
 """Long-form visual boundary (P01.2), semantic segmenter (P02.1), scene
-integration (P02.2) and per-fragment visual queries (P03.1).
+integration (P02.2) and per-fragment visual queries (P03.1–P03.3).
 
 The package is OFF by default and scoped to long-form:
 
@@ -8,10 +8,11 @@ The package is OFF by default and scoped to long-form:
 * a WordBoundary-driven semantic fragmenter (P02.1),
 * conversion of fragments to the existing long-form scene-range contract and
   opt-in wiring helpers (P02.2),
-* per-subscene LLM visual queries with deterministic fallback (P03.1).
+* per-subscene LLM visual queries with deterministic fallback (P03.1),
+* query-pool integration (P03.2) and opt-in provider benchmark (P03.3).
 
 Nothing in this package is imported by the shorts pipeline.  Provider ranking,
-provider ranking and visual generation are out of scope.
+production provider switching and visual generation are out of scope.
 """
 
 from .config import (
@@ -74,13 +75,27 @@ from .integration import (
 from .fragment_queries import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_MAX_QUERY_CHARS,
+    FragmentQueryCandidate,
     FragmentQuery,
     FragmentQueryStats,
     SOURCE_DETERMINISTIC,
     SOURCE_INHERITED,
     SOURCE_LLM,
     build_fragment_queries,
+    collect_fragment_query_candidates,
+    inherited_query_for_scene,
+    select_fragment_query,
     validate_fragment_query,
+)
+from .fragment_query_benchmark import (
+    PROVIDER_FALLBACK,
+    QUERY_SOURCE_INHERITED,
+    QUERY_SOURCE_LLM,
+    BenchmarkQuery,
+    FragmentQueryBenchmark,
+    FragmentQueryProviderResult,
+    benchmark_fragment_queries,
+    collect_benchmark_queries,
 )
 
 __all__ = [
@@ -102,13 +117,20 @@ __all__ = [
     "EXC_WORD_BOUNDARY_REPAIRED",
     "EXC_ZERO_DURATION_SENTENCE_MERGED",
     "FragmentQuery",
+    "FragmentQueryCandidate",
     "FragmentQueryStats",
+    "FragmentQueryBenchmark",
+    "FragmentQueryProviderResult",
+    "BenchmarkQuery",
     "JOB_IDS_ENV",
     "JOB_ID_ENV",
     "LONGFORM_VISUAL_CONFIG_KEY",
     "LongformVisualConfig",
     "NarrationWord",
     "OPTIN_ENV",
+    "PROVIDER_FALLBACK",
+    "QUERY_SOURCE_INHERITED",
+    "QUERY_SOURCE_LLM",
     "SEMANTIC_SCENE_KEY",
     "SNAPSHOT_CHECKPOINT_KEY",
     "SNAPSHOT_SCHEMA_VERSION",
@@ -127,6 +149,11 @@ __all__ = [
     "build_visual_contract",
     "build_visual_contracts",
     "build_fragment_queries",
+    "benchmark_fragment_queries",
+    "collect_benchmark_queries",
+    "collect_fragment_query_candidates",
+    "inherited_query_for_scene",
+    "select_fragment_query",
     "build_visual_snapshot",
     "build_semantic_scene_ranges",
     "is_semantic_scene",
