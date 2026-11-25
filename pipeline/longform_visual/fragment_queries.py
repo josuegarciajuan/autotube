@@ -19,10 +19,11 @@ Scope / safety:
   query) degrade to the inherited block query and then to a deterministic
   local variant.  A fragment is never left without a valid alternative.
 
-Integration note (P03.2): the orchestrator stores the result on each scene as
-``fragment_query`` / ``fragment_query_source``.  ``MediaFetcher`` still reads
-``search_query_en`` until P03.2 wires the new field into
-``_build_query_pool`` / ``_build_search_query``.
+Integration (P03.2): the orchestrator stores the result on each scene as
+``fragment_query`` / ``fragment_query_source``.  ``MediaFetcher`` prioritizes
+the valid ``llm`` query in ``_build_query_pool`` (and ``fetch_for_block``),
+then falls back to the unchanged legacy pool.  Queries from a P03.1 fallback
+are ignored so the legacy output stays byte-equivalent.
 """
 
 from __future__ import annotations

@@ -2114,8 +2114,9 @@ class PipelineOrchestrator:
         selection: it only writes ``fragment_query`` /
         ``fragment_query_source`` on the already-built scenes and reuses the
         existing script-generator LLM failover client.  ``search_query_en`` is
-        left untouched; P03.2 will connect the new field to
-        ``MediaFetcher._build_query_pool``.
+        left untouched; P03.2 consumes only the valid ``llm`` query in
+        ``MediaFetcher._build_query_pool`` and keeps the legacy pool
+        byte-equivalent for fallbacks or when the flag is OFF.
         """
         if not scene_ranges or not bloques:
             return

@@ -35,6 +35,11 @@ from pipeline.visual_coherence import VisualCoherenceEngine
 
 logger = logging.getLogger(__name__)
 
+# P03.2 — sentinel to distinguish "no P01.2 snapshot attribute" (unit/legacy
+# callers built with ``object.__new__``) from an explicit ``None`` (flag OFF).
+_VISUAL_SNAPSHOT_UNSET = object()
+_P03_FRAGMENT_QUERY_SOURCE_LLM = "llm"
+
 # ── Pollinations circuit breaker (oct 2026) ───────────────────────────────
 # The free Pollinations endpoint is frequently walled with HTTP 402 (Payment
 # Required). Retrying it for every AI scene floods logs/alerts and wastes the
@@ -1056,13 +1061,19 @@ class MediaFetcher:
         Returns:
             Asset info dict: {path, type, duration, source}.
         """
-        block_query = block.get("search_query_en", "")
         media_tipo = block.get("media_tipo", "imagen")
         target_dur = target_duration or block.get("media_duracion", 5)
         block_tipo = block.get("tipo", "desarrollo")
 
         # Build query: scene topic + video-level full theme context (v8), fitting Pixabay's 100-char limit
         ctx = theme_context or self._theme_context
+        # P03.2: long-form subscenes may carry a per-fragment LLM query.  It is
+        # preferred only under the opt-in flag and when valid; otherwise the
+        # legacy block query is used unchanged.
+        block_query = (
+            self._preferred_fragment_query(block, ctx)
+            or block.get("search_query_en", "")
+        )
         query = self._build_search_query(
             query=block_query,
             theme_keywords=ctx.theme_keywords_en if ctx else None,
@@ -3666,6 +3677,11 @@ class MediaFetcher:
           - the era anchor is appended to EVERY non-timeless variant;
           - deduplicated, every variant fits the provider ``max_len``.
 
+        P03.2: a valid P03.1 ``fragment_query`` (source ``llm``) is prepended
+        when the long-form visual flag is enabled.  The rest of the legacy
+        ladder is kept as fallback and the final list is exact-deduplicated.
+        Without that override the returned list is byte-equivalent to legacy.
+
         Returns deduplicated list of non-empty queries.
         """
         from pipeline.cinematic_staging import (
@@ -3798,7 +3814,120 @@ class MediaFetcher:
         for fb in fallbacks:
             add("symbolic", fb)
 
-        return build_fallback_ladder(tiers, max_len=100)
+        legacy_pool = build_fallback_ladder(tiers, max_len=100)
+
+        # ── P03.2: per-fragment query priority (long-form opt-in only) ──
+        # The fragment query is produced by P03.1 only while the P01.2
+        # long-form visual snapshot is enabled.  When it is absent, invalid,
+        # from a P03.1 fallback, or the flag is OFF, the legacy pool is
+        # returned byte-for-byte unchanged.
+        fragment_query = self._preferred_fragment_query(scene, ctx)
+        if not fragment_query:
+            return legacy_pool
+
+        combined = self._dedupe_exact_queries(
+            [fragment_query, *legacy_pool], max_len=100,
+        )
+        if not combined:
+            return legacy_pool
+        logger.debug(
+            "P03.2 fragment query prioritized for scene %s: %r",
+            scene.get("fragment_id", "-"), fragment_query,
+        )
+        return combined
+
+    def _fragment_query_opt_in_active(self) -> bool:
+        """True only when the P01.2 long-form visual snapshot is enabled.
+
+        Real ``MediaFetcher`` instances always carry ``_visual_snapshot``
+        (``None`` by default).  Unit/legacy callers built with
+        ``object.__new__`` may not have the attribute; in that case a scene
+        carrying P03.1 output is treated as explicitly scoped.
+        """
+
+        snapshot = getattr(self, "_visual_snapshot", _VISUAL_SNAPSHOT_UNSET)
+        if snapshot is _VISUAL_SNAPSHOT_UNSET:
+            return True
+        return bool(getattr(snapshot, "enabled", False))
+
+    @staticmethod
+    def _normalise_query_text(query: object) -> str:
+        """P03.2 minimal normalisation: strip + collapse internal whitespace.
+
+        Deliberately no case folding, punctuation removal, fuzzy matching or
+        semantic comparison.  Used only for stable exact deduplication.
+        """
+
+        return re.sub(r"\s+", " ", str(query or "")).strip()
+
+    @classmethod
+    def _dedupe_exact_queries(
+        cls,
+        queries,
+        max_len: int = 100,
+    ) -> list[str]:
+        """Deduplicate variants exactly, preserving the first appearance.
+
+        Normalisation is limited to ``strip`` + internal-space collapse.  The
+        provider length cap is applied with the existing ``_sanitize_for_pixabay``
+        helper (complete-word truncation).
+        """
+
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in queries or []:
+            normalised = cls._normalise_query_text(raw)
+            if not normalised:
+                continue
+            normalised = cls._sanitize_for_pixabay(normalised, max_len=max_len)
+            if not normalised or normalised in seen:
+                continue
+            seen.add(normalised)
+            ordered.append(normalised)
+        return ordered
+
+    def _preferred_fragment_query(self, scene: dict, ctx) -> str:
+        """Return a valid P03.1 ``fragment_query`` or ``""``.
+
+        The override is used only when:
+        * the P01.2 long-form flag is enabled;
+        * the scene carries ``fragment_query_source == "llm"`` (or no source);
+        * the query passes the existing P03.1 validator.
+
+        P03.1 fallbacks (``inherited`` / ``deterministic``) and invalid queries
+        return ``""`` so ``_build_query_pool`` keeps the exact legacy output.
+        """
+
+        if not isinstance(scene, dict):
+            return ""
+        normalised = self._normalise_query_text(scene.get("fragment_query"))
+        if not normalised:
+            return ""
+        source = self._normalise_query_text(
+            scene.get("fragment_query_source") or ""
+        ).lower()
+        if source and source != _P03_FRAGMENT_QUERY_SOURCE_LLM:
+            return ""
+        if not self._fragment_query_opt_in_active():
+            return ""
+
+        try:
+            from pipeline.longform_visual.fragment_queries import (
+                validate_fragment_query,
+            )
+
+            error = validate_fragment_query(
+                normalised, max_chars=100, theme_context=ctx,
+            )
+        except Exception:  # noqa: BLE001 - fail-open to legacy pool
+            error = None if "\n" not in normalised and len(normalised) <= 100 else "invalid"
+        if error:
+            logger.debug(
+                "P03.2 ignoring fragment_query %r (%s) — legacy pool kept",
+                normalised[:80], error,
+            )
+            return ""
+        return normalised
 
     # ── Relevance & anachronism filtering (v9) ─────────────────
 

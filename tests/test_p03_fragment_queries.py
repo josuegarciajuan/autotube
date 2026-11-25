@@ -617,3 +617,193 @@ def test_orchestrator_skips_fragment_queries_when_snapshot_is_disabled():
 
     assert ranges == [{"legacy": True}]
     assert script_gen.calls == 0
+
+
+# ── P03.2: fragment_query → long-form visual query pool ─────────
+
+
+def _longform_fetcher(snapshot_enabled: bool = True):
+    from pipeline.media_fetcher import MediaFetcher
+
+    fetcher = object.__new__(MediaFetcher)
+    fetcher._media_strategy = {"era_anchor_enabled": True}
+    fetcher._visual_snapshot = (
+        SimpleNamespace(enabled=True) if snapshot_enabled else None
+    )
+    fetcher._config = {}
+    fetcher._current_scenes = []
+    fetcher._theme_context = None
+    return fetcher
+
+
+def _pool_scene(**overrides) -> dict:
+    scene = {
+        "search_query_en": "legacy merchant gold",
+        "texto": "The merchant weighs gold with a scale.",
+        "tipo": "desarrollo",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def test_p03_2_pool_prioritizes_valid_fragment_query():
+    fetcher = _longform_fetcher(True)
+    scene = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+    )
+
+    pool = fetcher._build_query_pool(scene, None)
+
+    assert pool
+    assert pool[0] == "merchant weighing gold scale"
+    # The legacy inherited query remains available as a fallback variant.
+    assert any("legacy" in query for query in pool)
+    # Existing traceability is preserved and nothing is mutated.
+    assert scene["fragment_query"] == "merchant weighing gold scale"
+    assert scene["fragment_query_source"] == SOURCE_LLM
+    assert scene["search_query_en"] == "legacy merchant gold"
+
+
+def test_p03_2_exact_dedupe_keeps_first_occurrence_and_case():
+    from pipeline.media_fetcher import MediaFetcher
+
+    deduped = MediaFetcher._dedupe_exact_queries([
+        "  sailors   navigating storm ",
+        "sailors navigating storm",
+        "Sailors navigating storm",
+        "sailors navigating storm",
+        "",
+    ])
+
+    assert deduped == [
+        "sailors navigating storm",
+        "Sailors navigating storm",
+    ]
+
+
+def test_p03_2_pool_dedupes_fragment_query_against_legacy_variants():
+    fetcher = _longform_fetcher(True)
+    legacy_scene = _pool_scene()
+    legacy_pool = fetcher._build_query_pool(legacy_scene, None)
+    assert len(legacy_pool) >= 2
+    candidate = legacy_pool[1]
+
+    scene = _pool_scene(
+        fragment_query=candidate,
+        fragment_query_source=SOURCE_LLM,
+    )
+    pool = fetcher._build_query_pool(scene, None)
+
+    assert pool[0] == candidate
+    assert pool.count(candidate) == 1
+
+
+@pytest.mark.parametrize("source", [SOURCE_INHERITED, SOURCE_DETERMINISTIC])
+def test_p03_2_fallback_sources_keep_legacy_pool(source):
+    fetcher = _longform_fetcher(True)
+    base = _pool_scene()
+    legacy_pool = fetcher._build_query_pool(base, None)
+    scene = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=source,
+    )
+
+    assert fetcher._build_query_pool(scene, None) == legacy_pool
+
+
+def test_p03_2_missing_or_invalid_fragment_query_keeps_legacy_pool():
+    fetcher = _longform_fetcher(True)
+    base = _pool_scene()
+    legacy_pool = fetcher._build_query_pool(base, None)
+
+    assert fetcher._build_query_pool(base, None) == legacy_pool
+    invalid = _pool_scene(
+        fragment_query="consulta de escena en español",
+        fragment_query_source=SOURCE_LLM,
+    )
+    assert fetcher._build_query_pool(invalid, None) == legacy_pool
+
+
+def test_p03_2_flag_off_keeps_legacy_pool_byte_equivalent():
+    fetcher = _longform_fetcher(False)
+    base = _pool_scene()
+    legacy_pool = fetcher._build_query_pool(base, None)
+    scene = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+    )
+
+    # Explicit P01.2 flag OFF (real MediaFetcher default).
+    assert fetcher._build_query_pool(scene, None) == legacy_pool
+
+
+def test_p03_2_pool_does_not_mutate_scene_or_traceability():
+    fetcher = _longform_fetcher(True)
+    scene = _pool_scene(
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+        fragment_id="0:1",
+    )
+    before = copy.deepcopy(scene)
+
+    fetcher._build_query_pool(scene, None)
+
+    assert scene == before
+    assert scene["fragment_id"] == "0:1"
+
+
+def test_p03_2_fetch_for_block_uses_fragment_query():
+    from pipeline.media_fetcher import MediaFetcher
+
+    fetcher = object.__new__(MediaFetcher)
+    fetcher._media_strategy = {"era_anchor_enabled": False, "prefer_video": False}
+    fetcher._visual_snapshot = SimpleNamespace(enabled=True)
+    fetcher._theme_context = None
+    fetcher.video_providers = []
+    fetcher._ai_fallback_enabled = False
+
+    captured: dict = {}
+
+    def fake_build_search_query(query, **_kwargs):
+        captured["query"] = query
+        return query
+
+    fetcher._build_search_query = fake_build_search_query
+    fetcher._try_image_pixabay = lambda _query: {
+        "path": "/tmp/fake.jpg",
+        "type": "image",
+        "duration": 1.0,
+        "source": "fake",
+    }
+    block = {
+        "search_query_en": "legacy query",
+        "fragment_query": "merchant weighing gold scale",
+        "fragment_query_source": SOURCE_LLM,
+        "texto": "The merchant weighs gold with a scale.",
+        "media_tipo": "imagen",
+    }
+
+    asset = fetcher.fetch_for_block(block)
+
+    assert asset["source"] == "fake"
+    assert captured["query"] == "merchant weighing gold scale"
+
+
+def test_p03_2_shorts_query_pool_ignores_fragment_query():
+    from pipeline.shorts_media import _build_query_pool as build_shorts_pool
+
+    block = {
+        "search_query_en": "archaeologist excavating ancient tomb",
+        "texto": "Un arqueólogo excava una tumba antigua.",
+        "tipo": "desarrollo1",
+    }
+    with_fragment = dict(
+        block,
+        fragment_query="merchant weighing gold scale",
+        fragment_query_source=SOURCE_LLM,
+    )
+
+    assert build_shorts_pool(with_fragment, theme_ctx=None) == build_shorts_pool(
+        block, theme_ctx=None,
+    )
