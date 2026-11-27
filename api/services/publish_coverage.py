@@ -346,13 +346,84 @@ def remediate_today_public_deficit(
         return out
 
     base = now + timedelta(minutes=5 + (channel_id % 4) * 3)
+
+    # ── El catch-up NO puede crear una ráfaga del mismo canal ────────────
+    # Antes los candidatos se escalonaban 10 min entre sí, ignorando el hueco
+    # de publicación del canal (6 h). Si había 2+ vídeos en calentando, quedaban
+    # a 10 min de distancia: el patrón exacto que provocó los strikes de ago
+    # 2026. Ahora cada adelantamiento respeta ``same_channel_publish_gap_h``
+    # respecto a la última publicación/compromiso del canal, y lo que no cabe
+    # antes de medianoche no se fuerza (se queda para su franja natural).
+    try:
+        from api.services.channel_policy import policy_value as _pv_gap
+        gap_h = max(0, int(_pv_gap(
+            channel_id, "same_channel_publish_gap_h", db=db, default=6,
+        ) or 6))
+    except Exception:
+        gap_h = 6
+
+    # Ancla temporal del canal: última publicación/compromiso YA pasado y
+    # compromisos futuros de hoy. El adelantamiento debe respetar el hueco con
+    # ambos lados, no solo con el pasado.
+    past_anchor = None
+    future_commitments: list = []
+    try:
+        with db._connect() as conn:
+            anchor_rows = conn.execute(
+                """SELECT published_at, target_public_at FROM videos
+                   WHERE channel_id = ?
+                     AND status IN ('published','uploaded_private','warming',
+                                    'scheduled','awaiting_upload','uploading')""",
+                (channel_id,),
+            ).fetchall()
+    except Exception as exc:  # noqa: BLE001 — sin ancla, se usa la base
+        logger.debug("[%s] catch-up anchor scan skipped: %s", slug, exc)
+        anchor_rows = rows
+    for r in anchor_rows:
+        keys = r.keys() if hasattr(r, "keys") else ()
+        times = [parse_utc(r[k]) for k in ("published_at", "target_public_at")
+                 if k in keys]
+        times = [t for t in times if t is not None]
+        if not times:
+            continue
+        t = max(times)
+        if t.astimezone(tz).date() < today_local:
+            continue
+        if t <= now:
+            past_anchor = t if past_anchor is None else max(past_anchor, t)
+        else:
+            future_commitments.append(t)
+    future_commitments.sort()
+
+    day_end = datetime.combine(
+        today_local, datetime.min.time(), tzinfo=tz,
+    ) + timedelta(days=1)
+
     wanted = candidates[: out["need"]]
     for idx, (vid, yt_id, _status, old_target) in enumerate(wanted):
         if max_yt_updates is not None and out["yt_attempted"] >= max_yt_updates:
             out["yt_limited"] = max(0, len(wanted) - out["yt_attempted"])
             break
-        out["yt_attempted"] += 1
         target_dt = base + timedelta(minutes=idx * _CATCHUP_STAGGER_MIN)
+        if gap_h > 0:
+            if past_anchor is not None:
+                earliest = past_anchor + timedelta(hours=gap_h)
+                if earliest > target_dt:
+                    target_dt = earliest
+            # No acercarse a un compromiso ya programado: si el hueco con él
+            # es menor que el gap, se coloca detrás del compromiso.
+            nxt = next((x for x in future_commitments if x > target_dt), None)
+            if nxt is not None and (nxt - target_dt) < timedelta(hours=gap_h):
+                target_dt = nxt + timedelta(hours=gap_h)
+        if target_dt >= day_end:
+            out["reason"] = (
+                f"sin hueco hoy para más adelantamientos (gap {gap_h}h)"
+            )
+            break
+        out["yt_attempted"] += 1
+        # El siguiente candidato parte de este hueco (nunca dos a la vez).
+        past_anchor = target_dt
+        future_commitments = [x for x in future_commitments if x > target_dt]
         target_iso = target_dt.astimezone(timezone.utc).isoformat()
         try:
             res = uploader.set_publish_at(yt_id, target_iso)
