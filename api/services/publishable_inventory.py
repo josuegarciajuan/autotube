@@ -74,7 +74,10 @@ def longform_readiness(video: dict) -> dict:
     video_path = str(video.get("video_path") or "")
     audio_path = str(video.get("audio_path") or "")
 
-    if not video_path or not Path(video_path).is_file():
+    # Sin ruta registrada no hay nada que verificar (las consultas de despacho
+    # exigen video_path != ''). Se trata como "no evaluable" en vez de bloquear:
+    # la readiness nunca debe ser más estricta que el gate que representa.
+    if video_path and not Path(video_path).is_file():
         return {"prepared": False, "kind": MISSING_FILE,
                 "reason": "archivo de vídeo ausente"}
 
@@ -103,7 +106,7 @@ def short_readiness(short: dict) -> dict:
     """Return ``{prepared, kind, reason}`` for a queued short row."""
     short = short or {}
     file_path = str(short.get("file_path") or "")
-    if not file_path or not Path(file_path).is_file():
+    if file_path and not Path(file_path).is_file():
         return {"prepared": False, "kind": MISSING_FILE,
                 "reason": "archivo de short ausente"}
     if _marker_required():
@@ -119,14 +122,17 @@ def short_readiness(short: dict) -> dict:
 
 # ── Counters used by planning/coverage/drain ────────────────────
 
-def count_publishable_longforms(db, channel_id: int, *, statuses=("awaiting_upload",)) -> int:
+def count_publishable_longforms(db, channel_id: int, *,
+                                statuses=("awaiting_upload",),
+                                exclude_marathons: bool = False) -> int:
     """Long-forms in ``statuses`` that would actually pass the upload gate."""
     try:
         placeholders = ",".join("?" * len(statuses))
+        extra = " AND COALESCE(is_marathon, 0) = 0" if exclude_marathons else ""
         with db._connect() as conn:
             rows = conn.execute(
                 f"SELECT id, video_path, audio_path FROM videos "
-                f"WHERE channel_id = ? AND status IN ({placeholders})",
+                f"WHERE channel_id = ? AND status IN ({placeholders}){extra}",
                 (int(channel_id), *statuses),
             ).fetchall()
     except Exception as exc:  # noqa: BLE001 — telemetry must never break dispatch

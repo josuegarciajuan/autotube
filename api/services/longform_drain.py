@@ -69,7 +69,9 @@ def queued_longs(channel_id: int, db=None) -> int:
         raw = int(row[0]) if row else 0
         if raw == 0:
             return 0
-        publishable = count_publishable_longforms(db, int(channel_id))
+        publishable = count_publishable_longforms(
+            db, int(channel_id), exclude_marathons=True,
+        )
         if publishable < raw:
             logger.info(
                 "long_drain: canal %s tiene %d en cola pero solo %d publicables "
