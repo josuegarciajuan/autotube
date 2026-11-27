@@ -283,41 +283,89 @@ def _expected_units(expected: Any) -> list[str]:
     return [u for u in units if normalize_words(_spoken_numbers(u))]
 
 
-def _locate_unit_ratio(letters: str, heard_letters: str) -> float:
-    """Best local character coverage of ``letters`` inside the transcript.
+# Maximum number of occurrences of a unit seed that are evaluated. A cap is
+# needed so a repeated 12-char phrase cannot make one long unit quadratic, but
+# it must be high enough to reach the real position: the previous cap of 3
+# missed the correct occurrence on a 74-block script and rejected a correctly
+# narrated block with 47% "coverage" (incident nov 2026, video #3361).
+_MAX_SEED_OCCURRENCES = 40
 
-    Uses short seeds from the unit to locate its likely position, then matches
-    a bounded window.  O(len(heard)) per unit and robust to ASR word splits and
-    to extra transcript content (CTAs, repeated outros).
-    """
-    n = len(letters)
-    if n == 0:
-        return 1.0
-    seeds = []
-    for offset in (n // 2 - 6, 0, n - 12):
-        start = max(0, min(offset, n - 12))
-        if start + 12 <= n:
-            seeds.append(letters[start:start + 12])
-    best = 0.0
+
+def _window_ratio(letters: str, heard_letters: str, pos: int, n: int) -> float:
     pad = max(200, n // 2)
+    win_start = max(0, pos - pad)
+    win_end = min(len(heard_letters), pos + n + pad)
+    matcher = difflib.SequenceMatcher(
+        a=letters, b=heard_letters[win_start:win_end], autojunk=False,
+    )
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return matched / n
+
+
+def _scan_seed_windows(letters: str, heard_letters: str, seeds: list[str],
+                       n: int, start: int) -> tuple[float, int | None]:
+    best = 0.0
+    best_pos: int | None = None
+    seen: set[int] = set()
     for seed in seeds:
         if not seed:
             continue
-        pos = heard_letters.find(seed)
-        tries = 0
-        while pos >= 0 and tries < 3:
-            win_start = max(0, pos - pad)
-            win_end = min(len(heard_letters), pos + n + pad)
-            matcher = difflib.SequenceMatcher(
-                a=letters, b=heard_letters[win_start:win_end], autojunk=False,
-            )
-            matched = sum(block.size for block in matcher.get_matching_blocks())
-            best = max(best, matched / n)
-            if best >= 0.95:
-                return best
-            tries += 1
+        pos = heard_letters.find(seed, start)
+        count = 0
+        while pos >= 0 and count < _MAX_SEED_OCCURRENCES:
+            count += 1
+            if pos not in seen:
+                seen.add(pos)
+                ratio = _window_ratio(letters, heard_letters, pos, n)
+                if ratio > best:
+                    best, best_pos = ratio, pos
+                if best >= 0.95:
+                    return best, best_pos
             pos = heard_letters.find(seed, pos + 1)
-    return best
+    return best, best_pos
+
+
+def _locate_unit(letters: str, heard_letters: str, *,
+                 cursor: int = 0) -> tuple[float, int | None]:
+    """Locate a unit in the transcript and return (coverage_ratio, position).
+
+    Seeds from three offsets of the unit are searched **in transcript order**
+    starting at ``cursor`` (previous unit's end), and *every* occurrence up to
+    ``_MAX_SEED_OCCURRENCES`` is scored — not just the first three. Repeating a
+    short phrase is normal in documentary narration, so the first occurrences
+    are frequently the wrong block; scoring all of them keeps the best window.
+
+    ``cursor`` is only a preference: if the ordered scan cannot reach the
+    threshold the whole transcript is scanned as well, so a unit located later
+    than expected (duplicated phrase, reordered intro) is never rejected for
+    that reason alone. A genuinely omitted unit still scores low because no
+    window contains its characters.
+    """
+    n = len(letters)
+    if n == 0:
+        return 1.0, None
+    seeds: list[str] = []
+    for offset in (n // 2 - 6, 0, n - 12):
+        start = max(0, min(offset, n - 12))
+        if start + 12 <= n:
+            seed = letters[start:start + 12]
+            if seed not in seeds:
+                seeds.append(seed)
+    if cursor > 0:
+        ratio, pos = _scan_seed_windows(letters, heard_letters, seeds, n, cursor)
+        if ratio >= _min_unit_ratio():
+            return ratio, pos
+    else:
+        ratio, pos = 0.0, None
+    full_ratio, full_pos = _scan_seed_windows(letters, heard_letters, seeds, n, 0)
+    if full_ratio >= ratio:
+        return full_ratio, full_pos
+    return ratio, pos
+
+
+def _locate_unit_ratio(letters: str, heard_letters: str) -> float:
+    """Best local character coverage of ``letters`` inside the transcript."""
+    return _locate_unit(letters, heard_letters)[0]
 
 
 def compare_units(expected: Any, heard_words: list[str]) -> dict:
@@ -338,15 +386,23 @@ def compare_units(expected: Any, heard_words: list[str]) -> dict:
                 "reason": "empty transcript"}
     ratios: list[float] = []
     bad: list[dict] = []
+    cursor = 0
     for unit in units:
         uw = normalize_words(_spoken_numbers(unit))
         if len(uw) < 5:  # too short for a reliable ratio
             continue
         letters = "".join(uw)
-        ratio = _locate_unit_ratio(letters, heard_letters)
+        ratio, pos = _locate_unit(letters, heard_letters, cursor=cursor)
         ratios.append(ratio)
+        if pos is not None and ratio >= _min_unit_ratio():
+            # Keep the next unit searching after this one (transcript order).
+            cursor = min(len(heard_letters), pos + len(letters))
         if ratio < _min_unit_ratio():
-            bad.append({"ratio": round(ratio, 3), "text": " ".join(uw)[:160]})
+            bad.append({
+                "ratio": round(ratio, 3),
+                "text": " ".join(uw)[:160],
+                "located_at": pos,
+            })
     ok = not bad
     reason = ""
     if not ok:

@@ -593,6 +593,13 @@ async def lifespan(app: FastAPI):
     # cuelgue del scheduler no deje los jobs 'queued' sin despachar.
     queue_consumer_task = _supervised_loop("queue_consumer", _queue_consumer_loop)
 
+    # ── Despacho de subidas: loop supervisado propio (nov 2026) ──
+    # El despacho vivía al final del ciclo de planificación/generación: una fase
+    # lenta (scrape, TTS, maratón) retrasaba material ya terminado y el día se
+    # quedaba corto. Con heartbeat propio, una generación atascada no paraliza
+    # la salida de los vídeos que ya están en cola.
+    upload_dispatch_task = _supervised_loop("upload_dispatch", _upload_dispatch_loop)
+
     # Launch health monitor checker in background
     health_monitor_task = _supervised_loop("health_monitor", _health_monitor_loop)
     
@@ -728,7 +735,8 @@ async def lifespan(app: FastAPI):
     if _watchdog_stop is not None:
         _watchdog_stop.set()  # detiene el hilo daemon del watchdog
     _shutdown_tasks = [
-        schedule_task, health_monitor_task, publish_verify_task,
+        schedule_task, queue_consumer_task, upload_dispatch_task,
+        health_monitor_task, publish_verify_task,
         health_checker_task, quota_recovery_task, resume_phase_task,
         redistribution_task,
         publish_coverage_task,
@@ -2485,9 +2493,11 @@ async def _schedule_checker_loop():
                 # están agotados — los guards internos son per-channel/proyecto.
                 # ════════════════════════════════════════════════════════════
                 if not _all_quota_exhausted and not YT_REMEDIATION_MODE:
-                    # Primary shorts + upload dispatch
+                    # Primary shorts dispatch. La subida de long-form tiene su
+                    # propio loop supervisado (`upload_dispatch`): así una fase
+                    # lenta de generación (scrape/TTS/maratón) no retrasa la
+                    # salida de material ya terminado (nov 2026).
                     await _process_shorts_slots()
-                    await _process_upload_slots()
 
                     # ── Thumbnail verification (v24) ──
                     # Fase cuota: el gate per-channel/proyecto vive DENTRO del
@@ -2727,6 +2737,35 @@ async def _process_upload_slots():
             )
     except Exception as e:
         logger.error("Upload dispatch error: %s", e)
+
+
+async def _upload_dispatch_loop():
+    """Dedicated, supervised upload dispatch loop (nov 2026).
+
+    Kept separate from the planning/generation cycle on purpose: uploads are
+    network work and must not wait behind a slow scrape, TTS or marathon. The
+    loop respects the global pause and remediation mode; every safety gate
+    (quota, account caps, spacing, egress, claims) stays inside
+    ``dispatch_due_uploads``.
+    """
+    import logging
+    logger = logging.getLogger("autotube.upload_dispatch")
+    interval = max(60, int(os.getenv("UPLOAD_DISPATCH_INTERVAL_SEC", "300") or 300))
+    await asyncio.sleep(45)  # Let the API stabilize and recovery scans run
+    logger.info("Upload dispatch loop started (interval: %ss)", interval)
+    while True:
+        try:
+            from api.services.lifecycle_monitor import touch_task_heartbeat as _tth
+            _tth("upload_dispatch")
+            from database.db_extended import ExtendedDatabase
+            _db = ExtendedDatabase()
+            if _db.get_system_state("scheduler_paused") == "true" or YT_REMEDIATION_MODE:
+                await asyncio.sleep(interval)
+                continue
+            await _process_upload_slots()
+        except Exception as exc:  # noqa: BLE001 — el loop nunca muere
+            logger.warning("Upload dispatch loop error: %s", exc)
+        await asyncio.sleep(interval)
 
 
 async def _process_recovery_planner():

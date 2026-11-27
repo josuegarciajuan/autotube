@@ -42,6 +42,11 @@ hacerse lo más cerca posible de ella.
    de medianoche Madrid) en vez de martillear denegaciones.
 7. **Anti-spam intacto.** No se relajan caps, gaps ni espaciado. El objetivo es
    *cumplir* el plan, no subir más rápido.
+8. **Inventario publicable ≠ filas en cola.** Solo cuenta como inventario lo que
+   pasaría el gate final (`api/services/publishable_inventory.py`: archivo,
+   narración verificada y no truncada). Cobertura, drenaje, recuperación y
+   repack usan ese mismo criterio; un render retenido no puede dar un día por
+   cubierto ni pausar la generación como si fuera cola drenable.
 
 ## "Reprogramar Ahora" (botón de Programación)
 
