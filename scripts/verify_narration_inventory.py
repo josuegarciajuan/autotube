@@ -60,18 +60,42 @@ def _expected_text(script_row) -> str:
 
 
 def _release_held(conn: sqlite3.Connection, row) -> None:
-    """Move a narration/render-held video back to the upload queue."""
+    """Move a narration/render-held video back to the upload queue.
+
+    The stored ``error_message`` may describe the ORIGINAL reason (the ASR gate
+    never overwrote older text, e.g. "Requeued by packaging recovery"), so the
+    decision also accepts an open narration alert for the video. Clear the
+    message on release: leaving the stale text made the next hold look like the
+    same failure and hid that verification had been done (incident nov 2026).
+    """
     if row["status"] != "validation_failed":
         return
     err = str(row["error_message"] or "").lower()
-    if not err or any(k in err for k in ("narraci", "narration", "timeline", "render", "audio")):
-        conn.execute(
-            "UPDATE videos SET status='awaiting_upload', progress_phase='upload', "
-            "error_message='' WHERE id=?",
-            (row["id"],),
-        )
-        conn.commit()
-        print("    ↺ liberado a awaiting_upload")
+    narration_related = (
+        not err
+        or any(k in err for k in ("narraci", "narration", "timeline", "render", "audio"))
+    )
+    if not narration_related:
+        try:
+            alert = conn.execute(
+                """SELECT 1 FROM pipeline_alerts
+                   WHERE entity_type = 'video' AND entity_id = ?
+                     AND alert_type IN ('narration_unverified', 'narration_truncated')
+                   LIMIT 1""",
+                (row["id"],),
+            ).fetchone()
+            narration_related = alert is not None
+        except Exception:  # noqa: BLE001 — sin tabla no se puede afirmar
+            narration_related = False
+    if not narration_related:
+        return
+    conn.execute(
+        "UPDATE videos SET status='awaiting_upload', progress_phase='upload', "
+        "error_message='' WHERE id=?",
+        (row["id"],),
+    )
+    conn.commit()
+    print("    ↺ liberado a awaiting_upload")
 
 
 def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None,

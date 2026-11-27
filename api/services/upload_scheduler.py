@@ -1094,7 +1094,28 @@ def _hold_unpublishable_candidates(db, rows) -> set[int]:
         MISSING_FILE, NARRATION_TRUNCATED, longform_readiness,
     )
 
+    # Se clasifica TODA la cola, no solo lo que ya venció: si se espera a la
+    # hora de subida, un vídeo sin verificar sigue mostrándose como "pendiente"
+    # durante horas y el operador no ve el estado real. La consulta es propia
+    # para no depender del filtro temporal del despacho.
+    try:
+        with db._connect() as conn:
+            extra = conn.execute(
+                """SELECT v.id, v.channel_id, v.canal, v.video_path, v.audio_path,
+                          v.yt_video_id, v.publish_mode, c.slug AS channel_slug
+                   FROM videos v JOIN channels c ON v.channel_id = c.id
+                   WHERE v.status = 'awaiting_upload'
+                     AND v.video_path IS NOT NULL AND v.video_path != ''
+                   ORDER BY COALESCE(v.target_public_at, v.scheduled_upload_at) ASC
+                   LIMIT 60"""
+            ).fetchall()
+        if extra:
+            rows = list(extra) + list(rows)
+    except Exception as exc:  # noqa: BLE001 — se clasifica lo que haya llegado
+        logger.debug("full-queue classification query skipped: %s", exc)
+
     blocked: set[int] = set()
+    seen: set[int] = set()
     for row in rows:
         try:
             video_id = int(row["id"])
@@ -1103,6 +1124,9 @@ def _hold_unpublishable_candidates(db, rows) -> set[int]:
                     else (row["canal"] if "canal" in row.keys() else "?"))
         except Exception:
             continue
+        if video_id in seen:
+            continue
+        seen.add(video_id)
 
         # Ya subido: corregir estado, nunca re-subir.
         yt_id = str(row["yt_video_id"] or "").strip() if "yt_video_id" in row.keys() else ""
@@ -1133,10 +1157,14 @@ def _hold_unpublishable_candidates(db, rows) -> set[int]:
         )
         try:
             if kind == MISSING_FILE:
-                db.update_video(video_id, status="error", progress_phase="upload")
+                db.update_video(video_id, status="error", progress_phase="upload",
+                                error_message="archivo de vídeo ausente")
             else:
+                # El motivo queda en error_message: el operador (y el script de
+                # verificación) necesita saber POR QUÉ se retuvo este render.
                 db.update_video(video_id, status="validation_failed",
-                                progress_phase="upload")
+                                progress_phase="upload",
+                                error_message=f"retenido: {readiness.get('reason')}")
             from api.services.lifecycle_monitor import emit_alert
             emit_alert(
                 db, entity_type="video", entity_id=video_id,
@@ -1699,7 +1727,8 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
                     slug, video_id, _render_dur, _narration_dur,
                 )
                 db.update_video(video_id, status="validation_failed",
-                                progress_phase="upload")
+                                progress_phase="upload",
+                                error_message="narración truncada: render más corto que el audio")
                 try:
                     from api.services.lifecycle_monitor import emit_alert
                     emit_alert(
@@ -1735,7 +1764,8 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
                 slug, video_id,
             )
             db.update_video(video_id, status="validation_failed",
-                            progress_phase="upload")
+                            progress_phase="upload",
+                            error_message="narración sin verificación ASR válida")
             try:
                 from api.services.lifecycle_monitor import emit_alert
                 emit_alert(
@@ -1795,7 +1825,8 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
             # abajo; un ERROR aquí duplicaba una alerta crítica por vídeo.
             logger.warning("[%s] Video #%d held: unsafe packaging (%s)",
                            slug, video_id, ", ".join(packaging.reasons))
-            db.update_video(video_id, status="validation_failed", progress_phase="upload")
+            db.update_video(video_id, status="validation_failed", progress_phase="upload",
+                            error_message="packaging inválido: " + ", ".join(packaging.reasons))
             from api.services.lifecycle_monitor import emit_alert
             emit_alert(db, entity_type="video", entity_id=video_id,
                        channel_id=channel_id, alert_type="packaging_invalid",
