@@ -48,9 +48,16 @@ def _db(db=None):
 
 
 def queued_longs(channel_id: int, db=None) -> int:
-    """Long-forms en cola de subida (se excluyen los maratones)."""
+    """Long-forms en cola de subida **publicables** (se excluyen maratones).
+
+    nov 2026: se cuentan solo los que pasan el gate final (archivo, narración
+    verificada y no truncada). Contar filas ``awaiting_upload`` a secas pausaba
+    la generación para "drenar" una cola que no podía vaciarse: 27 de 30
+    vídeos no tenían certificado ASR y el drenaje quedaba atascado.
+    """
     db = _db(db)
     try:
+        from api.services.publishable_inventory import count_publishable_longforms
         with db._connect() as conn:
             row = conn.execute(
                 """SELECT COUNT(*) FROM videos
@@ -59,7 +66,17 @@ def queued_longs(channel_id: int, db=None) -> int:
                      AND COALESCE(is_marathon, 0) = 0""",
                 (int(channel_id),),
             ).fetchone()
-        return int(row[0]) if row else 0
+        raw = int(row[0]) if row else 0
+        if raw == 0:
+            return 0
+        publishable = count_publishable_longforms(db, int(channel_id))
+        if publishable < raw:
+            logger.info(
+                "long_drain: canal %s tiene %d en cola pero solo %d publicables "
+                "(el resto está retenido por el gate de narración)",
+                channel_id, raw, publishable,
+            )
+        return publishable
     except Exception:  # noqa: BLE001 — nunca romper el despacho por telemetría
         return 0
 

@@ -62,20 +62,22 @@ def _channel_pending(db, channel_id: int) -> list[dict]:
         pending: list[dict] = []
         for r in rows:
             row = dict(r)
-            # Un render más corto que su narración no es inventario publicable:
-            # el gate de subida lo retendrá. Excluirlo para que la cobertura no
-            # dé por cubierto un día que en realidad no tiene vídeo válido.
+            # Un render que el gate de subida retendría no es inventario
+            # publicable: ni truncado NI sin certificado ASR. Contarlo daba por
+            # cubierto un día que en realidad no tenía vídeo válido y ocultaba
+            # el déficit (incident nov 2026).
             if row.get("status") in ("awaiting_upload", "ready"):
                 try:
-                    from pipeline.audio_utils import narration_truncated
-                    if narration_truncated(row.get("video_path"), row.get("audio_path")):
+                    from api.services.publishable_inventory import longform_readiness
+                    _ready = longform_readiness(row)
+                    if not _ready.get("prepared"):
                         logger.debug(
-                            "[coverage] video #%s narration truncated — excluded",
-                            row.get("id"),
+                            "[coverage] video #%s excluido (%s)",
+                            row.get("id"), _ready.get("reason"),
                         )
                         continue
                 except Exception as exc:  # noqa: BLE001 — measurement is best-effort
-                    logger.debug("[coverage] narration check skipped for #%s: %s",
+                    logger.debug("[coverage] readiness check skipped for #%s: %s",
                                  row.get("id"), exc)
             pending.append(row)
         return pending

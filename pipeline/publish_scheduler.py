@@ -1481,19 +1481,20 @@ def _channel_peak_hours(db, channel_id: int, cfg: dict, peak_hour: int) -> list[
 
 
 def _exclude_truncated_awaiting(db, rows, slug: str):
-    """Drop awaiting/ready rows whose render is shorter than its narration.
+    """Drop awaiting/ready rows that the final upload gate would reject.
 
-    Those videos cannot be uploaded: the narration-integrity gate in
-    ``upload_scheduler`` would hold them. Keeping them in the repack would
-    occupy publish slots with inventory that never reaches YouTube, leaving
-    real deficits uncovered (incident nov 2026). Fail-open when the schema or
-    probe is unavailable.
+    Two cases, both discovered in nov 2026: a render shorter than its narration
+    and a render without a valid ASR narration marker. Neither can be uploaded,
+    yet the repack assigned them publish slots that stayed empty while real
+    deficits went uncovered. Uses the same ``publishable_inventory`` contract as
+    the upload choke point so planning and dispatch cannot disagree. Fail-open
+    when the schema or a probe is unavailable.
     """
     awaiting = [r for r in rows if r["status"] in ("awaiting_upload", "ready")]
     if not awaiting:
         return rows
     try:
-        from pipeline.audio_utils import narration_truncated
+        from api.services.publishable_inventory import longform_readiness
 
         ids = tuple(int(r["id"]) for r in awaiting)
         placeholders = ",".join("?" * len(ids))
@@ -1504,22 +1505,23 @@ def _exclude_truncated_awaiting(db, rows, slug: str):
                 ids,
             ).fetchall()
         by_id = {int(m["id"]): m for m in meta}
-        dropped = {
-            int(r["id"]) for r in awaiting
-            if (by_id.get(int(r["id"])) is not None
-                and narration_truncated(
-                    by_id[int(r["id"])]["video_path"],
-                    by_id[int(r["id"])]["audio_path"],
-                ))
-        }
+        dropped: set[int] = set()
+        for r in awaiting:
+            row = by_id.get(int(r["id"]))
+            if row is None:
+                continue
+            readiness = longform_readiness(dict(row))
+            if not readiness.get("prepared"):
+                dropped.add(int(r["id"]))
         if dropped:
             logger.info(
-                "[%s] repack: %d vídeo(s) excluidos por narración truncada",
+                "[%s] repack: %d vídeo(s) excluidos por no ser publicables "
+                "(narración truncada o sin verificar)",
                 slug, len(dropped),
             )
         return [r for r in rows if int(r["id"]) not in dropped]
     except Exception as exc:  # noqa: BLE001 — never block repack on a probe
-        logger.debug("[%s] repack: filtro de narración truncada omitido: %s",
+        logger.debug("[%s] repack: filtro de narración omitido: %s",
                      slug, exc)
         return rows
 

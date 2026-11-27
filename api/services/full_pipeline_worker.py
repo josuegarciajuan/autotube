@@ -1555,6 +1555,27 @@ def run_job(
                                 error_message="RAM insuficiente (pre-TTS gate)")
                 return False
 
+            # ── Admisión compartida de RAM (nov 2026) ──
+            # El gate anterior es check-then-act: dos workers podían ver RAM
+            # suficiente y cargar Kokoro/Whisper a la vez; el kernel mataba a
+            # uno (code -9, 5 veces entre el 25 y el 27 de noviembre). Aquí se
+            # RESERVA el presupuesto y el segundo worker espera. Un fallo de
+            # admisión es un fallo de recursos: el mensaje contiene
+            # "ram insuficiente" y el job se reintenta más tarde.
+            from pipeline import resource_admission as _ra
+            _tts_ticket = _ra.acquire("tts", int(_tts_threshold), wait_sec=300)
+            if _tts_ticket is None:
+                logger.error(
+                    "TTS no admitido: otro proceso ocupa el presupuesto de RAM "
+                    "(%d MB). Se reintenta cuando quede libre.",
+                    int(_tts_threshold),
+                )
+                db.update_job(job_id, status="failed",
+                              error_msg="RAM insuficiente (admisión TTS)")
+                db.update_video(video_id, status="error", progress_phase="tts",
+                                error_message="RAM insuficiente (admisión TTS)")
+                return False
+
             db.update_video(video_id, progress=30, progress_phase="tts")
             logger.info("Phase 2/6: Generating TTS audio...")
             log_phase_start(db, entity_type='video', entity_id=video_id, phase='tts', channel_id=channel_id)
@@ -1565,11 +1586,16 @@ def run_job(
             # sintetizar 20-30 min de voz.
             _pending_tts = checkpoint.get("tts") if isinstance(checkpoint.get("tts"), dict) else {}
             _existing_audio = str(_pending_tts.get("audio_path") or "")
-            if _pending_tts.get("pending_verification") and _existing_audio and Path(_existing_audio).exists():
-                _ts = audio_data.get("timestamps") if isinstance(audio_data, dict) else None
-                audio_data = orch.phase_tts_resume(script, _existing_audio, _ts)
-            else:
-                audio_data = orch.phase_tts(script, job_id=job_id)
+            try:
+                if _pending_tts.get("pending_verification") and _existing_audio and Path(_existing_audio).exists():
+                    _ts = audio_data.get("timestamps") if isinstance(audio_data, dict) else None
+                    audio_data = orch.phase_tts_resume(script, _existing_audio, _ts)
+                else:
+                    audio_data = orch.phase_tts(script, job_id=job_id)
+            finally:
+                # La síntesis y su verificación han terminado (o han fallado):
+                # se libera la reserva para que el siguiente worker entre.
+                _tts_ticket.release()
             if not audio_data:
                 error_msg = "Fallo la generacion de voz (TTS)"
                 # Fase 1: adjuntar el diagnóstico del pool si la delegación falló
