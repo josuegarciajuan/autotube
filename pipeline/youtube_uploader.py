@@ -1964,27 +1964,50 @@ class YouTubeUploader:
     def _wait_global_upload_spacing(self, timeout_sec: int = 3600) -> None:
         """Anti-strike: espera el hueco mínimo entre subidas de CANALES DISTINTOS.
 
-        Duerme en tramos (30 s) hasta que pase el espaciado global desde la
-        última subida de otro canal, o hasta agotar ``timeout_sec`` (seguridad,
-        nunca bloquear indefinidamente). Si el último upload fue del MISMO
-        canal no espera (lo gobierna el cooldown por canal).
+        El plazo se toma **una sola vez** al entrar: si mientras esperamos entra
+        otra subida de otro canal (típicamente la válvula de shorts, que corre en
+        su propio proceso), NO se reinicia el reloj. Antes se recalculaba en cada
+        vuelta de 30 s y una sucesión de shorts podía mantener al worker de
+        long-form esperando indefinidamente (incident nov 2026: la subida de
+        canal2 llevaba 74 min en bucle «restan ~1507s» mientras los shorts
+        seguían reseteando la ventana; la cola no drenaba).
+
+        La espera total está acotada por ``GLOBAL_UPLOAD_SPACING_MAX_WAIT_SEC``
+        (900 s por defecto) y por ``timeout_sec``. Si se agota con hueco
+        pendiente se registra un warning y se procede: el espaciado es una
+        protección anti-ráfaga best-effort, no un candado que pueda bloquear
+        toda la publicación del día.
         """
         try:
             from api.services.upload_spacing import remaining_spacing_seconds
             channel = self.channel_slug or self.account_name
-            waited = 0
-            while waited < timeout_sec:
-                remaining = remaining_spacing_seconds(channel)
-                if remaining <= 0:
-                    return
-                sleep_for = min(30, remaining)
+            _max_wait_env = int(os.getenv("GLOBAL_UPLOAD_SPACING_MAX_WAIT_SEC", "900") or 900)
+            max_wait = max(0, min(int(timeout_sec), _max_wait_env))
+            started = time.monotonic()
+            remaining = remaining_spacing_seconds(channel)
+            if remaining <= 0:
+                return
+            # Plazo congelado: no lo extienden las subidas que lleguen después.
+            target = started + min(remaining, max_wait)
+            while True:
+                now = time.monotonic()
+                left = target - now
+                if left <= 0:
+                    break
+                sleep_for = max(1.0, min(30.0, left))
                 logger.info(
-                    "[%s] Global upload spacing: esperando %ds (restan ~%ds de %s)",
-                    channel, sleep_for, remaining,
-                    "otra subida reciente de otro canal",
+                    "[%s] Global upload spacing: esperando %ds (quedan ~%ds del "
+                    "hueco tomado al entrar)",
+                    channel, int(sleep_for), int(left),
                 )
                 time.sleep(sleep_for)
-                waited += sleep_for
+            if remaining > max_wait:
+                logger.warning(
+                    "[%s] Global upload spacing: se procede con ~%ds de hueco "
+                    "pendiente (espera máxima %ds alcanzada); otra subida de "
+                    "otro canal reinició la ventana durante la espera",
+                    channel, remaining - max_wait, max_wait,
+                )
         except Exception as _exc:
             logger.debug("[%s] upload spacing wait skipped: %s", self.channel_slug, _exc)
 
