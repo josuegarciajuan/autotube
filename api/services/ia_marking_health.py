@@ -356,6 +356,53 @@ def _madrid_now():
         return datetime.now()
 
 
+def _nudge_backfill(db, *, cooldown_min: int = 10) -> bool:
+    """Start the oneshot backfill unit when items are pending (nov 2026).
+
+    ``systemctl start --no-block`` is idempotent enough: if the unit is already
+    active, systemd ignores the extra start. A cooldown in ``system_state``
+    prevents a nudge loop when the service exits immediately (e.g. pending rows
+    that cannot be marked). Returns ``True`` when a start was requested.
+    """
+    import subprocess
+    from datetime import datetime, timedelta
+
+    key = "ia_backfill_nudge_at"
+    try:
+        last = db.get_system_state(key)
+        if last:
+            prev = datetime.fromisoformat(str(last))
+            now = _madrid_now()
+            if prev.tzinfo is not None and now.tzinfo is None:
+                prev = prev.replace(tzinfo=None)
+            elif prev.tzinfo is None and now.tzinfo is not None:
+                now = now.replace(tzinfo=None)
+            if (now - prev) < timedelta(minutes=cooldown_min):
+                return False
+    except Exception:  # noqa: BLE001 — cooldown is best effort
+        pass
+    try:
+        proc = subprocess.run(
+            ["systemctl", "start", "--no-block", "autotube-ia-backfill.service"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if proc.returncode != 0:
+            logger.warning(
+                "No se pudo reanudar el backfill IA (%s): %s",
+                proc.returncode, (proc.stderr or "").strip()[:200],
+            )
+            return False
+        logger.info("Backfill IA: reanudado por watchdog (hay pendientes)")
+    except Exception as exc:  # noqa: BLE001 — sin systemd se alerta como antes
+        logger.warning("No se pudo reanudar el backfill IA: %s", exc)
+        return False
+    try:
+        db.set_system_state(key, _madrid_now().isoformat())
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
 def check_backfill_running(db, now=None) -> dict:
     """Watchdog: alerta crítica si el backfill está parado cuando debería correr.
 
@@ -394,7 +441,17 @@ def check_backfill_running(db, now=None) -> dict:
         result["stale"] = stale
 
         should_alert = in_window and pending > 0 and stale
+        nudged = False
         if should_alert:
+            # ── Nudge first, alert only if the nudge fails (nov 2026) ──
+            # The backfill is a DAILY oneshot (timer 09:0x). Any video uploaded
+            # after that run leaves `pending > 0` with a stale heartbeat until
+            # the next day, so the watchdog used to fire a critical alert every
+            # afternoon for work that had no scheduled slot yet.
+            nudged = _nudge_backfill(db)
+            if nudged:
+                result["nudged"] = True
+        if should_alert and not nudged:
             try:
                 from api.services.lifecycle_monitor import emit_alert
                 if emit_alert(
