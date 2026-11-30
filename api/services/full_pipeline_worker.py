@@ -1476,6 +1476,9 @@ def run_job(
                     "No se pudo generar el guion (sin contenido disponible; "
                     "fuentes vacías o candidatos rechazados por seguridad)"
                 )
+                _script_reason = getattr(orch, "_script_failure_reason", "") or ""
+                if _script_reason:
+                    error_msg = f"No se pudo generar el guion: {_script_reason}"[:500]
                 logger.error(error_msg)
                 db.update_job(job_id, status="failed", error_msg=error_msg[:500])
                 db.update_video(video_id, status="error", progress_phase="script",

@@ -794,3 +794,89 @@ def test_incomplete_purge_keeps_db_reference(tmp_path, db):
     ).fetchone()
     assert row["media_purged_at"] is None
     assert row["video_path"] == str(mp4)
+
+
+# ── narración: marcadores ASR y audio de shorts (nov 2026) ───────
+# Incidente: el sweep borró 905 ficheros, entre ellos 61 de ``shorts`` y 28 de
+# ``audio``. Los ``<video>.narration_ok.json`` no estaban protegidos (solo el
+# basename del mp4) y 111 shorts ``generated`` quedaron retenidos para siempre.
+
+def test_related_media_basenames_conventions():
+    from pipeline.narration_verify import (
+        audio_basenames_for_video,
+        related_media_basenames,
+    )
+
+    assert audio_basenames_for_video("sched_short_canal4_1795641008.mp4") == [
+        "sched_audio_canal4_1795641008.mp3"
+    ]
+    assert audio_basenames_for_video("native_short_canal3_123.mp4") == [
+        "native_audio_canal3_123.mp3",
+        "pipeline_audio_canal3_123.mp3",
+    ]
+    assert audio_basenames_for_video("narration_kokoro_1.mp4") == []
+
+    rel = related_media_basenames("sched_short_canal4_1795641008.mp4")
+    assert "sched_short_canal4_1795641008.mp4" in rel
+    assert "sched_short_canal4_1795641008.mp4.narration_ok.json" in rel
+    assert "sched_audio_canal4_1795641008.mp3" in rel
+    assert "sched_audio_canal4_1795641008.mp3.narration_ok.json" in rel
+    assert related_media_basenames("") == set()
+
+
+def _shorts_pool(tmp_path, monkeypatch):
+    pool = tmp_path / "shorts_pool"
+    pool.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setitem(mr.SWEEP_CATEGORIES, "shorts_pool", (pool, True))
+    return pool
+
+
+def test_pending_short_narration_markers_and_audio_preserved(tmp_path, db, monkeypatch):
+    pool = _shorts_pool(tmp_path, monkeypatch)
+    mp4 = _write(pool / "sched_short_canal4_1795641008.mp4", 100)
+    vmark = _write(pool / "sched_short_canal4_1795641008.mp4.narration_ok.json", 10)
+    audio = _write(pool / "sched_audio_canal4_1795641008.mp3", 100)
+    amark = _write(pool / "sched_audio_canal4_1795641008.mp3.narration_ok.json", 10)
+    orphan = _write(pool / "sched_short_canal4_9999999999.mp4.narration_ok.json", 10)
+    _age_paths(mp4, vmark, audio, amark, orphan, hours_ago=48)
+
+    db._connect().execute(
+        "INSERT INTO shorts (id, channel_id, type, file_path, youtube_id, status)"
+        " VALUES (2603, 4, 'native', ?, NULL, 'generated')", (str(mp4),),
+    )
+    db._connect().commit()
+
+    mr.purge_orphans(db, ["shorts_pool"], min_age_hours=24, dry_run=False)
+
+    assert mp4.exists()
+    assert vmark.exists(), "el marcador del vídeo no debe perderse"
+    assert audio.exists(), "el audio de un short sin subir no debe borrarse"
+    assert amark.exists(), "el marcador del audio no debe perderse"
+    assert not orphan.exists(), "un marcador huérfano sí se limpia"
+
+
+def test_preserved_suffixes_cover_narration_markers(tmp_path):
+    live = _write(tmp_path / "a.mp4")
+    assert mr._is_orphan_narration_marker(
+        tmp_path / "a.mp4.narration_ok.json") is False
+    assert mr._is_orphan_narration_marker(
+        tmp_path / "missing.mp4.narration_ok.json") is True
+    assert mr._is_preserved_path(live.with_name("a.mp4")) is False
+
+
+def test_uploaded_short_narration_markers_are_reclaimable(tmp_path, db, monkeypatch):
+    pool = _shorts_pool(tmp_path, monkeypatch)
+    mp4 = _write(pool / "sched_short_canal3_1111111111.mp4", 100)
+    vmark = _write(pool / "sched_short_canal3_1111111111.mp4.narration_ok.json", 10)
+    _age_paths(mp4, vmark, hours_ago=48)
+
+    db._connect().execute(
+        "INSERT INTO shorts (id, channel_id, type, file_path, youtube_id, status)"
+        " VALUES (2792, 3, 'native', ?, 'yt123', 'published')", (str(mp4),),
+    )
+    db._connect().commit()
+
+    plan = mr.classify_reclaim(db, ["shorts_pool"], min_age_hours=24)
+    cat = plan["categories"]["shorts_pool"]
+    assert cat["reclaim_files"] == 2  # mp4 + su marcador
+    assert cat["reasons"].get("referenced_by_pending", 0) == 0

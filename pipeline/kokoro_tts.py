@@ -468,6 +468,12 @@ class KokoroTTSEngine:
                 all_audio.append(np.zeros(samples, dtype=np.float32))
 
         for i, bloque in enumerate(bloques):
+            # ── In-flight RAM ceiling (nov 2026) ──
+            # The admission gate is check-then-act; this catches growth while
+            # the phase runs and aborts gracefully instead of an OOM kill.
+            from pipeline import resource_admission as _ra
+            _ra.guard_memory("tts", context=f"bloque {i + 1}/{len(bloques)}")
+
             # ── Batch boundary: unload + reload to free RAM ──
             if use_temp_files and i > 0 and i % unload_every == 0:
                 self.unload()
