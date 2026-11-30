@@ -112,8 +112,21 @@ def _release_held(conn: sqlite3.Connection, row) -> None:
         "error_message='' WHERE id=?",
         (row["id"],),
     )
+    # La causa ya está resuelta: cerrar la alerta para no dejar ruido eterno
+    # (antes quedaban 39 alertas de narración con el vídeo ya publicable).
+    try:
+        conn.execute(
+            """UPDATE pipeline_alerts
+                  SET resolved=1, resolved_at=datetime('now')
+                WHERE entity_type='video' AND entity_id=?
+                  AND alert_type IN ('narration_unverified', 'narration_truncated')
+                  AND resolved=0""",
+            (row["id"],),
+        )
+    except sqlite3.Error:
+        pass
     conn.commit()
-    print("    ↺ liberado a awaiting_upload")
+    print("    ↺ liberado a awaiting_upload (alerta cerrada)")
 
 
 def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None,
