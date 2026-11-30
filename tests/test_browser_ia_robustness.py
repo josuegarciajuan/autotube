@@ -117,6 +117,15 @@ def test_is_dead_context_error_matches_playwright_messages():
     assert not yb._is_dead_context_error(Exception("Timeout 30000ms exceeded"))
 
 
+def test_is_dead_context_error_matches_stopped_playwright():
+    """nov 2026: reutilizar un Playwright parado debe reconstruir la sesión."""
+    assert yb._is_dead_context_error(
+        Exception("Event loop is closed! Is Playwright already stopped?"))
+    assert yb._is_dead_context_error(Exception("Playwright is already stopped"))
+    assert yb._is_dead_context_error(
+        Exception("cannot switch to a different thread"))
+
+
 def test_context_is_alive():
     assert yb._context_is_alive(None) is False
 

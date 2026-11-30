@@ -90,6 +90,85 @@ def _max_missing_run() -> int:
     return int(os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "6") or 6)
 
 
+def _escalation_model() -> str:
+    """Stronger model used to re-check borderline failures (nov 2026).
+
+    A coverage like 0.928 vs the 0.930 threshold with ZERO missing spans is
+    recognition noise, not an omitted sentence. Re-transcribing with a bigger
+    model before rejecting avoids retrying an audio that was complete.
+    Empty value disables the escalation.
+    """
+    return os.getenv("NARRATION_ASR_ESCALATION_MODEL", "medium") or ""
+
+
+def _escalation_margin() -> float:
+    return float(os.getenv("NARRATION_ASR_ESCALATION_MARGIN", "0.05") or 0.05)
+
+
+def _needs_escalation(report: dict) -> bool:
+    """True only for borderline failures that look like ASR noise.
+
+    Hard failures (a real contiguous omission run or a deep coverage drop) are
+    never re-checked: that would just burn CPU and delay the abort.
+    """
+    if report.get("ok"):
+        return False
+    model = _escalation_model()
+    if not model or model == _model_name():
+        return False
+    coverage = float(report.get("coverage") or 0.0)
+    if coverage < _min_coverage() - _escalation_margin():
+        return False
+    if int(report.get("max_missing_run") or 0) > _max_missing_run():
+        return False
+    return True
+
+
+def _with_escalation(audio_path, expected: Any, report: dict, *,
+                     context: str) -> dict:
+    """Re-transcribe with the stronger model when the failure is borderline."""
+    if not _needs_escalation(report):
+        return report
+    previous = os.environ.get("NARRATION_ASR_MODEL")
+    logger.info(
+        "ASR dudoso%s (cobertura %.3f, sin huecos) — re-verificando con %s",
+        f" [{context}]" if context else "", float(report.get("coverage") or 0),
+        _escalation_model(),
+    )
+    os.environ["NARRATION_ASR_MODEL"] = _escalation_model()
+    reset_model()
+    try:
+        return _build_report(audio_path, expected, context=f"{context} (escalado)")
+    finally:
+        if previous is None:
+            os.environ.pop("NARRATION_ASR_MODEL", None)
+        else:
+            os.environ["NARRATION_ASR_MODEL"] = previous
+        reset_model()
+
+
+def _build_report(audio_path, expected: Any, *, context: str = "") -> dict:
+    exp = expected_words(expected)
+    heard = transcribe_words(audio_path)
+    word_report = compare_words(exp, heard)
+    unit_report = compare_units(expected, heard)
+    ok = bool(word_report.get("ok") and unit_report.get("ok"))
+    reasons = [
+        r for r in (word_report.get("reason"), unit_report.get("reason")) if r
+    ]
+    report = dict(word_report)
+    report.update({
+        "ok": ok,
+        "reason": "; ".join(reasons),
+        "unit_check": unit_report,
+        "context": context,
+        "audio_path": str(audio_path),
+        "expected_words": len(exp),
+        "heard_words": len(heard),
+    })
+    return report
+
+
 def _min_unit_ratio() -> float:
     return float(os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.65") or 0.65)
 
@@ -677,24 +756,9 @@ def verify_audio(
     Raises ``NarrationVerificationUnavailable`` only if ASR cannot run; a
     textual mismatch is returned as ``ok=False`` so callers can abort.
     """
-    exp = expected_words(expected)
-    heard = transcribe_words(audio_path)
-    word_report = compare_words(exp, heard)
-    unit_report = compare_units(expected, heard)
-    ok = bool(word_report.get("ok") and unit_report.get("ok"))
-    reasons = [
-        r for r in (word_report.get("reason"), unit_report.get("reason")) if r
-    ]
-    report = dict(word_report)
-    report.update({
-        "ok": ok,
-        "reason": "; ".join(reasons),
-        "unit_check": unit_report,
-        "context": context,
-        "audio_path": str(audio_path),
-        "expected_words": len(exp),
-        "heard_words": len(heard),
-    })
+    report = _build_report(audio_path, expected, context=context)
+    if not report["ok"]:
+        report = _with_escalation(audio_path, expected, report, context=context)
     if report["ok"] and write:
         write_marker(audio_path, report, video_path=video_path)
     elif not report["ok"]:
@@ -713,6 +777,82 @@ def verify_audio(
             except Exception:  # noqa: BLE001
                 pass
     return report
+
+
+def verify_video_audio(
+    video_path,
+    expected: Any,
+    *,
+    context: str = "",
+    write: bool = True,
+) -> dict:
+    """Verify a rendered video by transcribing ITS OWN audio track.
+
+    Used to recover artifacts whose TTS MP3 (and its marker) were lost, e.g.
+    after the retention sweep emptied ``output/videos/shorts`` (nov 2026
+    incident).  What reaches YouTube is the narration already muxed into the
+    MP4, so that track — not the original MP3 — is the thing that must be
+    proven complete.
+
+    On success writes the ``<video>.narration_ok.json`` sidecar with
+    ``recovered_via="video_track"`` so the upload gate accepts the artifact
+    again (and the provenance stays auditable).
+
+    Raises ``NarrationVerificationUnavailable`` if ffmpeg/ASR cannot run.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    if not video_path:
+        raise ValueError("verify_video_audio: video_path required")
+    vp = Path(str(video_path))
+    if not vp.exists():
+        raise FileNotFoundError(str(vp))
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise NarrationVerificationUnavailable("ffmpeg no disponible")
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="nv_track_"))
+    track = tmpdir / (vp.stem + ".track.wav")
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-y", "-i", str(vp),
+             "-vn", "-ac", "1", "-ar", "16000", str(track)],
+            capture_output=True, text=True, timeout=600,
+        )
+        if proc.returncode != 0 or not track.exists():
+            raise NarrationVerificationUnavailable(
+                f"no se pudo extraer la pista de audio: {proc.stderr[-300:]}"
+            )
+
+        report = _build_report(track, expected, context=context)
+        report.update({
+            "video_path": str(vp),
+            "recovered_via": "video_track",
+        })
+        if not report["ok"]:
+            report = _with_escalation(track, expected, report, context=context)
+            report.update({
+                "video_path": str(vp),
+                "recovered_via": "video_track",
+            })
+        if report["ok"] and write:
+            _write_json(video_marker_path(vp), {
+                **report,
+                "source": "video",
+                "video_fingerprint": _fingerprint(vp),
+            })
+        elif not report["ok"]:
+            logger.error(
+                "Narración incompleta (pista del vídeo)%s: %s | faltan: %s",
+                f" [{context}]" if context else "",
+                report.get("reason"),
+                report.get("missing_spans", [])[:3],
+            )
+        return report
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def verify_audio_or_raise(audio_path, expected: Any, *, context: str = "",

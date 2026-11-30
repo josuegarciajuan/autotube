@@ -63,3 +63,52 @@ def test_unreadable_memory_does_not_block(monkeypatch, tmp_path):
     ticket = ra.acquire("tts", 999999, wait_sec=0)
     assert ticket is not None
     ticket.release()
+
+
+# ── guardia de memoria en vuelo (nov 2026) ───────────────────────
+# El 30-nov un worker long-form llegó a 13.6 GB RSS y el kernel mató el
+# servicio entero (code -9). La reserva es check-then-act: hace falta un tope
+# mientras la fase corre.
+
+def _mock_mem(monkeypatch, *, total, rss, avail):
+    monkeypatch.setattr(ra, "total_mem_mb", lambda: total)
+    monkeypatch.setattr(ra, "rss_mb", lambda pid=None: rss)
+    monkeypatch.setattr(ra, "mem_available_mb", lambda: avail)
+
+
+def test_guard_memory_allows_roomy_process(monkeypatch):
+    monkeypatch.delenv("RESOURCE_GUARD_MAX_RSS_PCT", raising=False)
+    monkeypatch.delenv("RESOURCE_GUARD_MIN_AVAILABLE_MB", raising=False)
+    _mock_mem(monkeypatch, total=18000, rss=3000, avail=9000)
+    ra.guard_memory("tts", context="bloque 1/83")
+
+
+def test_guard_memory_aborts_when_rss_exceeds_ceiling(monkeypatch):
+    monkeypatch.setenv("RESOURCE_GUARD_MAX_RSS_PCT", "55")
+    monkeypatch.setenv("RESOURCE_GUARD_MIN_AVAILABLE_MB", "500")
+    _mock_mem(monkeypatch, total=18000, rss=13600, avail=2000)
+    try:
+        ra.guard_memory("tts", context="bloque 67/83")
+    except ra.MemoryBudgetExceeded as exc:
+        msg = str(exc)
+        assert "RAM insuficiente" in msg
+        assert "bloque 67/83" in msg
+    else:  # pragma: no cover
+        raise AssertionError("debía abortar por RSS por encima del tope")
+
+
+def test_guard_memory_aborts_when_no_ram_left(monkeypatch):
+    monkeypatch.setenv("RESOURCE_GUARD_MAX_RSS_PCT", "90")
+    monkeypatch.setenv("RESOURCE_GUARD_MIN_AVAILABLE_MB", "900")
+    _mock_mem(monkeypatch, total=18000, rss=5000, avail=400)
+    try:
+        ra.guard_memory("tts")
+    except ra.MemoryBudgetExceeded:
+        return
+    raise AssertionError("debía abortar por RAM disponible por debajo del mínimo")
+
+
+def test_guard_memory_is_fail_open_without_metrics(monkeypatch):
+    monkeypatch.setenv("RESOURCE_GUARD_MAX_RSS_PCT", "55")
+    _mock_mem(monkeypatch, total=-1, rss=-1, avail=-1)
+    ra.guard_memory("tts")

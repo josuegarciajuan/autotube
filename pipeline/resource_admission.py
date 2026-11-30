@@ -99,6 +99,71 @@ def _reservations() -> dict[str, dict]:
     return out
 
 
+class MemoryBudgetExceeded(RuntimeError):
+    """The current phase grew past the RAM ceiling: abort before the OOM kill."""
+
+
+def _proc_mem_mb(key: str) -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(key + ":"):
+                    return int(line.split()[1]) // 1024
+    except Exception:  # noqa: BLE001
+        pass
+    return -1
+
+
+def total_mem_mb() -> int:
+    return _proc_mem_mb("MemTotal")
+
+
+def rss_mb(pid: int | None = None) -> int:
+    """Resident set size of this process (or ``pid``) in MB, -1 if unreadable."""
+    path = "/proc/self/status" if not pid else f"/proc/{pid}/status"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:  # noqa: BLE001
+        pass
+    return -1
+
+
+def guard_memory(kind: str, *, context: str = "") -> None:
+    """Stop a heavy phase BEFORE the kernel OOM-kills the whole service.
+
+    The reservation in :func:`acquire` is a check at admission time; a phase
+    can still grow while it runs (Kokoro keeps decoded audio in memory, the
+    ASR loads torch next to it). On 2026-11-30 a long-form worker reached
+    13.6 GB RSS and the kernel killed the service, taking every concurrent
+    job with it. This is the in-flight ceiling.
+
+    Raises :class:`MemoryBudgetExceeded` (message contains "RAM insuficiente"
+    so the job is retried as a resource failure, never as a content defect).
+    Fail-open when the kernel does not expose the numbers.
+    """
+    max_pct = float(os.getenv("RESOURCE_GUARD_MAX_RSS_PCT", "55") or 55)
+    min_available = int(os.getenv("RESOURCE_GUARD_MIN_AVAILABLE_MB", "900") or 900)
+    if max_pct <= 0:
+        return
+    total = total_mem_mb()
+    rss = rss_mb()
+    avail = mem_available_mb()
+    if total <= 0 or rss < 0 or avail < 0:
+        return
+    ceiling = int(total * max_pct / 100.0)
+    if rss <= ceiling and avail >= min_available:
+        return
+    raise MemoryBudgetExceeded(
+        f"RAM insuficiente (guardia de memoria) {kind}"
+        f"{f' [{context}]' if context else ''}: "
+        f"RSS {rss} MB de {total} MB (tope {ceiling} MB), "
+        f"disponible {avail} MB (mínimo {min_available} MB)"
+    )
+
+
 class Ticket:
     """A granted reservation. Always ``release()`` it in a ``finally``."""
 

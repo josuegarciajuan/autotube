@@ -1018,6 +1018,12 @@ primer candidato bloqueado y terminaba la pasada entera sin probar otro.
   OOM-kill (`Worker exited with code -9`) entre el 25 y el 27 de nov. Si no se
   admite, el job falla con «RAM insuficiente» (reintentable), nunca por contenido.
   Kill-switch: `RESOURCE_ADMISSION_ENABLED=false`.
+- **Tope de RAM en vuelo** (`resource_admission.guard_memory`, nov 2026): la
+  reserva es check-then-act; un worker llegó a 13.6 GB RSS el 30-nov y el kernel
+  mató el servicio (`oom-kill`). Kokoro comprueba su propio RSS por bloque y
+  aborta con «RAM insuficiente (guardia de memoria)» — reintentable, sin matar
+  la API ni los demás jobs. Ajuste: `RESOURCE_GUARD_MAX_RSS_PCT` (def. 55 % del
+  total) y `RESOURCE_GUARD_MIN_AVAILABLE_MB` (def. 900).
 - **Sin deuda histórica**: al reanudar, el inventario válido se reasigna a
   franjas **futuras** normales. Nunca se comprimen publicaciones para compensar
   días pasados (solo se cubre el plan de HOY). Runbook:
@@ -1064,6 +1070,20 @@ reglas duras (spec: `specs/narracion-integridad.md`):
     corto se congela el último frame (`tpad`). Inventario previo:
     `scripts/verify_narration_inventory.py`. Detalle:
     `docs/adr/ADR-20261114-narration-asr-gate.md`.
+    - **Los marcadores son intocables mientras la entidad no se haya subido.**
+      `pipeline/media_retention.py` protege por referencia el
+      `<video>.narration_ok.json` y el audio TTS del short
+      (`narration_verify.related_media_basenames`); un marcador cuyo media ya
+      no existe sí se barre. El 30-nov-2026 el sweep borró 905 ficheros
+      (marcadores incluidos) y 111 shorts `generated` quedaron retenidos.
+    - **Recuperación sin re-sintetizar:** `narration_verify.verify_video_audio`
+      transcribe la pista ya muxeada en el MP4 y la compara con los subtítulos
+      preservados. `scripts/verify_narration_inventory.py --apply` libera los
+      shorts recuperados (y pone en cuarentena los que no tienen referencia
+      textual).
+    - **Escalado ASR:** un fallo de cobertura límite SIN huecos contiguos se
+      re-verifica con `NARRATION_ASR_ESCALATION_MODEL` (def. `medium`, margen
+      `NARRATION_ASR_ESCALATION_MARGIN`=0.05) antes de rechazar el audio.
 11. **Concat del body con padding por escena (nov 2026).** Cada segmento se
     renderiza con un número entero de frames y puede quedar hasta un frame
     corto; con 100+ escenas el déficit se acumulaba (2-5 s) y el body salía
