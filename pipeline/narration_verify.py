@@ -593,6 +593,49 @@ def has_valid_audio_marker(audio_path) -> bool:
     return marker.exists() and marker_is_valid(marker, audio_path)
 
 
+# Sidecars written next to a rendered artifact / its TTS audio.
+MARKER_SIDECAR_SUFFIXES = (".narration_ok.json", ".narration_fail.json")
+
+
+def audio_basenames_for_video(video_basename) -> list[str]:
+    """Audio basenames the pipeline produces for a rendered short.
+
+    Single source of the naming conventions so the upload gate and the media
+    retention sweep cannot drift apart.
+    """
+    name = os.path.basename(str(video_basename or ""))
+    if not name:
+        return []
+    stem = name.rsplit(".", 1)[0]
+    out: list[str] = []
+    if stem.startswith("sched_short_"):
+        out.append("sched_audio_" + stem[len("sched_short_"):] + ".mp3")
+    elif stem.startswith("native_short_"):
+        tail = stem[len("native_short_"):]
+        out.append("native_audio_" + tail + ".mp3")
+        # shorts_native.py uses pipeline_audio_<slug>_<ts>.mp3
+        out.append("pipeline_audio_" + tail + ".mp3")
+    return out
+
+
+def related_media_basenames(video_basename) -> set[str]:
+    """Narration artifacts that must outlive a pending (not uploaded) video.
+
+    Covers the rendered file, its ``.narration_ok.json`` sidecar and — for
+    shorts — the TTS MP3 plus its own marker. The media retention sweep
+    protects exactly this set while the entity has no ``youtube_id``; once
+    uploaded, the sidecars are disposable again.
+    """
+    name = os.path.basename(str(video_basename or ""))
+    if not name:
+        return set()
+    out = {name, *(name + suffix for suffix in MARKER_SIDECAR_SUFFIXES)}
+    for audio in audio_basenames_for_video(name):
+        out.add(audio)
+        out.update(audio + suffix for suffix in MARKER_SIDECAR_SUFFIXES)
+    return out
+
+
 def find_marker_for_video(video_path) -> Path | None:
     """Locate a valid integrity marker for a rendered short/long-form."""
     if not video_path:
@@ -603,20 +646,9 @@ def find_marker_for_video(video_path) -> Path | None:
     # Explicit sidecar written after render.
     candidates.append((video_marker_path(vp), vp))
 
-    name = vp.name
-    audio_name = None
-    if name.startswith("sched_short_"):
-        audio_name = "sched_audio_" + name[len("sched_short_"):].rsplit(".", 1)[0] + ".mp3"
-    elif name.startswith("native_short_"):
-        tail = name[len("native_short_"):].rsplit(".", 1)[0]
-        audio_name = "native_audio_" + tail + ".mp3"
-    if audio_name:
+    for audio_name in audio_basenames_for_video(vp.name):
         audio = vp.with_name(audio_name)
         candidates.append((audio_marker_path(audio), audio))
-        if name.startswith("native_short_"):
-            # shorts_native.py uses pipeline_audio_<slug>_<ts>.mp3
-            alt = vp.with_name("pipeline_audio_" + tail + ".mp3")
-            candidates.append((audio_marker_path(alt), alt))
 
     for marker, source in candidates:
         if marker.exists() and marker_is_valid(marker, source):
