@@ -234,12 +234,61 @@ def test_watchdog_alerts_when_stale_in_window(monkeypatch):
                     ("2020-01-01T00:00:00",))
     db.conn.commit()
     calls = _capture(monkeypatch)
+    # Sin systemd disponible el watchdog alerta como antes.
+    monkeypatch.setattr(h, "_nudge_backfill", lambda db, **kw: False)
 
     res = h.check_backfill_running(db, now=datetime(2026, 9, 24, 12, 0, 0))
 
     assert res["in_window"] is True
     assert res["alerted"] is True
     assert any(c.get("alert_type") == "ia_backfill_not_running" for c in calls)
+
+
+def test_watchdog_nudges_backfill_instead_of_alerting(monkeypatch):
+    """nov 2026: con pendientes y heartbeat viejo, se REANUDA en vez de alertar.
+
+    El backfill es un oneshot diario (timer 09:0x): cualquier vídeo subido
+    después dejaba `pending > 0` con latido viejo y el watchdog gritaba
+    "crítico" toda la tarde por trabajo que aún no tenía turno.
+    """
+    db = FakeDB()
+    db.conn.execute("INSERT INTO system_state (key,value) VALUES ('ia_backfill_heartbeat',?)",
+                    ("2020-01-01T00:00:00",))
+    db.conn.commit()
+    calls = _capture(monkeypatch)
+    nudged = {"n": 0}
+
+    def _fake_nudge(db_, **kw):
+        nudged["n"] += 1
+        return True
+
+    monkeypatch.setattr(h, "_nudge_backfill", _fake_nudge)
+
+    res = h.check_backfill_running(db, now=datetime(2026, 9, 24, 12, 0, 0))
+
+    assert nudged["n"] == 1
+    assert res.get("nudged") is True
+    assert res["alerted"] is False
+    assert not any(c.get("alert_type") == "ia_backfill_not_running" for c in calls)
+
+
+def test_nudge_backfill_respects_cooldown(monkeypatch):
+    db = FakeDB()
+    db.set_system_state = lambda k, v: db.conn.execute(
+        "INSERT OR REPLACE INTO system_state (key,value) VALUES (?,?)", (k, v)) or db.conn.commit()
+    db.get_system_state = lambda k: (
+        db.conn.execute("SELECT value FROM system_state WHERE key=?", (k,)).fetchone() or [None])[0]
+    started = {"n": 0}
+
+    def _fake_run(cmd, **kw):
+        started["n"] += 1
+        return SimpleNamespace(returncode=0, stderr="")
+
+    import subprocess as _sp
+    monkeypatch.setattr(_sp, "run", _fake_run)
+    assert h._nudge_backfill(db) is True
+    assert h._nudge_backfill(db) is False, "el cooldown evita un bucle de arranques"
+    assert started["n"] == 1
 
 
 def test_watchdog_resolves_when_heartbeat_fresh(monkeypatch):

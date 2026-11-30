@@ -45,6 +45,12 @@ def check_duration_drift(db, days: int = 14, min_sample: int = 5,
     Only videos generated under the current word-target policy are sampled
     (``since``, defaults to the 2026-11-09 fix). This avoids penalising the
     channel for pre-fix output while still detecting real drift afterwards.
+
+    Marathons are excluded (nov 2026): they are multi-hour compilations by
+    design, so counting them as "outside the 15-19 min target" kept the alert
+    permanently open on every channel that published one. A small tolerance
+    (``DURATION_DRIFT_TOLERANCE_SEC``, 60 s) absorbs the TTS-rate jitter that
+    turned an 18:00 target into "18.1 min = drift".
     """
     if not _enabled("DURATION_DRIFT_ALERT_ENABLED"):
         return []
@@ -52,6 +58,7 @@ def check_duration_drift(db, days: int = 14, min_sample: int = 5,
     from config.duration_policy import resolve_duration_range
 
     since = since or _DURATION_POLICY_SINCE
+    tolerance = int(os.getenv("DURATION_DRIFT_TOLERANCE_SEC", "60") or 60)
     results: list[dict] = []
     for ch in _active_channels(db):
         channel_id = ch["id"]
@@ -62,6 +69,7 @@ def check_duration_drift(db, days: int = 14, min_sample: int = 5,
                     """SELECT id, duracion_seg FROM videos
                        WHERE channel_id = ? AND yt_video_id IS NOT NULL
                          AND duracion_seg IS NOT NULL AND duracion_seg > 0
+                         AND COALESCE(is_marathon, 0) = 0
                          AND uploaded_at >= datetime('now', ?)
                          AND COALESCE(created_at, uploaded_at) >= ?
                        ORDER BY id""",
@@ -75,7 +83,8 @@ def check_duration_drift(db, days: int = 14, min_sample: int = 5,
                 continue
             policy = resolve_duration_range(get_channel_config(slug))
             lo, hi = policy.min_sec, policy.max_sec
-            outside = [d for d in durations if d < lo or d > hi]
+            outside = [d for d in durations
+                       if d < lo - tolerance or d > hi + tolerance]
             ratio = len(outside) / len(durations)
             if ratio > max_outside_ratio:
                 db.create_alert(
@@ -90,6 +99,7 @@ def check_duration_drift(db, days: int = 14, min_sample: int = 5,
                     ),
                     metadata={
                         "window_days": days,
+                        "tolerance_sec": tolerance,
                         "sample": len(durations),
                         "outside": len(outside),
                         "outside_ratio": round(ratio, 3),
