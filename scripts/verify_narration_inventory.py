@@ -362,6 +362,18 @@ def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> d
                 "WHERE id=?",
                 (row["id"],),
             )
+            # La entidad queda cancelada: su alerta de retención ya no es
+            # accionable (si no se cierra, el panel acumula ruido eterno).
+            try:
+                conn.execute(
+                    """UPDATE pipeline_alerts
+                          SET resolved=1, resolved_at=datetime('now')
+                        WHERE entity_type='short' AND entity_id=?
+                          AND alert_type='narration_unverified' AND resolved=0""",
+                    (row["id"],),
+                )
+            except sqlite3.Error:
+                pass
             conn.commit()
         stats["quarantined"] += 1
     return stats
