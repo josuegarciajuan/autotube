@@ -598,6 +598,8 @@ class PipelineOrchestrator:
         # worker lo usa para dejar el vídeo en 'draft' (re-planificable) en vez
         # de 'error' (que dispara alerta crítica 'failed'). Se resetea por intento.
         self._script_deferred = False
+        # Motivo detallado del último fallo de generación de guion (diagnóstico).
+        self._script_failure_reason = ""
 
         # ── Fase 2/3: seeding de demanda en TODAS las rutas (0 cuota) ──
         # Antes solo se ejecutaba en la ruta normal; viral y maratón salían por
@@ -750,6 +752,14 @@ class PipelineOrchestrator:
         # Anti-repetición (v58): además, se descarta cualquier fuente cuya
         # temática ya haya sido consumida (long-form o short previo del canal).
         _dedup_channel_id = self._get_channel_id()
+        self._script_failure_reason = ""
+        # ── Diagnóstico de rechazos (nov 2026) ──
+        # El error genérico "sin contenido disponible; fuentes vacías o
+        # candidatos rechazados por seguridad" obligaba a bucear en logs ya
+        # rotados para saber POR QUÉ no hubo guion (ej. video #3372). Se cuentan
+        # los rechazos y el motivo viaja en el mensaje del job.
+        self._script_reject = {"candidates": len(content_items),
+                               "dedup": 0, "safety": 0, "empty_text": 0}
         for content_item in content_items:
             _ct = content_item.get("text", "")
             _ct_title = content_item.get("title", "")
@@ -770,6 +780,7 @@ class PipelineOrchestrator:
                             "[%s] Fuente descartada por tema ya consumido: '%s' ~ '%s'",
                             self.canal, (_ct_title or _ct)[:70], (_dup_label or "")[:70],
                         )
+                        self._script_reject["dedup"] += 1
                         self.db.mark_content_used(content_item.get("id"))
                         try:
                             self.db.bump_system_counter("topic_dedup_rejected")
@@ -795,6 +806,7 @@ class PipelineOrchestrator:
                     "[%s] Contenido rechazado por seguridad: '%s' — %s (probando siguiente)",
                     self.canal, (_ct_title or _ct)[:80], _verdict.reason,
                 )
+                self._script_reject["safety"] += 1
                 try:
                     self.db.mark_content_used(content_item.get("id"))
                 except Exception as _mcu:
@@ -803,7 +815,17 @@ class PipelineOrchestrator:
             # Tema seguro → generar guion con este item.
             break
         else:
-            logger.warning(f"[{self.canal}] Todos los contenidos candidatos rechazados por seguridad")
+            _rej = getattr(self, "_script_reject", {}) or {}
+            logger.warning(
+                "[%s] Sin guion: %d candidato(s) rechazados (dedup=%d, "
+                "seguridad=%d)", self.canal, _rej.get("candidates", 0),
+                _rej.get("dedup", 0), _rej.get("safety", 0),
+            )
+            self._script_failure_reason = (
+                f"sin contenido disponible ({_rej.get('candidates', 0)} candidato(s); "
+                f"descartados por tema ya consumido={_rej.get('dedup', 0)}, "
+                f"por filtro de seguridad={_rej.get('safety', 0)})"
+            )
             return None
 
         # ── Marca de consumo del candidato de demanda (evita repetición) ──
