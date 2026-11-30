@@ -287,7 +287,13 @@ def _release_short(conn: sqlite3.Connection, short_id: int, reason: str) -> None
     print(f"    ↺ short #{short_id} liberado ({reason})")
 
 
-def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> dict:
+def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None,
+                  after_id: int = 0) -> dict:
+    """Verify/repair queued shorts.
+
+    ``after_id`` makes the pass resumable: recovered shorts keep their marker,
+    so a later pass would spend its ``--limit`` re-reading them.
+    """
     placeholders = ",".join("?" for _ in SHORT_STATUSES)
     rows = conn.execute(
         f"""SELECT s.id, s.type, s.title, s.file_path, s.source_video_id,
@@ -295,8 +301,9 @@ def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> d
               FROM shorts s LEFT JOIN channels c ON c.id = s.channel_id
              WHERE s.status IN ({placeholders})
                AND s.file_path IS NOT NULL AND s.file_path <> ''
-             ORDER BY s.created_at ASC""",
-        SHORT_STATUSES,
+               AND s.id > ?
+             ORDER BY s.id ASC""",
+        (*SHORT_STATUSES, max(0, int(after_id or 0))),
     ).fetchall()
     stats = {"checked": 0, "marked": 0, "recovered": 0,
              "quarantined": 0, "skipped": 0}
@@ -387,6 +394,8 @@ def main() -> int:
     ap.add_argument("--since", default=None, help="YYYY-MM-DD (solo creados después)")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--shards", type=int, default=1)
+    ap.add_argument("--after-id", type=int, default=0,
+                    help="reanudar el pase de shorts con id > N")
     ap.add_argument("--longform-only", action="store_true")
     ap.add_argument("--shorts-only", action="store_true")
     args = ap.parse_args()
@@ -404,7 +413,7 @@ def main() -> int:
                                   args.shard, max(1, args.shards))
         if not args.longform_only:
             print("\n── Shorts en cola ──")
-            sh = verify_shorts(conn, args.apply, args.limit)
+            sh = verify_shorts(conn, args.apply, args.limit, args.after_id)
     finally:
         conn.close()
 
