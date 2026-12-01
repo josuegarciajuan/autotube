@@ -18,10 +18,18 @@ GOOGLE_ACCOUNT=""
 EGRESS_LABEL=""
 IMAGE="${IMAGE:-autotube-egress:1}"
 BASE_DIR="${BASE_DIR:-/opt/autotube-egress}"
-MEM_MB="${MEM_MB:-1536}"
-CPUS="${CPUS:-1.0}"
-PIDS_LIMIT="${PIDS_LIMIT:-512}"
+# Límites de cgroup OPCIONALES: hay nodos (Debian 8 / kernel 4.9) cuyo cgroup
+# no expone memory/cpu/pids, así que docker los descarta y el contenedor no
+# arranca con --cpus. La protección real en esos nodos es del agente:
+# turno único de Chromium (flock) + guardia de RAM disponible.
+MEM_MB="${MEM_MB:-}"
+CPUS="${CPUS:-}"
+PIDS_LIMIT="${PIDS_LIMIT:-}"
 MIN_AVAILABLE_MB="${MIN_AVAILABLE_MB:-600}"
+RESOURCE_ARGS=""
+[ -n "$MEM_MB" ] && RESOURCE_ARGS="$RESOURCE_ARGS --memory=${MEM_MB}m --memory-swap=${MEM_MB}m"
+[ -n "$CPUS" ] && RESOURCE_ARGS="$RESOURCE_ARGS --cpus=$CPUS"
+[ -n "$PIDS_LIMIT" ] && RESOURCE_ARGS="$RESOURCE_ARGS --pids-limit=$PIDS_LIMIT"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -136,7 +144,7 @@ RestartSec=10
 TimeoutStopSec=30
 ExecStartPre=-/usr/bin/docker rm -f egress-$SLUG
 ExecStart=/usr/bin/docker run --rm --name egress-$SLUG --user 1000:1000 --shm-size=1g \\
-  --memory=${MEM_MB}m --memory-swap=${MEM_MB}m --cpus=$CPUS --pids-limit=$PIDS_LIMIT \\
+  $RESOURCE_ARGS \\
   -p $BIND_IP:$AGENT_PORT:9101 -p 127.0.0.1:$VNC_PORT:5900 \\
   -v $DIR:/data -v $SHARED_DIR:/shared \\
   -e TZ=Europe/Madrid -e SLUG=$SLUG -e GOOGLE_ACCOUNT=$GOOGLE_ACCOUNT \\
