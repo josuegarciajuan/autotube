@@ -52,6 +52,14 @@ class AgentConfig:
     min_free_gb: float = 2.0           # no aceptar staging por debajo de esto
     state_dir: str = ""                # ledger idempotente (default: <staging>/../state)
 
+    # ── Gobierno de recursos del nodo (compartido entre contenedores) ──
+    # Un nodo con 2 cores no puede sostener dos Chromium a la vez: la acción
+    # de navegador toma un flock compartido y, si la RAM disponible del host
+    # cae por debajo del umbral, se rechaza (reintentable, nunca fallback local).
+    chromium_lock_path: str = ""       # p. ej. /shared/chromium.lock (volumen común)
+    chromium_lock_timeout_s: int = 900
+    min_available_mb: int = 0          # 0 = sin guardia de memoria
+
     # ── Proxy Playwright opcional (si NO se usa túnel a nivel de SO) ──
     # Si la VPS enruta su salida a nivel de sistema, esto debe dejarse vacío.
     playwright_proxy: dict = field(default_factory=dict)
@@ -133,6 +141,9 @@ class AgentConfig:
             staging_ttl_hours=int(_g("AGENT_STAGING_TTL_HOURS", "6")),
             min_free_gb=float(_g("AGENT_MIN_FREE_GB", "2")),
             state_dir=_g("AGENT_STATE_DIR"),
+            chromium_lock_path=_g("AGENT_CHROMIUM_LOCK"),
+            chromium_lock_timeout_s=int(_g("AGENT_CHROMIUM_LOCK_TIMEOUT_S", "900")),
+            min_available_mb=int(_g("AGENT_MIN_AVAILABLE_MB", "0")),
             playwright_proxy=proxy,
         )
         return cfg.resolve_paths()
