@@ -61,12 +61,21 @@ CTA_TEXT = (
     "Si te ha parecido interesante, suscríbete y activa la campana.\n"
     "Déjanos tu opinión en los comentarios: ¿ya lo sabías?"
 )
+# Se rotan por vídeo (``video_editor`` elige una variante) para que el canal no
+# suene a plantilla repetida, una de las señales que YouTube penaliza como
+# contenido inauténtico.
 CTA_TEXT_VARIANTS = [
     "Suscríbete para más historias como esta.",
     "¿Tú qué opinas? Te leemos en comentarios.",
     "Comparte este vídeo con alguien que necesite verlo.",
+    "Si quieres más como este, suscríbete: no cuesta nada.",
+    "Dime en comentarios si lo sabías o si te ha sorprendido.",
+    "Guarda el vídeo para volver a verlo y déjanos tu opinión.",
 ]
-INTRO_VOICE_TEXT = "Bienvenidos al canal."
+# Sin intro hablada: una cabecera fija en cada vídeo contradice
+# ``SCRIPT_HOOK_RULE`` (la primera frase debe ser el gancho) y es una marca de
+# plantilla. La intro visual se mantiene.
+INTRO_VOICE_TEXT = ""
 CTA_VOICE_TEXT = "Si te ha gustado, suscríbete y déjanos tu opinión en los comentarios."
 OUTRO_VOICE_TEXT = "Gracias por acompañarnos. Hasta la próxima."
 
@@ -125,12 +134,24 @@ MARATHON_ENABLED = False
 MARATHON_NARRATIVE_FORMAT = "top_cases"
 MARATHON_TITLE_FORMAT = "{topic}: la historia completa"
 
+# Palabras que el generador de títulos puede usar. NO incluir marcadores de
+# ``pipeline/title_tokens.BANNED_TOKENS`` (maldit, increíble, imposible,
+# "que nadie te contó"...): se generarían títulos que el filtro anti-clickbait
+# rechaza después y el vídeo se queda sin título válido.
 TITLE_POWER_WORDS = [
-    "increíble", "asombroso", "oculto", "prohibido", "desconocido",
-    "misterioso", "real", "verificado", "inaudito", "insólito",
-    "nadie", "primera vez", "última", "secreto", "revelado",
-    "engañó", "cambió", "desapareció", "sin explicación", "lo que no te contaron",
+    "asombroso", "oculto", "desconocido", "misterioso", "real",
+    "verificado", "comprobado", "inaudito", "insólito", "primera vez",
+    "secreto", "revelado", "engañó", "cambió", "desapareció",
+    "sin explicación", "origen", "historia", "explicado", "error",
 ]
+# Valores del modo viral para los canales nuevos (dic 2026).
+# Los defaults globales (1 / 0.8) hacían que ~90 % de los long-forms fuesen
+# espejo de contenido ajeno, el patrón que YouTube trata como "reused content"
+# en un canal nuevo con voz IA. 0 + 0.3 ⇒ ~30 % de slots virales.
+VIRAL_PER_DAY = 0
+VIRAL_DAY_BOOST_WEIGHT = 0.3
+VIRAL_MAX_QUERIES = 8
+VIRAL_MAX_CANDIDATES = 20
 
 VIRAL_PLAYLIST_KEYWORDS = [
     "historias reales", "misterio", "curiosidades", "documental",

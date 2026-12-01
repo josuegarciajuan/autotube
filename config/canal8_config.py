@@ -13,7 +13,14 @@ CANAL_NARRATIVE_STYLE = "documental de misterio digital"
 CANAL_STYLE_DESCRIPTION = (
     "Documental de misterio digital: casos reales de internet, lost media, "
     "Backrooms, ARGs, webs abandonadas y leyendas de foros. Contexto, fechas "
-    "y fuentes; se separa lo documentado de lo especulativo."
+    "y fuentes; se separa lo documentado de lo especulativo.\n"
+    "Alcance editorial (regla dura, dic 2026): SÍ lost media encontrada, ARGs, "
+    "Backrooms y espacios liminales, webs abandonadas, misterios resueltos e "
+    "historia de memes y foros. NO muertes reales ni sucesos con víctimas "
+    "(nada de casos tipo Elisa Lam), NO autolesión ni retos peligrosos "
+    "(Blue Whale, Momo), NO menores identificables, NO doxxing y NO "
+    "creepypasta presentada como hechos reales: la ficción se etiqueta como "
+    "ficción en título y descripción."
 )
 CHANNEL_ABOUT_SECTION = """Bienvenido a Internet Oculto.
 
@@ -30,28 +37,37 @@ Aquí encontrarás:
 Si alguna vez te has preguntado qué hay detrás de la red que usas, este es tu canal."""
 CHANNEL_KEYWORDS = [
     "internet oculto", "backrooms", "lost media", "misterios de internet",
-    "arg", "creepypasta", "webs abandonadas", "deep web", "leyendas urbanas",
-    "foros misteriosos", "videos raros", "internet misterioso",
-    "analog horror", "liminal spaces", "unexplained internet",
+    "arg", "webs abandonadas", "leyendas urbanas",
+    "foros misteriosos", "internet misterioso", "iceberg de internet",
+    "analog horror", "liminal spaces", "lost media explicado",
     "archivos perdidos", "misterio digital", "documental de internet",
 ]
 CANAL_INITIALS = "IO"
 LOGO_SIZE = 140
 
 # ── Producción ───────────────────────────────────────────────────
+# Palabras derivadas de la voz real (VOICE_RATE "-6%" → 159 ppm × 1,05 =
+# 167 pal/min): 12 min ≈ 2.004, 20 min ≈ 3.339. El rango anterior (9-15 min con
+# 2.000-3.400 palabras) era incoherente: esas palabras son 14-23 min de audio.
 PROD_SCRIPT_WORDS_MIN = 2000
-PROD_SCRIPT_WORDS_MAX = 3400
-PROD_SCRIPT_SCENES_MIN = 10
-PROD_SCRIPT_SCENES_MAX = 18
-PROD_VIDEO_DURATION_MIN = 9
-PROD_VIDEO_DURATION_MAX = 15
-VIDEO_AVERAGE_DURATION_MIN = 11
+PROD_SCRIPT_WORDS_MAX = 3350
+PROD_SCRIPT_SCENES_MIN = 14
+PROD_SCRIPT_SCENES_MAX = 24
+PROD_VIDEO_DURATION_MIN = 12
+PROD_VIDEO_DURATION_MAX = 20
+VIDEO_AVERAGE_DURATION_MIN = 16
+VIDEO_DURATION_DISCREPANCY_MIN = 4
 
 # ── Audiencia y tono ─────────────────────────────────────────────
 CANAL_TONE = (
     "Intrigante, cinematográfico y preciso. El misterio se construye con datos, "
     "no con gritos. Se distingue claramente entre hechos documentados, teorías "
-    "y especulación. Nada de contenido ilegal, gore o acoso."
+    "y especulación, con la fórmula 'se sabe / se dice / sin respuesta'. Nada de "
+    "contenido ilegal, gore o acoso.\n"
+    "Reglas editoriales: cada vídeo muestra al menos tres fuentes; siempre hay "
+    "un ángulo propio y un cierre que aporta (nunca un resumen de otro vídeo); "
+    "se alternan formatos (caso, iceberg, lost media) para no parecer plantilla; "
+    "las recreaciones con imagen IA se rotulan como recreación."
 )
 TARGET_AUDIENCE = (
     "Jóvenes y adultos de 16-35 años en España y Latinoamérica, consumidores de "
@@ -67,48 +83,53 @@ TARGET_AUDIENCE_PSYCHOGRAPHIC = {
 # ── Títulos ──────────────────────────────────────────────────────
 TITLE_FORMULAS = [
     "El misterio de {case} que internet no pudo resolver",
-    "Backrooms: {detail}",
+    "El rabbit hole más oscuro de {topic}",
+    "La lost media más buscada de internet",
     "La lost media de {thing} que apareció {years} años después",
     "{number} webs que no deberían existir",
     "El ARG que se volvió real: {case}",
     "Nadie sabe quién creó {case}",
     "La historia oculta detrás de {case}",
     "{case}: lo que se sabe y lo que no",
-    "El vídeo de {case} que nadie ha podido explicar",
-    "¿Qué pasó realmente con {case}?",
+    "El iceberg de {topic}: lo que hay debajo",
 ]
-TITLE_MAX_CHARS = 65
+TITLE_MAX_CHARS = 60
 
 # ── Voz ──────────────────────────────────────────────────────────
 TTS_ENGINE = "edgetts"
 VOICE_ID = "es-ES-ElviraNeural"
 VOICE_RATE = "-6%"
 VOICE_PITCH = "-2Hz"
-INTRO_VOICE_TEXT = "Bienvenidos a Internet Oculto, donde exploramos los misterios que la red no ha terminado de explicar."
+# Sin intro hablada: el gancho va en la primera frase del guion.
+INTRO_VOICE_TEXT = ""
 
 # ── Fuentes ──────────────────────────────────────────────────────
 REDDIT_SUBREDDITS = [
     "InternetMysteries", "Backrooms", "UnresolvedMysteries", "lostmedia",
-    "ARG", "creepy", "LiminalSpace", "AnalogHorror", "ObscureMedia",
-    "tipofmytongue",
+    "ARG", "LiminalSpace", "AnalogHorror", "ObscureMedia",
 ]
 WIKIPEDIA_CATEGORIES = [
     "Backrooms", "Lost media", "Alternate reality games", "Creepypasta",
-    "Deep web", "Internet memes", "Urban legends", "Liminal spaces",
+    "Internet memes", "Urban legends", "Liminal spaces",
     "Internet mysteries", "Misterios de internet",
 ]
 SCRAPE_SOURCES = [
     {"plugin": "reddit", "priority": 1},
     {"plugin": "wikipedia", "priority": 2},
-    {"plugin": "atlas_obscura", "priority": 3},
-    {"plugin": "rss", "priority": 4},
-    {"plugin": "google_news", "priority": 5},
+    {"plugin": "rss", "priority": 3},
+    {"plugin": "google_news", "priority": 4},
+    {"plugin": "atlas_obscura", "priority": 5},
 ]
 ATLAS_OBSCURA_CATEGORIES = ["unique", "technology", "history"]
-RSS_FEEDS = []
+# URLs comprobadas (1-dic-2026) con feedparser: devuelven entradas.
+RSS_FEEDS = [
+    "https://knowyourmeme.com/newsfeed.rss",
+    "https://blog.archive.org/feed/",
+]
 GOOGLE_NEWS_QUERIES = [
     "backrooms misterio", "lost media encontrado", "misterio internet",
-    "arg viral explicado", "web abandonada misteriosa", "video raro internet",
+    "arg viral explicado", "web abandonada misteriosa",
+    "juego de realidad alternativa", "webs abandonadas", "archive.org vídeo recuperado",
 ]
 
 # ── Estilo visual ────────────────────────────────────────────────
@@ -160,19 +181,28 @@ OUTRO_VOICE_TEXT = "Gracias por explorar con nosotros. La red es más profunda d
 # ── YouTube / SEO ────────────────────────────────────────────────
 YT_CATEGORY_ID = "24"  # Entertainment
 PUBLISH_MODE = "scheduled"
+# Franjas (hora Madrid). Long en prime time de finde/entre semana; shorts
+# repartidos en tres franjas. Se validan con Analytics a las 4-6 semanas.
+UPLOAD_WINDOWS = [
+    {"start": 21, "end": 22},
+    {"start": 14, "end": 15},
+    {"start": 19, "end": 20},
+]
 YT_DEFAULT_TAGS = [
     "internet oculto", "backrooms", "lost media", "misterios de internet",
-    "arg", "creepypasta", "leyendas urbanas", "deep web", "analog horror",
-    "liminal spaces", "documental", "español",
+    "arg", "creepypasta", "leyendas urbanas", "analog horror",
+    "liminal spaces", "iceberg de internet", "documental", "español",
 ]
 SEO_PRIMARY_KEYWORD = "misterios de internet"
 SEO_SECONDARY_KEYWORDS = [
-    "internet oculto", "backrooms", "lost media", "args explicados",
-    "leyendas de internet", "webs misteriosas",
+    "lost media explicado", "iceberg de internet", "arg explicado",
+    "casos sin resolver de internet", "analog horror explicado",
+    "webs abandonadas", "backrooms explicado",
 ]
-SEO_HASHTAGS = ["#InternetOculto", "#Backrooms", "#LostMedia", "#Misterio", "#ARG"]
+# 2-3 hashtags por vídeo: los temáticos solo cuando el vídeo va de eso.
+SEO_HASHTAGS = ["#InternetOculto", "#LostMedia", "#MisteriosDeInternet"]
 SHORTS_PER_DAY = 1
-SHORTS_HASHTAGS = ["#shorts", "#InternetOculto", "#Backrooms", "#Misterio"]
+SHORTS_HASHTAGS = ["#shorts", "#InternetOculto", "#Misterio"]
 
 DESCRIPTION_TEMPLATE = """🌐 {titulo}
 ———
@@ -198,7 +228,9 @@ DESCRIPTION_TEMPLATE = """🌐 {titulo}
 #InternetOculto #Backrooms #LostMedia #Misterio"""
 
 # ── Monetización ─────────────────────────────────────────────────
-MONETIZATION_TARGET_CPM = 6.5
+# Entretenimiento/misterio con audiencia ES+LatAm: el RPM real está muy lejos
+# del CPM teórico y el contenido perturbador limita anunciantes.
+MONETIZATION_TARGET_CPM = 2.0
 MONETIZATION_VERTICALS = [
     "entretenimiento", "tecnología", "videojuegos", "cultura digital", "educación",
 ]
@@ -210,6 +242,12 @@ PLAYLISTS = [
      "type": "main"},
     {"slug": "lost-media", "name": "Lost media",
      "description": "Archivos, vídeos y webs que se creían perdidos.",
+     "type": "thematic"},
+    {"slug": "iceberg-de-internet", "name": "Iceberg de internet",
+     "description": "Series por niveles: lo que hay debajo de cada tema.",
+     "type": "thematic"},
+    {"slug": "archivo-oculto", "name": "Archivo Oculto",
+     "description": "Casos recuperados de los archivos de la red.",
      "type": "thematic"},
     {"slug": "args-webs-raras", "name": "ARGs y webs raras",
      "description": "Juegos de realidad alternativa y webs que no deberían existir.",
@@ -223,19 +261,37 @@ PLAYLISTS = [
 ]
 
 CONTENT_PILLARS = [
-    {"name": "Caso de internet", "ratio": 50,
+    {"name": "Caso de internet", "ratio": 45,
      "desc": "Un misterio digital con contexto, fechas y fuentes."},
-    {"name": "Lost media", "ratio": 30,
+    {"name": "Lost media", "ratio": 25,
      "desc": "Archivos perdidos, recuperados o nunca encontrados."},
-    {"name": "Leyendas y ARGs", "ratio": 20,
+    {"name": "Leyendas y ARGs", "ratio": 15,
      "desc": "Historias de foros, juegos de realidad alternativa y webs raras."},
+    {"name": "Iceberg (serie)", "ratio": 15,
+     "desc": "Formato serializado por niveles que engancha a la siguiente parte."},
 ]
 NICHE_KEYWORDS_ENG = [
-    "internet mysteries", "backrooms", "lost media", "arg", "creepypasta",
-    "unexplained internet", "liminal spaces", "analog horror", "deep web",
-    "abandoned websites", "internet legends", "obscure media",
-    "cursed images", "web mystery", "digital folklore",
+    "internet's deepest rabbit hole",
+    "darkest lost media",
+    "unsolved internet mysteries documentary",
+    "internet mysteries still unsolved",
+    "lost media found after years",
+    "alternate reality game explained",
+    "abandoned websites mystery",
+    "analog horror explained origin",
+    "backrooms origin explained",
+    "disturbing things from around the internet",
+    "internet iceberg explained",
+    "mysterious youtube channels unsolved",
+    "creepypasta true story origin",
+    "lost media mystery solved",
 ]
+# Umbrales del modo viral ajustados al nicho: los canales grandes publican
+# poco (Nexpo ~0,3 vídeos/semana) y la lost media es evergreen, así que
+# 500k/29 días/600 s dejarían casi todo fuera.
+VIRAL_MIN_VIEWS = 150000
+VIRAL_MAX_AGE_DAYS = 180
+VIRAL_MIN_DURATION_SEC = 480
 VIRAL_PLAYLIST_KEYWORDS = [
-    "backrooms", "lost media", "internet mystery", "arg", "creepy",
+    "backrooms", "lost media", "internet mystery", "arg", "iceberg",
 ]

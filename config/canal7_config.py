@@ -9,21 +9,23 @@ CANAL_TAGLINE = "Datos, curiosidades e historias que no conocías."
 CANAL_OUTRO_TAGLINE = "Cada vídeo, un dato nuevo para contar."
 YOUTUBE_HANDLE = "@SabiasEsto"
 YOUTUBE_CHANNEL_URL = "https://www.youtube.com/@SabiasEsto"
-CANAL_NARRATIVE_STYLE = "curiosidades documentales de asombro"
+CANAL_NARRATIVE_STYLE = "curiosidades documentales de asombro con ángulo mito/realidad"
 CANAL_STYLE_DESCRIPTION = (
-    "Documental de curiosidades rápido y visual: un dato sorprendente, su "
-    "contexto y una explicación clara. Mezcla ciencia, historia, naturaleza y "
-    "rarezas cotidianas con fuentes trazables."
+    "Documental de curiosidades rápido y visual con un ángulo propio: se parte "
+    "de algo que la gente cree o usa a diario (un objeto, una palabra, una "
+    "costumbre), se cuenta su origen real y se corrige el mito donde lo haya. "
+    "Mezcla cosas cotidianas, historia hispana, ciencia y naturaleza, siempre "
+    "con dos fuentes independientes que se citan en la descripción."
 )
 CHANNEL_ABOUT_SECTION = """Bienvenido a ¿Sabías Esto?
 
-Un canal para descubrir datos, curiosidades e historias que casi nadie conoce. Cada vídeo te deja una idea nueva para contar en una cena: ciencia, historia, naturaleza, tecnología y rarezas del mundo, explicadas en minutos y con fuentes.
+Un canal para descubrir de dónde vienen de verdad las cosas que usamos todos los días: objetos, palabras, costumbres e historias que casi nadie conoce. Cada vídeo te deja una idea nueva para contar en una cena, con las fuentes a la vista.
 
 Aquí encontrarás:
-- Datos que no sabías sobre cosas que usas todos los días.
-- Historias sorprendentes de la historia y la ciencia.
-- Curiosidades de animales, lugares y culturas.
-- Explicaciones claras, sin relleno.
+- El origen real de cosas que usas a diario.
+- Mitos que creías ciertos y lo que ocurrió de verdad.
+- Curiosidades de España y Latinoamérica que nadie te cuenta.
+- Explicaciones claras, sin relleno y con dos fuentes por dato.
 
 Si te gusta aprender algo nuevo cada día, este es tu canal."""
 CHANNEL_KEYWORDS = [
@@ -37,19 +39,28 @@ CANAL_INITIALS = "SE"
 LOGO_SIZE = 140
 
 # ── Producción ───────────────────────────────────────────────────
-PROD_SCRIPT_WORDS_MIN = 1900
-PROD_SCRIPT_WORDS_MAX = 3200
+# Palabras derivadas de la voz real (VOICE_RATE "+0%" → 150 ppm × 1,05 de
+# colchón = 157 pal/min): 8 min ≈ 1.260, 12 min ≈ 1.890.
+PROD_SCRIPT_WORDS_MIN = 1250
+PROD_SCRIPT_WORDS_MAX = 1900
 PROD_SCRIPT_SCENES_MIN = 10
 PROD_SCRIPT_SCENES_MAX = 16
 PROD_VIDEO_DURATION_MIN = 8
-PROD_VIDEO_DURATION_MAX = 14
+PROD_VIDEO_DURATION_MAX = 12
 VIDEO_AVERAGE_DURATION_MIN = 10
+VIDEO_DURATION_DISCREPANCY_MIN = 2
 
 # ── Audiencia y tono ─────────────────────────────────────────────
 CANAL_TONE = (
     "Cercano, rápido y asombrado. Explica como si le contaras un dato increíble "
     "a un amigo: primero el gancho, luego el contexto y al final el porqué. "
-    "Sin pedantería y sin exagerar lo que no está demostrado."
+    "Sin pedantería y sin exagerar lo que no está demostrado.\n"
+    "Reglas editoriales duras: cada dato va respaldado por DOS fuentes "
+    "independientes citadas en la descripción; si solo hay una, el dato no se "
+    "publica. Nada de absolutos sin verificar ('el único', 'el primero', "
+    "'nadie'). Si un mito se desmonta, se dice con claridad y con la evidencia. "
+    "Cada vídeo tiene un ángulo propio (mito corregido, origen, comparación), "
+    "nunca una lista de datos sueltos."
 )
 TARGET_AUDIENCE = (
     "Jóvenes y adultos de 18-45 años en España y Latinoamérica, curiosos "
@@ -66,14 +77,14 @@ TARGET_AUDIENCE_PSYCHOGRAPHIC = {
 TITLE_FORMULAS = [
     "¿Sabías que {fact}?",
     "El dato de {topic} que casi nadie conoce",
-    "{number} cosas que no sabías sobre {topic}",
-    "Por qué {fenomeno} ocurre (y no es lo que crees)",
-    "La historia de {thing} en {minutes} minutos",
-    "{topic}: el detalle que lo cambia todo",
-    "Lo que {thing} esconde desde hace {years} años",
-    "¿Por qué {question}? La respuesta te va a sorprender",
-    "{number} datos de {topic} que parecen mentira",
     "El origen de {thing} que nunca te contaron",
+    "Por qué {fenomeno} ocurre (y no es lo que crees)",
+    "No, {mito}: lo que de verdad ocurre",
+    "Lo que te enseñaron mal sobre {topic}",
+    "De dónde viene {thing} de verdad",
+    "El error histórico detrás de {thing}",
+    "{number} cosas que usas a diario y no sabías de dónde vienen",
+    "¿Por qué {question}? La respuesta te va a sorprender",
 ]
 TITLE_MAX_CHARS = 65
 
@@ -82,13 +93,17 @@ TTS_ENGINE = "edgetts"
 VOICE_ID = "es-MX-JorgeNeural"
 VOICE_RATE = "+0%"
 VOICE_PITCH = "+2Hz"
-INTRO_VOICE_TEXT = "Bienvenidos a ¿Sabías Esto?, el canal donde cada vídeo te deja un dato nuevo."
+# Sin intro hablada: el gancho va en la primera frase del guion.
+INTRO_VOICE_TEXT = ""
+
+# Fuentes citadas en metadatos: reales, nunca inventadas (canal de datos).
+FICTIONAL_SOURCES_IN_METADATA = False
 
 # ── Fuentes ──────────────────────────────────────────────────────
 REDDIT_SUBREDDITS = [
     "todayilearned", "interestingasfuck", "Damnthatsinteresting",
     "YouShouldKnow", "AskHistorians", "science", "NatureIsFuckingLit",
-    "HistoryMemes", "coolguides", "educationalgifs",
+    "etymology", "mildlyinteresting", "educationalgifs",
 ]
 WIKIPEDIA_CATEGORIES = [
     "Curiosities", "Lists of unsolved problems", "History", "Science",
@@ -98,15 +113,24 @@ WIKIPEDIA_CATEGORIES = [
 SCRAPE_SOURCES = [
     {"plugin": "reddit", "priority": 1},
     {"plugin": "wikipedia", "priority": 2},
-    {"plugin": "atlas_obscura", "priority": 3},
-    {"plugin": "rss", "priority": 4},
-    {"plugin": "google_news", "priority": 5},
+    {"plugin": "rss", "priority": 3},
+    {"plugin": "google_news", "priority": 4},
+    {"plugin": "atlas_obscura", "priority": 5},
 ]
 ATLAS_OBSCURA_CATEGORIES = ["history", "science", "unique", "technology"]
-RSS_FEEDS = []
+# URLs comprobadas (1-dic-2026) con feedparser: devuelven entradas.
+RSS_FEEDS = [
+    "https://www.muyinteresante.es/feed",
+    "https://www.quo.es/feed/",
+    "https://naukas.com/feed/",
+    "https://www.abc.es/rss/2.0/ciencia/",
+    "https://e00-elmundo.uecdn.es/elmundo/rss/ciencia.xml",
+    "https://www.20minutos.es/rss/ciencia/",
+]
 GOOGLE_NEWS_QUERIES = [
     "curiosidad científica", "dato histórico sorprendente", "descubrimiento asombroso",
     "récord mundial curioso", "curiosidad animal", "dato desconocido",
+    "mito desmentido ciencia", "origen de la palabra", "descubrimiento arqueológico España",
 ]
 
 # ── Estilo visual ────────────────────────────────────────────────
@@ -158,19 +182,32 @@ OUTRO_VOICE_TEXT = "Gracias por aprender con nosotros. Hasta el próximo dato."
 # ── YouTube / SEO ────────────────────────────────────────────────
 YT_CATEGORY_ID = "24"  # Entertainment
 PUBLISH_MODE = "scheduled"
+# Franjas (hora Madrid). Long 18-20 cubre tarde ES y mediodía de México;
+# shorts a media tarde y a última hora. Se validan con Analytics a las 4 semanas.
+UPLOAD_WINDOWS = [
+    {"start": 18, "end": 20},
+    {"start": 13, "end": 14},
+    {"start": 20, "end": 21},
+]
 YT_DEFAULT_TAGS = [
     "sabías esto", "datos curiosos", "curiosidades", "datos asombrosos",
     "historia", "ciencia", "naturaleza", "cultura general", "documental",
     "aprender", "español", "datos impactantes",
 ]
-SEO_PRIMARY_KEYWORD = "datos curiosos"
+SEO_PRIMARY_KEYWORD = "curiosidades del mundo"
 SEO_SECONDARY_KEYWORDS = [
-    "sabías esto", "curiosidades del mundo", "datos asombrosos",
-    "cosas que no sabías", "historia sorprendente", "ciencia para curiosos",
+    "cosas que no sabías", "datos curiosos", "mitos que creías ciertos",
+    "origen de las cosas", "curiosidades de España", "por qué ocurre",
+    "sabías esto", "historia sorprendente",
 ]
-SEO_HASHTAGS = ["#SabíasEsto", "#DatosCuriosos", "#Curiosidades", "#Historia", "#Ciencia"]
+SEO_HASHTAGS = [
+    "#SabíasEsto", "#Curiosidades", "#CosasQueNoSabías", "#MitoOVerdad",
+    "#Historia", "#Ciencia",
+]
 SHORTS_PER_DAY = 1
-SHORTS_HASHTAGS = ["#shorts", "#SabíasEsto", "#DatosCuriosos", "#Curiosidades"]
+SHORTS_HASHTAGS = [
+    "#shorts", "#SabíasEsto", "#CosasQueNoSabías", "#DatosCuriosos",
+]
 
 DESCRIPTION_TEMPLATE = """💡 {titulo}
 ———
@@ -187,16 +224,18 @@ DESCRIPTION_TEMPLATE = """💡 {titulo}
 
 🎙️ ¿Sabías Esto? — datos, curiosidades e historias que no conocías.
 
-📚 Fuentes: Wikipedia, artículos divulgativos, archivos históricos y medios especializados.
+📚 Fuentes: cada dato se respalda con un mínimo de dos fuentes independientes citadas en este texto.
 ⚠️ Si detectas un error, escríbenos: corregimos con transparencia.
 
 🔔 Suscríbete para aprender algo nuevo cada día.
 💬 ¿Ya lo sabías? Déjanos tu comentario.
 
-#SabíasEsto #DatosCuriosos #Curiosidades #Historia"""
+#SabíasEsto #Curiosidades #CosasQueNoSabías #MitoOVerdad"""
 
 # ── Monetización ─────────────────────────────────────────────────
-MONETIZATION_TARGET_CPM = 7.0
+# Objetivo prudente para audiencia mixta ES/LatAm (RPM real muy por debajo del
+# CPM teórico). Se sube solo si el histórico del canal lo respalda.
+MONETIZATION_TARGET_CPM = 3.0
 MONETIZATION_VERTICALS = [
     "educación", "tecnología", "consumo", "viajes", "cultura",
 ]
@@ -215,25 +254,48 @@ PLAYLISTS = [
     {"slug": "rarezas-del-mundo", "name": "Rarezas del mundo",
      "description": "Lugares, animales y objetos que no parecen reales.",
      "type": "thematic"},
+    {"slug": "mitos-y-verdades", "name": "Mitos y verdades",
+     "description": "Lo que creíamos cierto y lo que ocurrió de verdad.",
+     "type": "thematic"},
+    {"slug": "cosas-cotidianas", "name": "Cosas cotidianas",
+     "description": "El origen de los objetos y costumbres de cada día.",
+     "type": "thematic"},
     {"slug": "sabias-que-shorts", "name": "¿Sabías que? — Shorts",
      "description": "Datos rápidos para llevar en el bolsillo.",
      "type": "onboarding"},
 ]
 
 CONTENT_PILLARS = [
-    {"name": "Dato que no sabías", "ratio": 50,
-     "desc": "Una curiosidad concreta con contexto y explicación."},
-    {"name": "Historia sorprendente", "ratio": 30,
-     "desc": "Un episodio histórico con un detalle inesperado."},
-    {"name": "Ciencia cotidiana", "ratio": 20,
+    {"name": "Cosas cotidianas y su origen", "ratio": 40,
+     "desc": "Un objeto, palabra o costumbre de cada día y de dónde viene de verdad."},
+    {"name": "Mito vs realidad", "ratio": 30,
+     "desc": "Una creencia extendida, la evidencia y lo que ocurrió en realidad."},
+    {"name": "Curiosidades hispanas", "ratio": 20,
+     "desc": "Historia, palabras y gastronomía de España y Latinoamérica."},
+    {"name": "Ciencia cotidiana", "ratio": 10,
      "desc": "Por qué ocurre algo que vemos todos los días."},
 ]
 NICHE_KEYWORDS_ENG = [
-    "did you know", "fun facts", "interesting facts", "curiosities",
-    "history facts", "science facts", "amazing facts", "trivia",
-    "world records", "nature facts", "educational video", "things you didn't know",
-    "mind blowing facts", "curiosity", "explained",
+    "things you didn't know about everyday objects",
+    "origin of everyday things",
+    "history facts that sound fake",
+    "common myths debunked",
+    "misconceptions explained",
+    "why is it like that explained",
+    "weird origins of traditions",
+    "etymology of words explained",
+    "history's biggest misconceptions",
+    "facts about countries you didn't know",
+    "inventions that were made by accident",
+    "science of everyday things",
+    "unexpected history of",
+    "forgotten history facts",
 ]
+# Umbrales del modo viral ajustados al nicho (defaults 500k/29 días/600 s
+# apenas dejan pasar vídeos de divulgación y fuerzan fallback a original).
+VIRAL_MIN_VIEWS = 300000
+VIRAL_MAX_AGE_DAYS = 60
+VIRAL_MIN_DURATION_SEC = 420
 VIRAL_PLAYLIST_KEYWORDS = [
     "fun facts", "did you know", "curiosities", "history", "science",
 ]
