@@ -847,6 +847,9 @@ def migrate_v2(db_path: str = None):
         ("egress_last_ip", "TEXT"),
         ("egress_gateway_version", "TEXT"),
         ("egress_notes", "TEXT"),
+        # ── Política default-deny por grupos (dic 2026) ──────────────────
+        ("egress_group", "TEXT"),
+        ("egress_account", "TEXT"),
     ]
     existing_ch = {row[1] for row in conn.execute("PRAGMA table_info(channels)").fetchall()}
     for col_name, col_def in profile_columns:
@@ -13848,4 +13851,64 @@ def _migrate_v72(conn, logger):
         pass
     except Exception as exc:  # noqa: BLE001 — no bloquear el arranque
         logger.warning("Migration v75 cadencia unificada: %s", exc)
+
+    # ── Migration v76: egress default-deny por grupos (dic 2026) ─────
+    # Todo canal que no esté en la lista cerrada de canales legacy pasa a ser
+    # gestionado (aislado por su gateway). Los canales nuevos se marcan con su
+    # grupo y su cuenta de salida; mientras no tengan gateway se quedan en
+    # 'pending' y no pueden operar contra YouTube/Google.
+    try:
+        _done = conn.execute(
+            "SELECT value FROM system_state WHERE key='migration_v76_egress_groups_done'"
+        ).fetchone()
+        if _done and str(_done[0]) == "1":
+            raise StopIteration
+
+        from api.services.egress_policy import local_channels
+
+        # Asignación inicial de grupos por cuenta de salida (2 canales/cuenta).
+        GROUP_ASSIGNMENT = {
+            "canal6": ("A", "cuenta-A"),
+            "canal7": ("A", "cuenta-A"),
+            "canal8": ("B", "cuenta-B"),
+            "canal9": ("B", "cuenta-B"),
+        }
+        legacy = local_channels()
+        rows = conn.execute(
+            "SELECT id, slug, egress_managed, egress_group, egress_account, "
+            "COALESCE(active,1) AS active FROM channels"
+        ).fetchall()
+        changed = 0
+        for r in rows:
+            slug = str(r["slug"] or "")
+            if not slug or slug in legacy:
+                continue
+            group, account = GROUP_ASSIGNMENT.get(slug, ("", ""))
+            fields = ["egress_managed = 1"]
+            values: list = []
+            if group and not (r["egress_group"] or ""):
+                fields.append("egress_group = ?")
+                values.append(group)
+            if account and not (r["egress_account"] or ""):
+                fields.append("egress_account = ?")
+                values.append(account)
+            if not r["egress_managed"]:
+                fields.append("egress_status = 'pending'")
+            values.append(r["id"])
+            conn.execute(
+                f"UPDATE channels SET {', '.join(fields)}, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE id = ?",
+                values,
+            )
+            changed += 1
+        conn.execute(
+            "INSERT INTO system_state (key, value) VALUES ('migration_v76_egress_groups_done','1') "
+            "ON CONFLICT(key) DO UPDATE SET value='1'"
+        )
+        conn.commit()
+        logger.info("Migration v76: %d canal(es) marcados como gestionados (default-deny)", changed)
+    except StopIteration:
+        pass
+    except Exception as exc:  # noqa: BLE001 — no bloquear el arranque
+        logger.warning("Migration v76 egress default-deny: %s", exc)
 

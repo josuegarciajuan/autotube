@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import os
 import socket
 
 logger = logging.getLogger("autotube.egress_guard")
@@ -41,7 +42,17 @@ class EgressBlockedError(RuntimeError):
 
 
 def current_channel() -> str | None:
-    return _slug.get()
+    """Canal en contexto (contextvar) o marcador heredado del worker.
+
+    El contextvar no cruza a otros hilos ni a subprocesos; el marcador de
+    entorno ``AUTOTUBE_CHANNEL_SLUG`` sí lo hace, así que un worker de un canal
+    gestionado bloquea DNS directo también en sus hilos.
+    """
+    slug = _slug.get()
+    if slug:
+        return slug
+    env_slug = os.getenv("AUTOTUBE_CHANNEL_SLUG", "").strip()
+    return env_slug or None
 
 
 def set_channel(slug: str | None) -> None:
@@ -69,7 +80,7 @@ def install() -> None:
     original = socket.getaddrinfo
 
     def _guarded(host, port, *args, **kwargs):
-        slug = _slug.get()
+        slug = current_channel()
         if slug and _is_managed(slug) and _is_denied(str(host)):
             logger.critical(
                 "[%s] EGRESS LOCAL BLOQUEADO: intento de conexión directa a %s",
@@ -99,7 +110,13 @@ def install() -> None:
 
 
 def install_for_channel(slug: str | None) -> None:
-    """Fija el canal y activa el guard si es gestionado."""
+    """Fija el canal (contextvar + entorno) y activa el guard si es gestionado.
+
+    El entorno se propaga a hilos y subprocesos; el contextvar, no. Ambos se
+    fijan para que un canal gestionado no filtre su IP por ninguna vía.
+    """
     set_channel(slug)
+    if slug:
+        os.environ["AUTOTUBE_CHANNEL_SLUG"] = str(slug)
     if slug and _is_managed(slug):
         install()

@@ -31,6 +31,70 @@ FORBIDDEN = (
     "googleapis.com",
 )
 
+# Marcadores que demuestran que un archivo conoce el egress por canal (guarda,
+# delegación o choke point). Si un archivo toca YouTube/Google y no tiene
+# ninguno, debe justificarse en LEGACY_ONLY.
+GUARD_MARKERS = (
+    "egress",
+    "fail_closed",
+    "is_egress_managed",
+    "get_egress_client",
+    "youtube_gateway",
+    "yt_egress_http",
+    "YouTubeUploader",
+    "youtube_uploader",
+)
+
+# Archivos que tocan YouTube/Google sin guarda y NO pueden usar un canal
+# gestionado hoy. Se revisan en cada cambio: si alguno pasa a servir canales
+# nuevos, debe delegar al gateway o bloquearse (fail-closed).
+LEGACY_ONLY = {
+    "api/routers/cross_platform.py",
+    "api/services/publishers/platform_manager.py",
+    "api/services/redistribution_worker.py",
+    "main.py",
+    "test_video.py",
+    "pipeline/shorts_cross_promote.py",
+    "pipeline/title_keyword_planner.py",
+    "pipeline/youtube_stats_scraper.py",
+    "pipeline/providers/youtube_cc.py",
+}
+
+# Scripts operativos de canales legacy (ejecución manual, nunca automática para
+# un canal gestionado). Un script nuevo que toque YouTube debe usar el gateway
+# o añadirse aquí de forma consciente.
+LEGACY_OPERATOR_SCRIPTS = {
+    "scripts/check_video_removals.py",
+    "scripts/cleanup_phase2.py",
+    "scripts/cleanup_upload_publish.py",
+    "scripts/cleanup_yt_duplicates.py",
+    "scripts/complete_auth.py",
+    "scripts/delete_comment.py",
+    "scripts/delete_duplicates.py",
+    "scripts/detect_black_screen_videos.py",
+    "scripts/diagnose_all_channels.py",
+    "scripts/fix_misclassified_shorts.py",
+    "scripts/fix_stuck_processing.py",
+    "scripts/oauth_quick.py",
+    "scripts/recover_thumbnails.py",
+    "scripts/regenerate_and_upload_thumbnails.py",
+    "scripts/register_missing_video.py",
+    "scripts/reupload_missing_thumbnails.py",
+    "scripts/test_comment_reply_real.py",
+    "scripts/test_phase3.py",
+    "scripts/test_visual_coherence.py",
+    "scripts/yt_browser_login.py",
+    "scripts/yt_debug_endscreen.py",
+    "scripts/yt_debug_endscreen2.py",
+    "scripts/yt_debug_endscreen3.py",
+    "scripts/yt_debug_ia.py",
+    "scripts/yt_dry_run.py",
+    "scripts/yt_precise_test.py",
+    "scripts/yt_test_endscreen.py",
+    "scripts/yt_test_endscreen_final.py",
+    "scripts/yt_test_link_short.py",
+}
+
 ALLOWED_PREFIXES = (
     "egress_agent/",
     "tests/",
@@ -39,6 +103,7 @@ ALLOWED_PREFIXES = (
     "specs/",
     "api/services/egress_",
     "api/services/youtube_gateway.py",
+    "pipeline/yt_egress_http.py",
 )
 
 # Archivos legacy con rutas locales revisadas. Para un canal gestionado deben
@@ -133,23 +198,53 @@ def _iter_py():
         yield path, rel.as_posix()
 
 
+def _has_guard(text: str) -> bool:
+    return any(marker in text for marker in GUARD_MARKERS)
+
+
 def main() -> int:
     violations: list[tuple[str, str]] = []
+    ungated: list[str] = []
     for path, rel in _iter_py():
-        # Los scripts operativos y pipeline_dist no forman parte del pipeline
-        # automático de un canal; se revisan manualmente y tienen su propio
-        # guard/fail-closed cuando aplican.
-        if rel.startswith(("scripts/", "pipeline_dist/")):
-            continue
-        if rel.startswith(ALLOWED_PREFIXES) or rel in KNOWN_LOCAL:
+        if rel.startswith("pipeline_dist/"):
             continue
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
+        touches_yt = any(token in text for token in FORBIDDEN)
+
+        if rel.startswith("scripts/"):
+            # Scripts operativos: deben estar allowlistados o tener guarda.
+            if rel == "scripts/audit_egress_coverage.py":
+                continue
+            if touches_yt and rel not in LEGACY_OPERATOR_SCRIPTS and not _has_guard(text):
+                violations.append((rel, "script sin guarda egress"))
+            continue
+
+        if rel.startswith(ALLOWED_PREFIXES):
+            continue
+
+        if touches_yt and not _has_guard(text):
+            if rel not in LEGACY_ONLY and rel not in KNOWN_LOCAL:
+                violations.append((rel, "ruta local sin guarda"))
+            elif rel in KNOWN_LOCAL and rel not in LEGACY_ONLY:
+                ungated.append(rel)
+            continue
+
+        if rel in KNOWN_LOCAL:
+            continue
+
         for token in FORBIDDEN:
             if token in text:
                 violations.append((rel, token))
+
+    if ungated:
+        print("❌ egress coverage: archivos de KNOWN_LOCAL sin guarda de egress")
+        print("   (añade delegación/bloqueo o justifícalos en LEGACY_ONLY):")
+        for rel in sorted(ungated):
+            print(f"  - {rel}")
+        return 1
 
     if violations:
         print("❌ egress coverage: rutas locales nuevas a YouTube/Google:")

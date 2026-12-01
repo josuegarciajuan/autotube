@@ -18,6 +18,18 @@ GOOGLE_ACCOUNT=""
 EGRESS_LABEL=""
 IMAGE="${IMAGE:-autotube-egress:1}"
 BASE_DIR="${BASE_DIR:-/opt/autotube-egress}"
+# Límites de cgroup OPCIONALES: hay nodos (Debian 8 / kernel 4.9) cuyo cgroup
+# no expone memory/cpu/pids, así que docker los descarta y el contenedor no
+# arranca con --cpus. La protección real en esos nodos es del agente:
+# turno único de Chromium (flock) + guardia de RAM disponible.
+MEM_MB="${MEM_MB:-}"
+CPUS="${CPUS:-}"
+PIDS_LIMIT="${PIDS_LIMIT:-}"
+MIN_AVAILABLE_MB="${MIN_AVAILABLE_MB:-600}"
+RESOURCE_ARGS=""
+[ -n "$MEM_MB" ] && RESOURCE_ARGS="$RESOURCE_ARGS --memory=${MEM_MB}m --memory-swap=${MEM_MB}m"
+[ -n "$CPUS" ] && RESOURCE_ARGS="$RESOURCE_ARGS --cpus=$CPUS"
+[ -n "$PIDS_LIMIT" ] && RESOURCE_ARGS="$RESOURCE_ARGS --pids-limit=$PIDS_LIMIT"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -28,6 +40,8 @@ while [ $# -gt 0 ]; do
     --expected-ip) EXPECTED_IP=${2:-}; shift 2 ;;
     --google-account) GOOGLE_ACCOUNT=${2:-}; shift 2 ;;
     --egress-label) EGRESS_LABEL=${2:-}; shift 2 ;;
+    --mem-mb) MEM_MB=${2:-}; shift 2 ;;
+    --cpus) CPUS=${2:-}; shift 2 ;;
     --image) IMAGE=${2:-}; shift 2 ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "Argumento desconocido: $1" >&2; exit 2 ;;
@@ -66,6 +80,13 @@ if [ "$FREE_GB" -lt 8 ]; then
   echo "⚠️  Solo ${FREE_GB} GB libres en /. Se recomiendan >= 8 GB (staging + perfiles)." >&2
 fi
 
+# Turno compartido de Chromium: un nodo de 2 cores no sostiene dos navegadores
+# a la vez. El flock vive en un volumen común a todos los gateways del nodo.
+SHARED_DIR="$BASE_DIR/_shared"
+mkdir -p "$SHARED_DIR"
+chmod 775 "$SHARED_DIR"
+chown 1000:1000 "$SHARED_DIR"
+
 DIR="$BASE_DIR/$SLUG"
 mkdir -p "$DIR/tokens" "$DIR/staging" "$DIR/home"
 chmod 700 "$DIR"
@@ -101,6 +122,9 @@ cat > "$DIR/agent_config.json" <<EOF
   "staging_max_gb": 5,
   "staging_ttl_hours": 6,
   "min_free_gb": 2,
+  "chromium_lock_path": "/shared/chromium.lock",
+  "chromium_lock_timeout_s": 900,
+  "min_available_mb": $MIN_AVAILABLE_MB,
   "playwright_proxy": {}
 }
 EOF
@@ -120,8 +144,9 @@ RestartSec=10
 TimeoutStopSec=30
 ExecStartPre=-/usr/bin/docker rm -f egress-$SLUG
 ExecStart=/usr/bin/docker run --rm --name egress-$SLUG --user 1000:1000 --shm-size=1g \\
+  $RESOURCE_ARGS \\
   -p $BIND_IP:$AGENT_PORT:9101 -p 127.0.0.1:$VNC_PORT:5900 \\
-  -v $DIR:/data \\
+  -v $DIR:/data -v $SHARED_DIR:/shared \\
   -e TZ=Europe/Madrid -e SLUG=$SLUG -e GOOGLE_ACCOUNT=$GOOGLE_ACCOUNT \\
   $IMAGE
 ExecStop=/usr/bin/docker stop -t 20 egress-$SLUG

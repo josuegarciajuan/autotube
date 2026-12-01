@@ -2,16 +2,21 @@
 
 Fuentes de verdad
 -----------------
-1. **DB** ``channels.egress_managed``: marca durable. Si el JSON secreto se
+1. **Política default-deny** (``api/services/egress_policy.py``): todo canal que
+   no esté en la lista cerrada de canales legacy es gestionado por
+   construcción, aunque nadie lo marque en la DB ni en el registro.
+2. **DB** ``channels.egress_managed``: marca durable. Si el JSON secreto se
    pierde, el canal SIGUE siendo gestionado y se bloquea (nunca cae a local).
-2. **``config/egress_agents.json``** (gitignored): url + token + expected_ip.
-   Es el único sitio donde vive el secreto del agente.
+3. **``config/egress_agents.json``** (gitignored): url + token + expected_ip +
+   group. Es el único sitio donde vive el secreto del agente.
 
 Reglas duras
 ------------
-- ``managed = db_managed OR registry_entry``.
+- ``managed = policy_must_use_gateway OR db_managed OR registry_entry``.
 - Si un canal es gestionado y falta ``url``, ``token`` o ``expected_ip`` se
   lanza ``EgressConfigurationError``. Los callers NO deben caer al camino local.
+- ``expected_ip`` NUNCA puede ser una IP del servidor principal: sería un
+  aislamiento falso. Se rechaza con ``EgressConfigurationError``.
 - Un canal no gestionado devuelve ``None`` y conserva el comportamiento actual.
 
 Este módulo no importa ``requests`` ni la DB a nivel de módulo: se puede usar
@@ -25,6 +30,8 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+from api.services import egress_policy
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,7 @@ class ManagedProfile:
     status: str = "active"
     google_account: str = ""
     source: str = ""
+    group: str = egress_policy.DEFAULT_GROUP
     raw: dict = field(default_factory=dict)
 
 
@@ -107,11 +115,15 @@ def _row_is_managed(row: Optional[dict]) -> bool:
 def is_egress_managed(slug: str, db_row: Optional[dict] = None) -> bool:
     """True si el canal debe delegar su egress al agente.
 
-    No lanza si el perfil está incompleto: devuelve True para que el caller
-    aplique fail-closed. Usa ``get_profile``/``require_profile`` para validar.
+    Default-deny: cualquier slug que no sea legacy es gestionado, aunque la DB
+    diga 0 y el registro esté vacío. No lanza si el perfil está incompleto:
+    devuelve True para que el caller aplique fail-closed. Usa
+    ``get_profile``/``require_profile`` para validar.
     """
     if not slug:
         return False
+    if egress_policy.requires_gateway(slug):
+        return True
     row = db_row if db_row is not None else _db_channel(slug)
     if _row_is_managed(row):
         return True
@@ -126,7 +138,11 @@ def get_profile(slug: str, db_row: Optional[dict] = None) -> Optional[ManagedPro
     row = db_row if db_row is not None else _db_channel(slug)
     agents = _load_agents()
     cfg = agents.get(slug) or {}
-    managed = _row_is_managed(row) or bool(cfg)
+    managed = (
+        egress_policy.requires_gateway(slug)
+        or _row_is_managed(row)
+        or bool(cfg)
+    )
     if not managed:
         return None
 
@@ -147,9 +163,16 @@ def get_profile(slug: str, db_row: Optional[dict] = None) -> Optional[ManagedPro
         missing.append("expected_ip")
     if missing:
         raise EgressConfigurationError(
-            f"El canal '{slug}' es gestionado (DB o registro) pero le falta "
+            f"El canal '{slug}' es gestionado (política/DB/registro) pero le falta "
             f"{', '.join(missing)} en config/egress_agents.json. "
             f"Egress local BLOQUEADO (fail-closed). Completa el perfil del gateway."
+        )
+
+    if egress_policy.is_server_ip(expected):
+        raise EgressConfigurationError(
+            f"El canal '{slug}' tiene expected_ip={expected}, que es la IP del "
+            f"servidor principal. Un canal gestionado no puede salir por la IP "
+            f"del servidor: aislamiento falso (fail-closed)."
         )
 
     return ManagedProfile(
@@ -160,8 +183,16 @@ def get_profile(slug: str, db_row: Optional[dict] = None) -> Optional[ManagedPro
         mode=str((row or {}).get("egress_mode") or cfg.get("mode") or "gateway"),
         label=str((row or {}).get("egress_label") or cfg.get("egress_label") or ""),
         status=str((row or {}).get("egress_status") or "active"),
-        google_account=str((row or {}).get("google_account") or cfg.get("google_account") or ""),
-        source="db" if _row_is_managed(row) else "registry",
+        google_account=str(
+            (row or {}).get("egress_account")
+            or cfg.get("google_account")
+            or (row or {}).get("google_account")
+            or ""
+        ),
+        source="policy" if not (cfg or _row_is_managed(row)) else (
+            "db" if _row_is_managed(row) else "registry"
+        ),
+        group=egress_policy.group_of(slug, db_row=row),
         raw=cfg,
     )
 
@@ -172,7 +203,7 @@ def require_profile(slug: str, db_row: Optional[dict] = None) -> Optional[Manage
 
 
 def get_managed_slugs(db=None) -> set[str]:
-    """Unión de canales gestionados en DB y en el registro secreto."""
+    """Unión de canales gestionados: política default-deny + DB + registro."""
     slugs: set[str] = set(_load_agents().keys())
     if db is None:
         try:
@@ -184,17 +215,22 @@ def get_managed_slugs(db=None) -> set[str]:
     try:
         with db._connect() as conn:
             rows = conn.execute(
-                "SELECT slug FROM channels WHERE egress_managed = 1"
+                "SELECT slug, egress_managed FROM channels"
             ).fetchall()
             for r in rows:
                 try:
                     slug = r["slug"]
+                    managed = int(r["egress_managed"] or 0) == 1
                 except (TypeError, IndexError, KeyError):
                     slug = r[0] if r else None
-                if slug:
+                    managed = False
+                if not slug:
+                    continue
+                # Default-deny: todo canal no legacy es gestionado.
+                if managed or egress_policy.must_use_gateway(str(slug)):
                     slugs.add(str(slug))
     except Exception as exc:  # noqa: BLE001
-        logger.debug("egress_registry: no se pudo listar egress_managed: %s", exc)
+        logger.debug("egress_registry: no se pudo listar canales: %s", exc)
     return slugs
 
 
@@ -243,11 +279,27 @@ def reconcile_on_startup(db=None) -> dict:
     managed = sorted(get_managed_slugs(db))
     errors: dict[str, str] = {}
     warnings: list[str] = []
+    pending: dict[str, str] = {}
+
+    # Canales inactivos: aún no operan, así que un perfil incompleto no es un
+    # incidente crítico (se reporta como pendiente y no se alerta en bucle).
+    inactive: set[str] = set()
+    try:
+        with db._connect() as conn:
+            for r in conn.execute("SELECT slug FROM channels WHERE COALESCE(active,1)=0"):
+                if r and r["slug"]:
+                    inactive.add(str(r["slug"]))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("egress_registry: no se pudo leer canales inactivos: %s", exc)
 
     for slug in managed:
         try:
             profile = require_profile(slug)
         except EgressConfigurationError as exc:
+            if slug in inactive:
+                pending[slug] = str(exc)
+                _mark_status(db, slug, "pending")
+                continue
             errors[slug] = str(exc)
             _mark_error(db, slug, str(exc))
             continue
@@ -278,13 +330,30 @@ def reconcile_on_startup(db=None) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
-    result = {"managed": managed, "errors": errors, "warnings": warnings}
+    result = {"managed": managed, "errors": errors, "warnings": warnings,
+              "pending": pending}
     if errors:
         logger.critical("egress_registry: %d canal(es) con error de configuración: %s",
                         len(errors), sorted(errors))
+    elif pending:
+        logger.warning("egress_registry: %d canal(es) inactivo(s) sin gateway todavía: %s",
+                       len(pending), sorted(pending))
     else:
         logger.info("egress_registry: %d canal(es) gestionado(s) OK", len(managed))
     return result
+
+
+def _mark_status(db, slug: str, status: str) -> None:
+    try:
+        with db._connect() as conn:
+            conn.execute(
+                "UPDATE channels SET egress_status = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE slug = ?",
+                (status, slug),
+            )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[%s] no se pudo marcar egress_status=%s: %s", slug, status, exc)
 
 
 def _mark_error(db, slug: str, message: str) -> None:

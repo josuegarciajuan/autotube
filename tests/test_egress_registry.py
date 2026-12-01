@@ -26,7 +26,7 @@ class _Conn:
         self.executed = []
 
     def execute(self, sql, params=()):
-        if "SELECT slug FROM channels WHERE egress_managed = 1" in sql:
+        if "FROM channels" in sql:
             return _Rows(self._rows)
         self.executed.append((sql, params))
         return type("Cur", (), {"rowcount": 1})()
@@ -42,8 +42,12 @@ class _Conn:
 
 
 class _DB:
-    def __init__(self, managed_slugs=()):
-        self._rows = [{"slug": s} for s in managed_slugs]
+    def __init__(self, managed_slugs=(), all_slugs=()):
+        slugs = list(managed_slugs) + [s for s in all_slugs if s not in managed_slugs]
+        self._rows = [
+            {"slug": s, "egress_managed": 1 if s in managed_slugs else 0}
+            for s in slugs
+        ]
         self.state = {}
 
     def _connect(self):

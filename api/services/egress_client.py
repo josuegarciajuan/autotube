@@ -15,6 +15,7 @@ convierta el canal en local en silencio.
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Optional
@@ -58,7 +59,12 @@ class EgressAgent:
         return h
 
     def _check_egress_health(self) -> None:
-        """Fail-closed: si el monitor marcó egress_down_<slug>, bloquea la op."""
+        """Fail-closed: si el monitor marcó egress_down_<slug>, bloquea la op.
+
+        Si no se puede leer el flag (DB caída), también se bloquea: un canal
+        gestionado nunca debe arriesgar una operación sin saber si su gateway
+        está sano.
+        """
         try:
             from database.db_extended import ExtendedDatabase
             _db = ExtendedDatabase()
@@ -69,8 +75,11 @@ class EgressAgent:
                 )
         except EgressAgentUnavailableError:
             raise
-        except Exception:
-            pass  # si no se puede leer el flag, no bloquear por esto
+        except Exception as exc:  # noqa: BLE001
+            raise EgressAgentUnavailableError(
+                f"No se pudo leer el estado de egress de {self.slug} ({exc}). "
+                f"Operación bloqueada (fail-closed)."
+            ) from exc
 
     def _post(self, path: str, payload: Optional[dict] = None,
               files: Optional[dict] = None, timeout: Optional[int] = None,

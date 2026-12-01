@@ -266,14 +266,25 @@ def reply_comment(cfg: AgentConfig, parent_id: str, text: str) -> dict:
     return {"ok": True, "result": {"comment_id": resp.get("id")}}
 
 
-def list_comments(cfg: AgentConfig, video_id: str) -> dict:
+def list_comments(cfg: AgentConfig, video_id: str, max_results: int = 50) -> dict:
     svc = _service(cfg)
-    resp = svc.commentThreads().list(part="snippet", videoId=video_id, maxResults=50).execute()
+    limit = max(1, min(int(max_results or 50), 100))
+    resp = svc.commentThreads().list(
+        part="snippet", videoId=video_id, maxResults=limit).execute()
     items = [{"id": i["id"],
               "text": i["snippet"]["topLevelComment"]["snippet"].get("textOriginal", ""),
               "author": i["snippet"]["topLevelComment"]["snippet"].get("authorDisplayName", "")}
              for i in resp.get("items", [])]
     return {"ok": True, "result": items}
+
+
+def is_video_in_playlist(cfg: AgentConfig, playlist_id: str, video_id: str) -> dict:
+    """¿Está el vídeo ya en la playlist? (1 unidad de cuota)."""
+    svc = _service(cfg)
+    resp = svc.playlistItems().list(
+        part="snippet", playlistId=playlist_id, videoId=video_id, maxResults=1,
+    ).execute()
+    return {"ok": True, "result": {"present": len(resp.get("items", [])) > 0}}
 
 
 # ── Metadata (videos.update) ───────────────────────────────────
@@ -522,6 +533,7 @@ _OP_REGISTRY = {
     "post_comment": post_comment,
     "reply_comment": reply_comment,
     "list_comments": list_comments,
+    "is_video_in_playlist": is_video_in_playlist,
     "update_video_metadata": update_video_metadata,
     "update_channel_metadata": update_channel_metadata,
     "collect_stats": collect_stats,

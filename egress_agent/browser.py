@@ -7,6 +7,7 @@ La IP de salida la determina la red de la VPS (túnel a IP residencial o IP prop
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Optional
 
 from egress_agent.config import AgentConfig
@@ -34,6 +35,68 @@ def _get_browser(cfg: AgentConfig, account: str = ""):
     return browser, close_all_browsers
 
 
+def _available_mb() -> int:
+    """RAM disponible del host en MB (0 si no se puede leer)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+class ChromiumSlot:
+    """Turno exclusivo de Chromium en el nodo (flock compartido entre contenedores).
+
+    Si no hay ``chromium_lock_path`` configurado, es un no-op. Si no se consigue
+    el turno a tiempo, se devuelve error (reintentable): nunca se abre un segundo
+    navegador en un nodo de 2 cores.
+    """
+
+    def __init__(self, path: str, timeout_s: int):
+        self.path = path
+        self.timeout_s = max(1, int(timeout_s or 1))
+        self._fh = None
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        import fcntl
+        import time
+
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.path, "a+")
+        deadline = time.time() + self.timeout_s
+        while True:
+            try:
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise RuntimeError(
+                        "Chromium ocupado en el nodo (otro canal está usando el "
+                        "navegador); reintentar más tarde"
+                    )
+                time.sleep(2)
+
+    def __exit__(self, *exc):
+        if self._fh is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._fh = None
+        return False
+
+
 def run_browser_action(cfg: AgentConfig, action: str, params: dict) -> dict:
     """Ejecuta una acción de navegador. Devuelve {ok, result|error}."""
     _KNOWN = {"studio_scan", "comments", "reply_comment",
@@ -41,6 +104,26 @@ def run_browser_action(cfg: AgentConfig, action: str, params: dict) -> dict:
     if action not in _KNOWN:
         return {"ok": False, "error": f"Acción de navegador desconocida: {action}"}
 
+    # ── Gobierno de recursos del nodo (fail-closed, sin fallback local) ──
+    min_mb = int(getattr(cfg, "min_available_mb", 0) or 0)
+    if min_mb:
+        avail = _available_mb()
+        if avail and avail < min_mb:
+            return {"ok": False, "error": (
+                f"RAM insuficiente en el nodo ({avail} MB < {min_mb} MB); "
+                f"reintentar más tarde (no se abre navegador)")}
+    slot = ChromiumSlot(
+        getattr(cfg, "chromium_lock_path", "") or "",
+        int(getattr(cfg, "chromium_lock_timeout_s", 900) or 900),
+    )
+    try:
+        with slot:
+            return _run_browser_action_locked(cfg, action, params)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:1000]}
+
+
+def _run_browser_action_locked(cfg: AgentConfig, action: str, params: dict) -> dict:
     account = params.get("account") or cfg.google_account
     browser, _close_all = _get_browser(cfg, account)
 

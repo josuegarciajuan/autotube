@@ -11,6 +11,30 @@ Evitar que un strike/ban de un canal arrastre a los demás por compartir IP.
 Cada canal nuevo tiene su propia identidad de salida, cuenta Google, proyecto
 GCP y perfil de navegador. Los canales antiguos pueden seguir como están.
 
+## 1.b Política default-deny por grupos (dic 2026)
+
+- `api/services/egress_policy.py` define `LEGACY_LOCAL_CHANNELS = {canal2,
+  canal3, canal4, canal5, test}`. Es la ÚNICA lista que puede salir por la IP
+  del servidor principal; el entorno (`AUTOTUBE_EGRESS_LOCAL_CHANNELS`) solo
+  puede ampliarla, nunca reducirla.
+- Cualquier otro slug es **gestionado por construcción** (`requires_gateway`),
+  aunque `channels.egress_managed=0` y el registro estén vacíos.
+- **Grupos** (`channels.egress_group` / `group` del registro): una IP/cuenta de
+  salida. `assert_isolated_pair(a, b)` lanza `EgressIsolationError` si dos
+  canales nuestros de grupos distintos intentan interrelacionarse.
+- `get_profile` rechaza `expected_ip` igual a una IP del servidor
+  (`AUTOTUBE_SERVER_IPS`): un aislamiento falso es peor que no tener gateway.
+- **Choke points en el origen** (no por llamador): `YouTubeUploader.authenticate`
+  / `_get_service`, `get_browser`, los `build(...)` de la Data API y el wrapper
+  `pipeline/yt_egress_http.py`. Solo se permite la ruta local dentro del agente
+  (`AUTOTUBE_AGENT_MODE=1`).
+- **Estado por grupos (dic 2026)**: grupo `A` = canal6+canal7 (cuenta
+  `cuenta-A`), grupo `B` = canal8+canal9 (cuenta `cuenta-B`); los 4 viven en
+  `vps649560` (151.80.142.93), un contenedor por canal, con turno único de
+  Chromium y guardia de RAM en el agente.
+- **Límites de cgroup**: el nodo (Debian 8) no expone memory/cpu/pids, así que
+  `install.sh` omite los límites de docker si no se piden explícitamente.
+
 ## 2. Unidad de aislamiento
 
 **1 canal = 1 gateway = 1 IP de salida = 1 cuenta Google = 1 proyecto GCP = 1
@@ -28,7 +52,7 @@ resto de canales pero no entre ellos.
 | "Es gestionado" | `channels.egress_managed = 1` (DB) **y/o** `config/egress_agents.json` | Unión OR. La DB es durable: si el JSON se pierde, sigue gestionado. |
 | URL/token del agente | `config/egress_agents.json` (gitignored) en el servidor principal | Secreto. No va a `config_json`. |
 | IP esperada | `config/egress_agents.json` + `channels.egress_expected_ip` | Deben coincidir. |
-| OAuth (`*.pickle`) | Solo en el gateway (`/data/tokens`) | Nunca en el servidor principal. |
+| OAuth (`*.pickle`) | Solo en el gateway (`/data/tokens/<slug>.pickle`) | Nunca en el servidor principal. |
 | `client_secret_*.json` | Solo en el gateway (`/data`) | Nunca en el servidor principal. |
 | Perfil de Chromium | Solo en el gateway (`/data/tokens/<cuenta>_browser_profile`) | Un perfil por cuenta. |
 
