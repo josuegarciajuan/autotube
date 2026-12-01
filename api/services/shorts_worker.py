@@ -214,6 +214,13 @@ def main():
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    # ── Guard runtime de egress (canal gestionado = sin DNS directo a Google) ──
+    try:
+        from api.services.egress_guard import install_for_channel
+        install_for_channel(args.channel_slug)
+    except Exception as _eg_exc:  # noqa: BLE001
+        log.warning("egress guard no instalado: %s", _eg_exc)
+
     db = _init_db()
     job_id = args.job_id
 

@@ -210,9 +210,11 @@ class YouTubeUploader:
         caller puede pasar una etiqueta de cuenta. La política solo bloquea si
         el identificador es un canal nuestro que exige gateway.
         """
-        if self.channel_slug:
-            return self.channel_slug
-        return self.account_name if self.account_name != "default" else ""
+        slug = getattr(self, "channel_slug", None)
+        if slug:
+            return slug
+        account = getattr(self, "account_name", "") or ""
+        return account if account != "default" else ""
 
     @property
     def _client_secret_path(self) -> Path:

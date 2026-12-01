@@ -1055,6 +1055,16 @@ def _auto_link_longform_for_short(short_yt_id: str, channel_slug: str, account: 
 
         longform_yt_id = row[0]
 
+        # ── Aislamiento por grupos: nunca enlazar un short con el long-form de
+        # un canal de otro grupo de egress (IP/cuenta distintos). ──
+        from api.services import egress_policy as _epol
+
+        try:
+            _owner = _epol.channel_of_db_video(source_video_id)
+        except Exception:  # noqa: BLE001
+            _owner = ""
+        _epol.assert_isolated_pair(channel_slug, _owner, "link_longform")
+
         from api.services.egress_delegation import egress_client_for
         _egress = egress_client_for(channel_slug)
         if _egress is not None:

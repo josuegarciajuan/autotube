@@ -251,6 +251,30 @@ def assert_isolated_pair(a: Optional[str], b: Optional[str], action: str = "") -
         )
 
 
+def channel_of_db_video(video_id: Optional[int]) -> str:
+    """Slug del canal dueño de un vídeo largo de la DB ("" si no se sabe)."""
+    try:
+        vid = int(video_id) if video_id is not None else 0
+    except (TypeError, ValueError):
+        return ""
+    if not vid:
+        return ""
+    try:
+        from database.db_extended import ExtendedDatabase
+
+        db = ExtendedDatabase()
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT c.slug FROM videos v JOIN channels c ON c.id = v.channel_id "
+                "WHERE v.id = ?",
+                (vid,),
+            ).fetchone()
+        return _norm(row["slug"]) if row and row["slug"] else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("egress_policy: channel_of_db_video(%s): %s", video_id, exc)
+        return ""
+
+
 def describe(slug: Optional[str]) -> dict:
     """Resumen de la política para un canal (para el panel y la verificación)."""
     s = _norm(slug)

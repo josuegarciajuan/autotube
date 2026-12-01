@@ -227,6 +227,18 @@ class YouTubeCommentManager:
 
         Returns [{yt_comment_id, author, text, like_count, reply_count, has_channel_reply}, ...].
         """
+        # ── Delegación al agente egress (canal gestionado) ──
+        from api.services.egress_delegation import egress_client_for as _ecf
+        _egress = _ecf(self.slug)
+        if _egress is not None:
+            _r = _egress.api_call("list_comments", {
+                "kwargs": {"video_id": yt_video_id, "max_results": max_results},
+            })
+            if not _r.get("ok"):
+                raise RuntimeError(_r.get("error", "list_comments vía agente falló"))
+            result = _r.get("result") or []
+            return list(result) if isinstance(result, list) else []
+
         self._ensure_auth()
 
         try:

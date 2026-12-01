@@ -52,7 +52,7 @@ def is_google_youtube_url(url: str) -> bool:
 
 
 def fetch_text(slug: Optional[str], url: str, timeout: int = 30,
-               headers: Optional[dict] = None) -> str:
+               headers: Optional[dict] = None, http_get=None) -> str:
     """GET de texto; delega al gateway si el canal es gestionado."""
     from api.services.egress_delegation import egress_client_for
 
@@ -70,9 +70,18 @@ def fetch_text(slug: Optional[str], url: str, timeout: int = 30,
     h = {"User-Agent": _USER_AGENT, "Accept-Language": "es-ES,es;q=0.9"}
     if headers:
         h.update(headers)
-    resp = requests.get(url, timeout=timeout, headers=h)
-    resp.raise_for_status()
-    return resp.text
+    getter = http_get or requests.get
+    resp = getter(url, timeout=timeout, headers=h)
+    status = getattr(resp, "status_code", 200)
+    if status != 200:
+        raise RuntimeError(f"HTTP {status} al leer {url}")
+    # ``requests`` expone ``.text``; otros transportes (tests/librerías) solo
+    # traen ``.content``.
+    text = getattr(resp, "text", None)
+    if text is None:
+        content = getattr(resp, "content", b"") or b""
+        text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content)
+    return text
 
 
 def fetch_bytes(slug: Optional[str], url: str, timeout: int = 30) -> Optional[bytes]:

@@ -86,7 +86,7 @@ def fetch_channel_public_video_ids(
         from pipeline.yt_egress_http import fetch_text
 
         slug = slug or os.getenv("AUTOTUBE_CHANNEL_SLUG", "")
-        text = fetch_text(slug or None, url, timeout=timeout)
+        text = fetch_text(slug or None, url, timeout=timeout, http_get=requests.get)
         resp = None
         content = text.encode("utf-8") if isinstance(text, str) else b""
     except Exception as exc:  # noqa: BLE001

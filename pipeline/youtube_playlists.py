@@ -445,6 +445,18 @@ class YouTubePlaylistManager:
 
         Quota: 1 unit.
         """
+        # ── Delegación al agente egress (canal gestionado) ──
+        from api.services.egress_client import get_egress_client
+        _client = get_egress_client(self.slug)
+        if _client is not None:
+            _r = _client.api_call("is_video_in_playlist", {"kwargs": {
+                "playlist_id": yt_playlist_id, "video_id": yt_video_id}})
+            if not _r.get("ok"):
+                logger.debug("[%s] is_video_in_playlist via gateway failed: %s",
+                             self.slug, _r.get("error"))
+                return False
+            return bool((_r.get("result") or {}).get("present"))
+
         self._ensure_auth()
         try:
             resp = self._service.playlistItems().list(

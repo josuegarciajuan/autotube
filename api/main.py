@@ -371,6 +371,15 @@ async def lifespan(app: FastAPI):
             len(_egress_report.get("errors", {})),
             len(_egress_report.get("warnings", [])),
         )
+        # Defensa en profundidad: el API instala el hook DNS. Solo bloquea
+        # cuando hay un canal gestionado en contexto (hilo/worker), así que no
+        # afecta a las lecturas genéricas del propio API.
+        try:
+            from api.services.egress_guard import install as _install_egress_guard
+            _install_egress_guard()
+        except Exception as _guard_exc:  # noqa: BLE001
+            logging.getLogger("autotube.startup").warning(
+                "Egress guard no instalado: %s", _guard_exc)
     except Exception as _egress_exc:
         logging.getLogger("autotube.startup").warning(
             "Egress registry reconcile skipped: %s", _egress_exc,
