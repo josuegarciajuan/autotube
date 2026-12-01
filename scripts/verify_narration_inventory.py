@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -27,12 +28,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from config.settings import DATABASE_PATH  # noqa: E402
+from config.settings import DATABASE_PATH, OUTPUT_DIR, PROJECT_ROOT  # noqa: E402
 from pipeline import narration_verify as nv  # noqa: E402
 from pipeline.audio_utils import media_duration  # noqa: E402
 
 LONGFORM_STATUSES = ("awaiting_upload", "uploaded_private", "validation_failed")
 SHORT_STATUSES = ("generated", "ready")
+
+
+def resolve_db_path(value) -> Path:
+    """Resolve a DB path the same way the pipeline does.
+
+    ``output/...`` values are rebased onto ``OUTPUT_DIR`` so the script can run
+    from a worktree (or with ``OUTPUT_DIR`` overridden) against real data.
+    """
+    if not value:
+        return Path("")
+    p = Path(str(value))
+    if p.is_absolute():
+        return p
+    posix = p.as_posix()
+    if posix.startswith("output/"):
+        return OUTPUT_DIR.parent / posix
+    return PROJECT_ROOT / posix
 
 
 def _connect() -> sqlite3.Connection:
@@ -60,18 +78,55 @@ def _expected_text(script_row) -> str:
 
 
 def _release_held(conn: sqlite3.Connection, row) -> None:
-    """Move a narration/render-held video back to the upload queue."""
+    """Move a narration/render-held video back to the upload queue.
+
+    The stored ``error_message`` may describe the ORIGINAL reason (the ASR gate
+    never overwrote older text, e.g. "Requeued by packaging recovery"), so the
+    decision also accepts an open narration alert for the video. Clear the
+    message on release: leaving the stale text made the next hold look like the
+    same failure and hid that verification had been done (incident nov 2026).
+    """
     if row["status"] != "validation_failed":
         return
     err = str(row["error_message"] or "").lower()
-    if not err or any(k in err for k in ("narraci", "narration", "timeline", "render", "audio")):
+    narration_related = (
+        not err
+        or any(k in err for k in ("narraci", "narration", "timeline", "render", "audio"))
+    )
+    if not narration_related:
+        try:
+            alert = conn.execute(
+                """SELECT 1 FROM pipeline_alerts
+                   WHERE entity_type = 'video' AND entity_id = ?
+                     AND alert_type IN ('narration_unverified', 'narration_truncated')
+                   LIMIT 1""",
+                (row["id"],),
+            ).fetchone()
+            narration_related = alert is not None
+        except Exception:  # noqa: BLE001 — sin tabla no se puede afirmar
+            narration_related = False
+    if not narration_related:
+        return
+    conn.execute(
+        "UPDATE videos SET status='awaiting_upload', progress_phase='upload', "
+        "error_message='' WHERE id=?",
+        (row["id"],),
+    )
+    # La causa ya está resuelta: cerrar la alerta para no dejar ruido eterno
+    # (antes quedaban 39 alertas de narración con el vídeo ya publicable).
+    try:
         conn.execute(
-            "UPDATE videos SET status='awaiting_upload', progress_phase='upload', "
-            "error_message='' WHERE id=?",
+            """UPDATE pipeline_alerts
+                  SET resolved=1, resolved_at=datetime('now')
+                WHERE entity_type='video' AND entity_id=?
+                  AND alert_type IN ('narration_unverified', 'narration_truncated')
+                  AND resolved=0""",
             (row["id"],),
         )
-        conn.commit()
-        print("    ↺ liberado a awaiting_upload")
+    except sqlite3.Error:
+        pass
+    conn.commit()
+    print("    ↺ liberado a awaiting_upload (alerta cerrada)")
 
 
 def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None,
@@ -95,8 +150,8 @@ def verify_longforms(conn: sqlite3.Connection, apply: bool, limit: int | None,
     for row in rows:
         if limit is not None and stats["checked"] >= limit:
             break
-        audio = Path(str(row["audio_path"]))
-        video = Path(str(row["video_path"])) if row["video_path"] else None
+        audio = resolve_db_path(row["audio_path"])
+        video = resolve_db_path(row["video_path"]) if row["video_path"] else None
         if not audio.exists():
             print(f"  [skip] video #{row['id']} {row['canal']}: audio no existe")
             stats["skipped"] += 1
@@ -178,7 +233,80 @@ def _short_audio_candidates(video: Path) -> list[Path]:
     return out
 
 
-def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> dict:
+_SRT_TS = re.compile(
+    r"^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}")
+
+
+def _srt_text(path: Path) -> str:
+    """Text lines of an SRT file (the narration that was actually spoken)."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    lines: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.isdigit() or _SRT_TS.match(stripped):
+            continue
+        if stripped.upper().startswith(("WEBVTT", "NOTE")):
+            continue
+        lines.append(stripped)
+    return " ".join(lines)
+
+
+def _short_expected_text(video: Path) -> tuple[str, str]:
+    """Best textual reference available for a rendered short.
+
+    The TTS MP3 and its marker can be gone (retention sweep), but the subtitle
+    files are preserved. They hold the narration that was synthesised, so they
+    are the reference used to verify the track already muxed into the MP4.
+    """
+    stem = video.with_suffix("")
+    candidates: list[tuple[Path, str]] = [
+        (Path(str(stem) + "_subtitles.srt"), "subtítulos del vídeo"),
+        (Path(str(stem) + ".srt"), "subtítulos del vídeo"),
+    ]
+    for audio in _short_audio_candidates(video):
+        candidates.append((Path(str(audio.with_suffix("")) + "_subtitles.srt"),
+                           "subtítulos del audio"))
+        candidates.append((audio.with_suffix(".srt"), "subtítulos del audio"))
+    for path, label in candidates:
+        text = _srt_text(path)
+        if text.strip():
+            return text, f"{label} ({path.name})"
+    return "", ""
+
+
+def _release_short(conn: sqlite3.Connection, short_id: int, reason: str) -> None:
+    """Clear the narration hold of a short and close its open alert."""
+    conn.execute(
+        "UPDATE shorts SET error_message=NULL, updated_at=datetime('now') "
+        "WHERE id=? AND (error_message IS NULL OR error_message LIKE '%narra%' "
+        "OR error_message LIKE '%ASR%')",
+        (short_id,),
+    )
+    try:
+        conn.execute(
+            """UPDATE pipeline_alerts
+                  SET resolved=1, resolved_at=datetime('now')
+                WHERE entity_type='short' AND entity_id=?
+                  AND alert_type IN ('narration_unverified', 'short_dispatch_failed')
+                  AND resolved=0""",
+            (short_id,),
+        )
+    except sqlite3.Error:
+        pass
+    conn.commit()
+    print(f"    ↺ short #{short_id} liberado ({reason})")
+
+
+def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None,
+                  after_id: int = 0) -> dict:
+    """Verify/repair queued shorts.
+
+    ``after_id`` makes the pass resumable: recovered shorts keep their marker,
+    so a later pass would spend its ``--limit`` re-reading them.
+    """
     placeholders = ",".join("?" for _ in SHORT_STATUSES)
     rows = conn.execute(
         f"""SELECT s.id, s.type, s.title, s.file_path, s.source_video_id,
@@ -186,14 +314,16 @@ def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> d
               FROM shorts s LEFT JOIN channels c ON c.id = s.channel_id
              WHERE s.status IN ({placeholders})
                AND s.file_path IS NOT NULL AND s.file_path <> ''
-             ORDER BY s.created_at ASC""",
-        SHORT_STATUSES,
+               AND s.id > ?
+             ORDER BY s.id ASC""",
+        (*SHORT_STATUSES, max(0, int(after_id or 0))),
     ).fetchall()
-    stats = {"checked": 0, "marked": 0, "quarantined": 0, "skipped": 0}
+    stats = {"checked": 0, "marked": 0, "recovered": 0,
+             "quarantined": 0, "skipped": 0}
     for row in rows:
         if limit is not None and stats["checked"] >= limit:
             break
-        video = Path(str(row["file_path"]))
+        video = resolve_db_path(row["file_path"])
         if not video.exists():
             stats["skipped"] += 1
             continue
@@ -206,15 +336,42 @@ def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> d
             src = conn.execute(
                 "SELECT audio_path FROM videos WHERE id=?", (row["source_video_id"],)
             ).fetchone()
-            src_audio = Path(str(src["audio_path"])) if src and src["audio_path"] else None
+            src_audio = resolve_db_path(src["audio_path"]) if src and src["audio_path"] else None
             if src_audio and nv.has_valid_audio_marker(src_audio):
                 if apply:
                     nv.mark_video_validated(video, context="clip heredado verificado")
                 stats["marked"] += 1
                 continue
 
-        # TTS shorts rendered pre-ASR: no stored script → cannot prove textual
-        # completeness. Quarantine instead of publishing an unverified short.
+        # ── Recuperación por la pista del propio MP4 (nov 2026) ──
+        # El marcador del MP3 se perdió con el audio, pero la narración ya está
+        # dentro del vídeo: es lo que se publicaría, así que se verifica eso.
+        expected, ref = _short_expected_text(video)
+        if expected.strip():
+            print(f"  [asr] short #{row['id']} {row['slug']} ({row['type']}): "
+                  f"pista del MP4 vs {ref} …", flush=True)
+            try:
+                report = nv.verify_video_audio(
+                    video, expected,
+                    context=f"recuperación short #{row['id']}",
+                    write=apply,
+                )
+            except nv.NarrationVerificationUnavailable as exc:
+                print(f"  [error] ASR no disponible: {exc}")
+                stats["skipped"] += 1
+                continue
+            if report.get("ok"):
+                stats["recovered"] += 1
+                print(f"    ✓ cobertura={report['coverage']:.3f} "
+                      f"units={report.get('unit_check', {}).get('min_unit_ratio')}")
+                if apply:
+                    _release_short(conn, row["id"], "narración verificada")
+                continue
+            print(f"    ✗ {report.get('reason')} | "
+                  f"faltan: {'; '.join(report.get('missing_spans', [])[:2])[:180]}")
+
+        # Sin referencia textual verificable o narración incompleta: se
+        # mantiene en cuarentena en lugar de publicar un short sin verificar.
         audio = next((p for p in _short_audio_candidates(video) if p.exists()), None)
         print(f"  [quarantine] short #{row['id']} {row['slug']} ({row['type']}): "
               f"sin guion verificable (audio={'sí' if audio else 'no'})")
@@ -225,6 +382,18 @@ def verify_shorts(conn: sqlite3.Connection, apply: bool, limit: int | None) -> d
                 "WHERE id=?",
                 (row["id"],),
             )
+            # La entidad queda cancelada: su alerta de retención ya no es
+            # accionable (si no se cierra, el panel acumula ruido eterno).
+            try:
+                conn.execute(
+                    """UPDATE pipeline_alerts
+                          SET resolved=1, resolved_at=datetime('now')
+                        WHERE entity_type='short' AND entity_id=?
+                          AND alert_type='narration_unverified' AND resolved=0""",
+                    (row["id"],),
+                )
+            except sqlite3.Error:
+                pass
             conn.commit()
         stats["quarantined"] += 1
     return stats
@@ -238,6 +407,8 @@ def main() -> int:
     ap.add_argument("--since", default=None, help="YYYY-MM-DD (solo creados después)")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--shards", type=int, default=1)
+    ap.add_argument("--after-id", type=int, default=0,
+                    help="reanudar el pase de shorts con id > N")
     ap.add_argument("--longform-only", action="store_true")
     ap.add_argument("--shorts-only", action="store_true")
     args = ap.parse_args()
@@ -255,7 +426,7 @@ def main() -> int:
                                   args.shard, max(1, args.shards))
         if not args.longform_only:
             print("\n── Shorts en cola ──")
-            sh = verify_shorts(conn, args.apply, args.limit)
+            sh = verify_shorts(conn, args.apply, args.limit, args.after_id)
     finally:
         conn.close()
 

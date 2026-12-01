@@ -604,6 +604,8 @@ class PipelineOrchestrator:
         # worker lo usa para dejar el vídeo en 'draft' (re-planificable) en vez
         # de 'error' (que dispara alerta crítica 'failed'). Se resetea por intento.
         self._script_deferred = False
+        # Motivo detallado del último fallo de generación de guion (diagnóstico).
+        self._script_failure_reason = ""
 
         # ── Fase 2/3: seeding de demanda en TODAS las rutas (0 cuota) ──
         # Antes solo se ejecutaba en la ruta normal; viral y maratón salían por
@@ -756,6 +758,14 @@ class PipelineOrchestrator:
         # Anti-repetición (v58): además, se descarta cualquier fuente cuya
         # temática ya haya sido consumida (long-form o short previo del canal).
         _dedup_channel_id = self._get_channel_id()
+        self._script_failure_reason = ""
+        # ── Diagnóstico de rechazos (nov 2026) ──
+        # El error genérico "sin contenido disponible; fuentes vacías o
+        # candidatos rechazados por seguridad" obligaba a bucear en logs ya
+        # rotados para saber POR QUÉ no hubo guion (ej. video #3372). Se cuentan
+        # los rechazos y el motivo viaja en el mensaje del job.
+        self._script_reject = {"candidates": len(content_items),
+                               "dedup": 0, "safety": 0, "empty_text": 0}
         for content_item in content_items:
             _ct = content_item.get("text", "")
             _ct_title = content_item.get("title", "")
@@ -776,6 +786,7 @@ class PipelineOrchestrator:
                             "[%s] Fuente descartada por tema ya consumido: '%s' ~ '%s'",
                             self.canal, (_ct_title or _ct)[:70], (_dup_label or "")[:70],
                         )
+                        self._script_reject["dedup"] += 1
                         self.db.mark_content_used(content_item.get("id"))
                         try:
                             self.db.bump_system_counter("topic_dedup_rejected")
@@ -801,6 +812,7 @@ class PipelineOrchestrator:
                     "[%s] Contenido rechazado por seguridad: '%s' — %s (probando siguiente)",
                     self.canal, (_ct_title or _ct)[:80], _verdict.reason,
                 )
+                self._script_reject["safety"] += 1
                 try:
                     self.db.mark_content_used(content_item.get("id"))
                 except Exception as _mcu:
@@ -809,7 +821,17 @@ class PipelineOrchestrator:
             # Tema seguro → generar guion con este item.
             break
         else:
-            logger.warning(f"[{self.canal}] Todos los contenidos candidatos rechazados por seguridad")
+            _rej = getattr(self, "_script_reject", {}) or {}
+            logger.warning(
+                "[%s] Sin guion: %d candidato(s) rechazados (dedup=%d, "
+                "seguridad=%d)", self.canal, _rej.get("candidates", 0),
+                _rej.get("dedup", 0), _rej.get("safety", 0),
+            )
+            self._script_failure_reason = (
+                f"sin contenido disponible ({_rej.get('candidates', 0)} candidato(s); "
+                f"descartados por tema ya consumido={_rej.get('dedup', 0)}, "
+                f"por filtro de seguridad={_rej.get('safety', 0)})"
+            )
             return None
 
         # ── Marca de consumo del candidato de demanda (evita repetición) ──
@@ -1702,6 +1724,7 @@ class PipelineOrchestrator:
         Emits heartbeats during synthesis to prevent orphan detection timeout.
         """
         start = time.time()
+        self._last_tts_error = None
         self._emit_progress(30, "tts", "Generando narracion con IA (TTS)...")
 
         try:
@@ -1821,76 +1844,152 @@ class PipelineOrchestrator:
                 guion = script.get("guion", "")
                 audio_path, timestamps = self.tts.generate(guion)
 
-            # ── Acoustic-textual gate (nov 2026) ──────────────────
-            # Duration/timestamps do not prove that every sentence reached the
-            # audio. Transcribe the real MP3 and compare against the script
-            # before spending render/upload time on it.
-            try:
-                from pipeline import narration_verify as _nv
-                if _nv.enabled():
-                    _nv.verify_audio_or_raise(
-                        audio_path,
-                        bloques if bloques else script.get("guion", ""),
-                        context=f"{self.canal} TTS",
-                    )
-            except RuntimeError:
-                raise
-            except Exception as _nv_exc:  # noqa: BLE001
-                logger.warning("[%s] Narration ASR gate skipped: %s", self.canal, _nv_exc)
-
-            audio_dur = int(timestamps[-1]["end_ms"]/1000) if timestamps and "end_ms" in timestamps[-1] else len(timestamps) if timestamps else 0
-            self._emit_progress(38, "tts", f"Audio generado: {audio_dur}s de narracion")
-
-            # ── Generate CTA audio (separate from body narration) ──
-            cta_audio_path = None
-            try:
-                # Priority 1: LLM-generated cta field from script metadata
-                cta_obj = script.get("cta", {})
-                if isinstance(cta_obj, dict) and cta_obj.get("texto", "").strip():
-                    cta_text = cta_obj["texto"].strip()
-                else:
-                    cta_text = None
-
-                if cta_text:
-                    self._emit_progress(39, "tts", "Generando audio de cierre (CTA)...")
-                    cta_path, _ = self.tts.generate(cta_text)
-                    cta_audio_path = cta_path
-                    logger.info("[%s] CTA audio generated: %s", self.canal, cta_path)
-                else:
-                    logger.info("[%s] No CTA text found — CTA segment will be silent", self.canal)
-            except Exception as exc:
-                logger.warning("[%s] CTA audio generation failed (non-fatal): %s", self.canal, exc)
-
-            # ── Release Kokoro pipeline after CTA ──────────────
-            # The TTS engine stays loaded after CTA generation but is no longer
-            # needed during the render (video subprocess).  Release it now to
-            # prevent PyTorch model (~500 MB) from consuming RAM for the entire
-            # render duration (1h+).
-            if hasattr(self.tts, 'unload'):
-                try:
-                    self.tts.unload()
-                    logger.info("[%s] Kokoro pipeline unloaded after CTA", self.canal)
-                except Exception as _ue:
-                    logger.debug("[%s] Kokoro unload after CTA: %s", self.canal, _ue)
-
-            result = {
+            self._last_tts_audio = {
                 "audio_path": audio_path,
-                "timestamps_path": str(Path(audio_path).with_name(f"{Path(audio_path).stem}_timestamps.json")),
                 "timestamps": timestamps,
-                "cta_audio_path": cta_audio_path,
             }
-
-            duration_ms = int((time.time() - start) * 1000)
-            self._timing["phases"]["tts"] = duration_ms
-            self.db.log_pipeline(self.canal, "tts", "success",
-                                  f"Audio: {audio_path}",
-                                  content_id=script.get("id"),
-                                  duration_ms=duration_ms)
-            return result
+            return self._finalize_tts_audio(
+                script, bloques, audio_path, timestamps, start,
+            )
 
         except Exception as e:
             logger.error(f"[{self.canal}] TTS failed: {e}")
+            if not getattr(self, "_last_tts_error", None):
+                # Clasificación explícita: un fallo de verificación ASR no es un
+                # fallo de síntesis. Sin esto el operador solo veía "Fallo la
+                # generacion de voz (TTS)" y no podía saber que el audio existía.
+                self._last_tts_error = {
+                    "reason": "tts_failed",
+                    "detail": str(e)[:500],
+                }
             _safe_log_error(self.db, self.canal, "tts", str(e))
+            return None
+
+    @staticmethod
+    def _script_blocks(script: dict) -> list:
+        raw = script.get("bloques") or script.get("bloques_json")
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw) or []
+            except (json.JSONDecodeError, TypeError):
+                return []
+        return raw or []
+
+    def _finalize_tts_audio(self, script: dict, bloques: list, audio_path: str,
+                            timestamps: list, start: float) -> dict:
+        """Verify the synthesized narration and finish the TTS phase.
+
+        Extracted from ``phase_tts`` so a retry can re-verify audio that was
+        already synthesized instead of paying for a full regeneration
+        (nov 2026: ASR rejections burned 20-30 min of TTS per retry).
+        """
+        from pipeline import narration_verify as _nv
+
+        if _nv.enabled():
+            try:
+                _nv.verify_audio_or_raise(
+                    audio_path,
+                    bloques if bloques else script.get("guion", ""),
+                    context=f"{self.canal} TTS",
+                )
+            except RuntimeError as _nv_err:
+                self._last_tts_error = {
+                    "reason": "narration_incomplete",
+                    "detail": str(_nv_err)[:500],
+                    "audio_path": str(audio_path),
+                    "timestamps_path": str(
+                        Path(str(audio_path)).with_name(
+                            f"{Path(str(audio_path)).stem}_timestamps.json")
+                    ),
+                }
+                raise
+            except Exception as _nv_exc:  # noqa: BLE001
+                logger.warning("[%s] Narration ASR gate skipped: %s",
+                               self.canal, _nv_exc)
+
+        audio_dur = int(timestamps[-1]["end_ms"]/1000) if timestamps and "end_ms" in timestamps[-1] else len(timestamps) if timestamps else 0
+        self._emit_progress(38, "tts", f"Audio generado: {audio_dur}s de narracion")
+
+        # ── Generate CTA audio (separate from body narration) ──
+        cta_audio_path = None
+        try:
+            # Priority 1: LLM-generated cta field from script metadata
+            cta_obj = script.get("cta", {})
+            if isinstance(cta_obj, dict) and cta_obj.get("texto", "").strip():
+                cta_text = cta_obj["texto"].strip()
+            else:
+                cta_text = None
+
+            if cta_text:
+                self._emit_progress(39, "tts", "Generando audio de cierre (CTA)...")
+                cta_path, _ = self.tts.generate(cta_text)
+                cta_audio_path = cta_path
+                logger.info("[%s] CTA audio generated: %s", self.canal, cta_path)
+            else:
+                logger.info("[%s] No CTA text found — CTA segment will be silent", self.canal)
+        except Exception as exc:
+            logger.warning("[%s] CTA audio generation failed (non-fatal): %s", self.canal, exc)
+
+        # ── Release Kokoro pipeline after CTA ──────────────
+        # The TTS engine stays loaded after CTA generation but is no longer
+        # needed during the render (video subprocess).  Release it now to
+        # prevent PyTorch model (~500 MB) from consuming RAM for the entire
+        # render duration (1h+).
+        if hasattr(self.tts, 'unload'):
+            try:
+                self.tts.unload()
+                logger.info("[%s] Kokoro pipeline unloaded after CTA", self.canal)
+            except Exception as _ue:
+                logger.debug("[%s] Kokoro unload after CTA: %s", self.canal, _ue)
+
+        result = {
+            "audio_path": audio_path,
+            "timestamps_path": str(Path(audio_path).with_name(f"{Path(audio_path).stem}_timestamps.json")),
+            "timestamps": timestamps,
+            "cta_audio_path": cta_audio_path,
+        }
+
+        duration_ms = int((time.time() - start) * 1000)
+        self._timing["phases"]["tts"] = duration_ms
+        self.db.log_pipeline(self.canal, "tts", "success",
+                              f"Audio: {audio_path}",
+                              content_id=script.get("id"),
+                              duration_ms=duration_ms)
+        return result
+
+    def phase_tts_resume(self, script: dict, audio_path: str,
+                         timestamps: list | None = None) -> Optional[dict]:
+        """Re-verify already synthesized audio and finish the TTS phase.
+
+        Used when the previous run failed on the narration ASR gate: the MP3 is
+        on disk, so only verification and CTA generation are repeated. Never
+        synthesizes the body again (keeps the audio the operator was told was
+        rejected, so a fixed verifier can accept it without a new render).
+        """
+        start = time.time()
+        self._last_tts_error = None
+        bloques = self._script_blocks(script)
+        if not timestamps:
+            ts_path = Path(str(audio_path)).with_name(
+                f"{Path(str(audio_path)).stem}_timestamps.json")
+            try:
+                timestamps = json.loads(ts_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[%s] No se pudo cargar timestamps de %s: %s",
+                               self.canal, ts_path, exc)
+                return None
+        logger.info("[%s] Resumiendo TTS desde audio existente: %s",
+                    self.canal, audio_path)
+        try:
+            return self._finalize_tts_audio(
+                script, bloques, str(audio_path), timestamps, start,
+            )
+        except Exception as exc:  # noqa: BLE001 — el llamador decide el estado
+            logger.error("[%s] TTS resume failed: %s", self.canal, exc)
+            if not getattr(self, "_last_tts_error", None):
+                self._last_tts_error = {
+                    "reason": "tts_failed", "detail": str(exc)[:500],
+                }
             return None
 
     def _tts_delegado(self, script: dict, bloques: list, start: float) -> Optional[dict]:

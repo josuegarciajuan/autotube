@@ -12,7 +12,8 @@ class FakeDB:
         self.conn.executescript("""
             CREATE TABLE channels (id INTEGER PRIMARY KEY, name TEXT, slug TEXT, active INTEGER);
             CREATE TABLE videos (id INTEGER PRIMARY KEY, channel_id INTEGER, yt_video_id TEXT,
-                                 duracion_seg INTEGER, uploaded_at TEXT, created_at TEXT);
+                                 duracion_seg INTEGER, uploaded_at TEXT, created_at TEXT,
+                                 is_marathon INTEGER DEFAULT 0);
             CREATE TABLE pipeline_log (id INTEGER PRIMARY KEY, canal TEXT, phase TEXT,
                                        status TEXT, message TEXT, created_at TEXT);
             CREATE TABLE pipeline_alerts (id INTEGER PRIMARY KEY, entity_type TEXT, entity_id INTEGER,
@@ -124,3 +125,53 @@ def test_duration_drift_ignores_videos_generated_before_policy_fix(monkeypatch):
     out = qm.check_duration_drift(db, since="2026-11-09 11:41:00")
     assert out[0]["status"] == "alert"
     assert out[0]["sample"] == 6
+
+
+def test_duration_drift_excludes_marathons(monkeypatch):
+    """nov 2026: un maratón de 60 min no es "deriva de duración".
+
+    Contarlo mantenía la alerta abierta para siempre en cualquier canal que
+    publicase maratones (canal4 tenía 62.8 min, canal5 57-58 min).
+    """
+    db = FakeDB()
+    db.conn.execute(
+        "INSERT INTO videos (channel_id, yt_video_id, duracion_seg, uploaded_at, is_marathon) "
+        "VALUES (3, 'm1', ?, datetime('now'), 1)", (63 * 60,))
+    for i in range(6):
+        db.conn.execute(
+            "INSERT INTO videos (channel_id, yt_video_id, duracion_seg, uploaded_at, is_marathon) "
+            "VALUES (3, ?, ?, datetime('now'), 0)", (f"v{i}", 17 * 60))
+    db.conn.commit()
+    monkeypatch.setattr(
+        "config.config_bridge.get_channel_config",
+        lambda slug, force_reload=False: SimpleNamespace(
+            VIDEO_AVERAGE_DURATION_MIN=17, VIDEO_DURATION_DISCREPANCY_MIN=2
+        ),
+    )
+    out = qm.check_duration_drift(db)
+    assert out[0]["status"] == "ok"
+    assert out[0]["sample"] == 6, "el maratón no debe entrar en la muestra"
+
+
+def test_duration_drift_tolerance_absorbs_jitter(monkeypatch):
+    """18:30 con objetivo 15-19 y tolerancia 60 s NO es deriva."""
+    monkeypatch.setenv("DURATION_DRIFT_TOLERANCE_SEC", "60")
+    db = FakeDB()
+    for i in range(4):
+        db.conn.execute(
+            "INSERT INTO videos (channel_id, yt_video_id, duracion_seg, uploaded_at, is_marathon) "
+            "VALUES (3, ?, ?, datetime('now'), 0)", (f"a{i}", 18 * 60 + 30))
+    for i in range(4):
+        db.conn.execute(
+            "INSERT INTO videos (channel_id, yt_video_id, duracion_seg, uploaded_at, is_marathon) "
+            "VALUES (3, ?, ?, datetime('now'), 0)", (f"b{i}", 17 * 60))
+    db.conn.commit()
+    monkeypatch.setattr(
+        "config.config_bridge.get_channel_config",
+        lambda slug, force_reload=False: SimpleNamespace(
+            VIDEO_AVERAGE_DURATION_MIN=17, VIDEO_DURATION_DISCREPANCY_MIN=2
+        ),
+    )
+    out = qm.check_duration_drift(db)
+    assert out[0]["outside"] == 0
+    assert out[0]["status"] == "ok"

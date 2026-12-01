@@ -1625,6 +1625,25 @@ def render_short_hybrid(
             path=output_path,
         )
 
+    # ── Fail fast: the timeline must also COVER the narration (nov 2026) ──
+    # If the planned visuals are shorter than the TTS track, ffmpeg's
+    # ``-shortest``/xfade chain truncates the voice — the post-render gate then
+    # rejects it ("audio 32.6s < narration 39.9s") after ~10 min of compute.
+    # Rejecting here is the same verdict, ten minutes earlier and with the
+    # scene plan attached.
+    if (
+        audio_duration is not None
+        and float(audio_duration) > 0
+        and _planned_timeline < float(audio_duration) - DEFAULT_SHORT_DURATION_SLACK_SEC
+    ):
+        raise ShortRenderValidationError(
+            f"short render planned timeline {_planned_timeline:.1f}s does not "
+            f"cover narration {float(audio_duration):.1f}s "
+            f"({n_assets} scenes, ranges="
+            f"{[round(float(s.get('duration', 0)), 1) for s in (scene_ranges or [])][:8]})",
+            path=output_path,
+        )
+
     # ── Build inputs: valid assets use their file; None/invalid → solid-bg ──
     inputs: list[str] = []
     filter_parts: list[str] = []

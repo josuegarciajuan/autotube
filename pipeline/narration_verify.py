@@ -90,6 +90,85 @@ def _max_missing_run() -> int:
     return int(os.getenv("NARRATION_ASR_MAX_MISSING_RUN", "6") or 6)
 
 
+def _escalation_model() -> str:
+    """Stronger model used to re-check borderline failures (nov 2026).
+
+    A coverage like 0.928 vs the 0.930 threshold with ZERO missing spans is
+    recognition noise, not an omitted sentence. Re-transcribing with a bigger
+    model before rejecting avoids retrying an audio that was complete.
+    Empty value disables the escalation.
+    """
+    return os.getenv("NARRATION_ASR_ESCALATION_MODEL", "medium") or ""
+
+
+def _escalation_margin() -> float:
+    return float(os.getenv("NARRATION_ASR_ESCALATION_MARGIN", "0.05") or 0.05)
+
+
+def _needs_escalation(report: dict) -> bool:
+    """True only for borderline failures that look like ASR noise.
+
+    Hard failures (a real contiguous omission run or a deep coverage drop) are
+    never re-checked: that would just burn CPU and delay the abort.
+    """
+    if report.get("ok"):
+        return False
+    model = _escalation_model()
+    if not model or model == _model_name():
+        return False
+    coverage = float(report.get("coverage") or 0.0)
+    if coverage < _min_coverage() - _escalation_margin():
+        return False
+    if int(report.get("max_missing_run") or 0) > _max_missing_run():
+        return False
+    return True
+
+
+def _with_escalation(audio_path, expected: Any, report: dict, *,
+                     context: str) -> dict:
+    """Re-transcribe with the stronger model when the failure is borderline."""
+    if not _needs_escalation(report):
+        return report
+    previous = os.environ.get("NARRATION_ASR_MODEL")
+    logger.info(
+        "ASR dudoso%s (cobertura %.3f, sin huecos) — re-verificando con %s",
+        f" [{context}]" if context else "", float(report.get("coverage") or 0),
+        _escalation_model(),
+    )
+    os.environ["NARRATION_ASR_MODEL"] = _escalation_model()
+    reset_model()
+    try:
+        return _build_report(audio_path, expected, context=f"{context} (escalado)")
+    finally:
+        if previous is None:
+            os.environ.pop("NARRATION_ASR_MODEL", None)
+        else:
+            os.environ["NARRATION_ASR_MODEL"] = previous
+        reset_model()
+
+
+def _build_report(audio_path, expected: Any, *, context: str = "") -> dict:
+    exp = expected_words(expected)
+    heard = transcribe_words(audio_path)
+    word_report = compare_words(exp, heard)
+    unit_report = compare_units(expected, heard)
+    ok = bool(word_report.get("ok") and unit_report.get("ok"))
+    reasons = [
+        r for r in (word_report.get("reason"), unit_report.get("reason")) if r
+    ]
+    report = dict(word_report)
+    report.update({
+        "ok": ok,
+        "reason": "; ".join(reasons),
+        "unit_check": unit_report,
+        "context": context,
+        "audio_path": str(audio_path),
+        "expected_words": len(exp),
+        "heard_words": len(heard),
+    })
+    return report
+
+
 def _min_unit_ratio() -> float:
     return float(os.getenv("NARRATION_ASR_MIN_UNIT_RATIO", "0.65") or 0.65)
 
@@ -283,41 +362,89 @@ def _expected_units(expected: Any) -> list[str]:
     return [u for u in units if normalize_words(_spoken_numbers(u))]
 
 
-def _locate_unit_ratio(letters: str, heard_letters: str) -> float:
-    """Best local character coverage of ``letters`` inside the transcript.
+# Maximum number of occurrences of a unit seed that are evaluated. A cap is
+# needed so a repeated 12-char phrase cannot make one long unit quadratic, but
+# it must be high enough to reach the real position: the previous cap of 3
+# missed the correct occurrence on a 74-block script and rejected a correctly
+# narrated block with 47% "coverage" (incident nov 2026, video #3361).
+_MAX_SEED_OCCURRENCES = 40
 
-    Uses short seeds from the unit to locate its likely position, then matches
-    a bounded window.  O(len(heard)) per unit and robust to ASR word splits and
-    to extra transcript content (CTAs, repeated outros).
-    """
-    n = len(letters)
-    if n == 0:
-        return 1.0
-    seeds = []
-    for offset in (n // 2 - 6, 0, n - 12):
-        start = max(0, min(offset, n - 12))
-        if start + 12 <= n:
-            seeds.append(letters[start:start + 12])
-    best = 0.0
+
+def _window_ratio(letters: str, heard_letters: str, pos: int, n: int) -> float:
     pad = max(200, n // 2)
+    win_start = max(0, pos - pad)
+    win_end = min(len(heard_letters), pos + n + pad)
+    matcher = difflib.SequenceMatcher(
+        a=letters, b=heard_letters[win_start:win_end], autojunk=False,
+    )
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return matched / n
+
+
+def _scan_seed_windows(letters: str, heard_letters: str, seeds: list[str],
+                       n: int, start: int) -> tuple[float, int | None]:
+    best = 0.0
+    best_pos: int | None = None
+    seen: set[int] = set()
     for seed in seeds:
         if not seed:
             continue
-        pos = heard_letters.find(seed)
-        tries = 0
-        while pos >= 0 and tries < 3:
-            win_start = max(0, pos - pad)
-            win_end = min(len(heard_letters), pos + n + pad)
-            matcher = difflib.SequenceMatcher(
-                a=letters, b=heard_letters[win_start:win_end], autojunk=False,
-            )
-            matched = sum(block.size for block in matcher.get_matching_blocks())
-            best = max(best, matched / n)
-            if best >= 0.95:
-                return best
-            tries += 1
+        pos = heard_letters.find(seed, start)
+        count = 0
+        while pos >= 0 and count < _MAX_SEED_OCCURRENCES:
+            count += 1
+            if pos not in seen:
+                seen.add(pos)
+                ratio = _window_ratio(letters, heard_letters, pos, n)
+                if ratio > best:
+                    best, best_pos = ratio, pos
+                if best >= 0.95:
+                    return best, best_pos
             pos = heard_letters.find(seed, pos + 1)
-    return best
+    return best, best_pos
+
+
+def _locate_unit(letters: str, heard_letters: str, *,
+                 cursor: int = 0) -> tuple[float, int | None]:
+    """Locate a unit in the transcript and return (coverage_ratio, position).
+
+    Seeds from three offsets of the unit are searched **in transcript order**
+    starting at ``cursor`` (previous unit's end), and *every* occurrence up to
+    ``_MAX_SEED_OCCURRENCES`` is scored — not just the first three. Repeating a
+    short phrase is normal in documentary narration, so the first occurrences
+    are frequently the wrong block; scoring all of them keeps the best window.
+
+    ``cursor`` is only a preference: if the ordered scan cannot reach the
+    threshold the whole transcript is scanned as well, so a unit located later
+    than expected (duplicated phrase, reordered intro) is never rejected for
+    that reason alone. A genuinely omitted unit still scores low because no
+    window contains its characters.
+    """
+    n = len(letters)
+    if n == 0:
+        return 1.0, None
+    seeds: list[str] = []
+    for offset in (n // 2 - 6, 0, n - 12):
+        start = max(0, min(offset, n - 12))
+        if start + 12 <= n:
+            seed = letters[start:start + 12]
+            if seed not in seeds:
+                seeds.append(seed)
+    if cursor > 0:
+        ratio, pos = _scan_seed_windows(letters, heard_letters, seeds, n, cursor)
+        if ratio >= _min_unit_ratio():
+            return ratio, pos
+    else:
+        ratio, pos = 0.0, None
+    full_ratio, full_pos = _scan_seed_windows(letters, heard_letters, seeds, n, 0)
+    if full_ratio >= ratio:
+        return full_ratio, full_pos
+    return ratio, pos
+
+
+def _locate_unit_ratio(letters: str, heard_letters: str) -> float:
+    """Best local character coverage of ``letters`` inside the transcript."""
+    return _locate_unit(letters, heard_letters)[0]
 
 
 def compare_units(expected: Any, heard_words: list[str]) -> dict:
@@ -338,15 +465,23 @@ def compare_units(expected: Any, heard_words: list[str]) -> dict:
                 "reason": "empty transcript"}
     ratios: list[float] = []
     bad: list[dict] = []
+    cursor = 0
     for unit in units:
         uw = normalize_words(_spoken_numbers(unit))
         if len(uw) < 5:  # too short for a reliable ratio
             continue
         letters = "".join(uw)
-        ratio = _locate_unit_ratio(letters, heard_letters)
+        ratio, pos = _locate_unit(letters, heard_letters, cursor=cursor)
         ratios.append(ratio)
+        if pos is not None and ratio >= _min_unit_ratio():
+            # Keep the next unit searching after this one (transcript order).
+            cursor = min(len(heard_letters), pos + len(letters))
         if ratio < _min_unit_ratio():
-            bad.append({"ratio": round(ratio, 3), "text": " ".join(uw)[:160]})
+            bad.append({
+                "ratio": round(ratio, 3),
+                "text": " ".join(uw)[:160],
+                "located_at": pos,
+            })
     ok = not bad
     reason = ""
     if not ok:
@@ -537,6 +672,49 @@ def has_valid_audio_marker(audio_path) -> bool:
     return marker.exists() and marker_is_valid(marker, audio_path)
 
 
+# Sidecars written next to a rendered artifact / its TTS audio.
+MARKER_SIDECAR_SUFFIXES = (".narration_ok.json", ".narration_fail.json")
+
+
+def audio_basenames_for_video(video_basename) -> list[str]:
+    """Audio basenames the pipeline produces for a rendered short.
+
+    Single source of the naming conventions so the upload gate and the media
+    retention sweep cannot drift apart.
+    """
+    name = os.path.basename(str(video_basename or ""))
+    if not name:
+        return []
+    stem = name.rsplit(".", 1)[0]
+    out: list[str] = []
+    if stem.startswith("sched_short_"):
+        out.append("sched_audio_" + stem[len("sched_short_"):] + ".mp3")
+    elif stem.startswith("native_short_"):
+        tail = stem[len("native_short_"):]
+        out.append("native_audio_" + tail + ".mp3")
+        # shorts_native.py uses pipeline_audio_<slug>_<ts>.mp3
+        out.append("pipeline_audio_" + tail + ".mp3")
+    return out
+
+
+def related_media_basenames(video_basename) -> set[str]:
+    """Narration artifacts that must outlive a pending (not uploaded) video.
+
+    Covers the rendered file, its ``.narration_ok.json`` sidecar and — for
+    shorts — the TTS MP3 plus its own marker. The media retention sweep
+    protects exactly this set while the entity has no ``youtube_id``; once
+    uploaded, the sidecars are disposable again.
+    """
+    name = os.path.basename(str(video_basename or ""))
+    if not name:
+        return set()
+    out = {name, *(name + suffix for suffix in MARKER_SIDECAR_SUFFIXES)}
+    for audio in audio_basenames_for_video(name):
+        out.add(audio)
+        out.update(audio + suffix for suffix in MARKER_SIDECAR_SUFFIXES)
+    return out
+
+
 def find_marker_for_video(video_path) -> Path | None:
     """Locate a valid integrity marker for a rendered short/long-form."""
     if not video_path:
@@ -547,20 +725,9 @@ def find_marker_for_video(video_path) -> Path | None:
     # Explicit sidecar written after render.
     candidates.append((video_marker_path(vp), vp))
 
-    name = vp.name
-    audio_name = None
-    if name.startswith("sched_short_"):
-        audio_name = "sched_audio_" + name[len("sched_short_"):].rsplit(".", 1)[0] + ".mp3"
-    elif name.startswith("native_short_"):
-        tail = name[len("native_short_"):].rsplit(".", 1)[0]
-        audio_name = "native_audio_" + tail + ".mp3"
-    if audio_name:
+    for audio_name in audio_basenames_for_video(vp.name):
         audio = vp.with_name(audio_name)
         candidates.append((audio_marker_path(audio), audio))
-        if name.startswith("native_short_"):
-            # shorts_native.py uses pipeline_audio_<slug>_<ts>.mp3
-            alt = vp.with_name("pipeline_audio_" + tail + ".mp3")
-            candidates.append((audio_marker_path(alt), alt))
 
     for marker, source in candidates:
         if marker.exists() and marker_is_valid(marker, source):
@@ -589,24 +756,9 @@ def verify_audio(
     Raises ``NarrationVerificationUnavailable`` only if ASR cannot run; a
     textual mismatch is returned as ``ok=False`` so callers can abort.
     """
-    exp = expected_words(expected)
-    heard = transcribe_words(audio_path)
-    word_report = compare_words(exp, heard)
-    unit_report = compare_units(expected, heard)
-    ok = bool(word_report.get("ok") and unit_report.get("ok"))
-    reasons = [
-        r for r in (word_report.get("reason"), unit_report.get("reason")) if r
-    ]
-    report = dict(word_report)
-    report.update({
-        "ok": ok,
-        "reason": "; ".join(reasons),
-        "unit_check": unit_report,
-        "context": context,
-        "audio_path": str(audio_path),
-        "expected_words": len(exp),
-        "heard_words": len(heard),
-    })
+    report = _build_report(audio_path, expected, context=context)
+    if not report["ok"]:
+        report = _with_escalation(audio_path, expected, report, context=context)
     if report["ok"] and write:
         write_marker(audio_path, report, video_path=video_path)
     elif not report["ok"]:
@@ -625,6 +777,82 @@ def verify_audio(
             except Exception:  # noqa: BLE001
                 pass
     return report
+
+
+def verify_video_audio(
+    video_path,
+    expected: Any,
+    *,
+    context: str = "",
+    write: bool = True,
+) -> dict:
+    """Verify a rendered video by transcribing ITS OWN audio track.
+
+    Used to recover artifacts whose TTS MP3 (and its marker) were lost, e.g.
+    after the retention sweep emptied ``output/videos/shorts`` (nov 2026
+    incident).  What reaches YouTube is the narration already muxed into the
+    MP4, so that track — not the original MP3 — is the thing that must be
+    proven complete.
+
+    On success writes the ``<video>.narration_ok.json`` sidecar with
+    ``recovered_via="video_track"`` so the upload gate accepts the artifact
+    again (and the provenance stays auditable).
+
+    Raises ``NarrationVerificationUnavailable`` if ffmpeg/ASR cannot run.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    if not video_path:
+        raise ValueError("verify_video_audio: video_path required")
+    vp = Path(str(video_path))
+    if not vp.exists():
+        raise FileNotFoundError(str(vp))
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise NarrationVerificationUnavailable("ffmpeg no disponible")
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="nv_track_"))
+    track = tmpdir / (vp.stem + ".track.wav")
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-y", "-i", str(vp),
+             "-vn", "-ac", "1", "-ar", "16000", str(track)],
+            capture_output=True, text=True, timeout=600,
+        )
+        if proc.returncode != 0 or not track.exists():
+            raise NarrationVerificationUnavailable(
+                f"no se pudo extraer la pista de audio: {proc.stderr[-300:]}"
+            )
+
+        report = _build_report(track, expected, context=context)
+        report.update({
+            "video_path": str(vp),
+            "recovered_via": "video_track",
+        })
+        if not report["ok"]:
+            report = _with_escalation(track, expected, report, context=context)
+            report.update({
+                "video_path": str(vp),
+                "recovered_via": "video_track",
+            })
+        if report["ok"] and write:
+            _write_json(video_marker_path(vp), {
+                **report,
+                "source": "video",
+                "video_fingerprint": _fingerprint(vp),
+            })
+        elif not report["ok"]:
+            logger.error(
+                "Narración incompleta (pista del vídeo)%s: %s | faltan: %s",
+                f" [{context}]" if context else "",
+                report.get("reason"),
+                report.get("missing_spans", [])[:3],
+            )
+        return report
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def verify_audio_or_raise(audio_path, expected: Any, *, context: str = "",

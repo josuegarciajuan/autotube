@@ -8,6 +8,8 @@ The fix feeds exactly ONE frame (``-framerate 1 -t 1``) so ``d=frames``
 expands the animation only once.
 """
 
+import pytest
+
 
 class _StopRender(Exception):
     pass
@@ -91,3 +93,35 @@ def test_video_input_still_limits_read_to_scene_duration(tmp_path, monkeypatch):
     cmd = captured["cmd"]
     path_idx = cmd.index(str(clip))
     assert cmd[path_idx - 3:path_idx - 1] == ["-t", "4.000"], cmd[path_idx - 4:path_idx + 1]
+
+
+def test_planned_timeline_shorter_than_narration_fails_before_ffmpeg(
+        tmp_path, monkeypatch):
+    """nov 2026: 32.6 s de vídeo para 39.9 s de voz → abortar antes de renderizar.
+
+    Antes, ffmpeg encadenaba ``-shortest``/xfade, recortaba la voz y el gate
+    post-render lo rechazaba después de ~10 min de cómputo.
+    """
+    from pipeline import shorts_media
+
+    img = tmp_path / "scene.jpg"
+    img.write_bytes(b"not-a-real-jpeg")
+    audio = tmp_path / "voice.mp3"
+    audio.write_bytes(b"not-a-real-mp3")
+
+    calls = []
+    monkeypatch.setattr(shorts_media.subprocess, "run",
+                        lambda cmd, *a, **k: calls.append(cmd))
+
+    with pytest.raises(shorts_media.ShortRenderValidationError) as exc:
+        shorts_media.render_short_hybrid(
+            asset_items=[{"path": str(img), "type": "image"}],
+            audio_path=audio,
+            output_path=tmp_path / "out.mp4",
+            audio_duration=39.9,
+            crossfade_dur=0.0,
+            scene_ranges=[{"duration": 20.0}],
+            max_duration_sec=58.0,
+        )
+    assert "does not cover narration" in str(exc.value)
+    assert calls == [], "no debe invocarse ffmpeg"

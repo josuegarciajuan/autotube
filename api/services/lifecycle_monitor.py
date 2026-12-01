@@ -60,6 +60,10 @@ TASK_TIMEOUTS = {
     "generation_hold_refresh": 25200, # loop duerme 21600s (6h) + refresco
     "rotation_daily": 900,            # materializa la fase del día (loop 300s + replan)
     "render_recovery": 2400,          # reencola renders retenidos por timeline (loop 1800s)
+    # Despacho de subidas: loop propio (nov 2026). Duerme 300s por defecto;
+    # el timeout cubre una pasada con clasificación + refresco de frescura.
+    # Se añade AL FINAL para no desplazar los entity_id existentes.
+    "upload_dispatch": 900,
 }
 
 _TASK_HEARTBEATS_MONOTONIC: dict[str, float] = {}

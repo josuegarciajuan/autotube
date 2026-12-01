@@ -870,6 +870,15 @@ def _restore_tts_checkpoint(tts_cp):
     """
     if not isinstance(tts_cp, dict):
         return None
+    if tts_cp.get("pending_verification"):
+        # El audio existe pero NO está verificado: no es un checkpoint TTS
+        # completo. Devolver None obliga a retroceder a la fase TTS, donde
+        # ``phase_tts_resume`` re-verifica sin volver a sintetizar (nov 2026).
+        logger.info(
+            "TTS pendiente de verificación — se reanuda en la fase TTS "
+            "(sin re-sintetizar): %s", tts_cp.get("audio_path"),
+        )
+        return None
     audio_path = str(tts_cp.get("audio_path") or "")
     if not audio_path or not Path(audio_path).exists():
         if audio_path:
@@ -915,6 +924,10 @@ _TRANSIENT_ERROR_PATTERNS = (
     "dist_repair_exhausted", "local_fallback_deferred",
     "alguna escena no reproducible", "ensamblaje local devolvio vacio",
     "interrupted", "server restarted", "sigterm",
+    # Un rechazo del verificador ASR no invalida el audio: el reintento lo
+    # re-verifica (checkpoint parcial) sin re-sintetizar. Acotado por
+    # MAX_RETRY_ATTEMPTS como el resto.
+    "narración rechazada por verificación asr",
 )
 
 
@@ -1504,6 +1517,9 @@ def run_job(
                     "No se pudo generar el guion (sin contenido disponible; "
                     "fuentes vacías o candidatos rechazados por seguridad)"
                 )
+                _script_reason = getattr(orch, "_script_failure_reason", "") or ""
+                if _script_reason:
+                    error_msg = f"No se pudo generar el guion: {_script_reason}"[:500]
                 logger.error(error_msg)
                 db.update_job(job_id, status="failed", error_msg=error_msg[:500])
                 db.update_video(video_id, status="error", progress_phase="script",
@@ -1583,11 +1599,47 @@ def run_job(
                                 error_message="RAM insuficiente (pre-TTS gate)")
                 return False
 
+            # ── Admisión compartida de RAM (nov 2026) ──
+            # El gate anterior es check-then-act: dos workers podían ver RAM
+            # suficiente y cargar Kokoro/Whisper a la vez; el kernel mataba a
+            # uno (code -9, 5 veces entre el 25 y el 27 de noviembre). Aquí se
+            # RESERVA el presupuesto y el segundo worker espera. Un fallo de
+            # admisión es un fallo de recursos: el mensaje contiene
+            # "ram insuficiente" y el job se reintenta más tarde.
+            from pipeline import resource_admission as _ra
+            _tts_ticket = _ra.acquire("tts", int(_tts_threshold), wait_sec=300)
+            if _tts_ticket is None:
+                logger.error(
+                    "TTS no admitido: otro proceso ocupa el presupuesto de RAM "
+                    "(%d MB). Se reintenta cuando quede libre.",
+                    int(_tts_threshold),
+                )
+                db.update_job(job_id, status="failed",
+                              error_msg="RAM insuficiente (admisión TTS)")
+                db.update_video(video_id, status="error", progress_phase="tts",
+                                error_message="RAM insuficiente (admisión TTS)")
+                return False
+
             db.update_video(video_id, progress=30, progress_phase="tts")
             logger.info("Phase 2/6: Generating TTS audio...")
             log_phase_start(db, entity_type='video', entity_id=video_id, phase='tts', channel_id=channel_id)
 
-            audio_data = orch.phase_tts(script, job_id=job_id)
+            # ── Reanudación barata tras un rechazo ASR (nov 2026) ──
+            # Si el intento anterior sintetizó el audio y solo falló la
+            # verificación, se re-verifica ese MP3 en vez de volver a
+            # sintetizar 20-30 min de voz.
+            _pending_tts = checkpoint.get("tts") if isinstance(checkpoint.get("tts"), dict) else {}
+            _existing_audio = str(_pending_tts.get("audio_path") or "")
+            try:
+                if _pending_tts.get("pending_verification") and _existing_audio and Path(_existing_audio).exists():
+                    _ts = audio_data.get("timestamps") if isinstance(audio_data, dict) else None
+                    audio_data = orch.phase_tts_resume(script, _existing_audio, _ts)
+                else:
+                    audio_data = orch.phase_tts(script, job_id=job_id)
+            finally:
+                # La síntesis y su verificación han terminado (o han fallado):
+                # se libera la reserva para que el siguiente worker entre.
+                _tts_ticket.release()
             if not audio_data:
                 error_msg = "Fallo la generacion de voz (TTS)"
                 # Fase 1: adjuntar el diagnóstico del pool si la delegación falló
@@ -1598,6 +1650,27 @@ def run_job(
                         f"{error_msg} [pool {_tts_diag.get('error_code')}"
                         f" node={_tts_diag.get('node') or '?'}] {_tts_diag.get('detail') or ''}"
                     )[:500]
+                # Distinguir un rechazo del verificador ASR de un fallo real de
+                # síntesis (nov 2026). El audio existe: se guarda el checkpoint
+                # parcial para que el reintento solo re-verifique.
+                _tts_err = getattr(orch, "_last_tts_error", None) or {}
+                if _tts_err.get("reason") == "narration_incomplete":
+                    error_msg = (
+                        "Narración rechazada por verificación ASR: "
+                        f"{_tts_err.get('detail') or ''}"
+                    )[:500]
+                    try:
+                        _save_checkpoint(video_id, "tts", {
+                            "audio_path": _tts_err.get("audio_path", ""),
+                            "timestamps_path": _tts_err.get("timestamps_path", ""),
+                            "pending_verification": True,
+                        }, db)
+                        logger.info(
+                            "TTS: audio conservado para re-verificar sin "
+                            "re-sintetizar (%s)", _tts_err.get("audio_path"),
+                        )
+                    except Exception as _cp_exc:  # noqa: BLE001
+                        logger.warning("No se pudo guardar el audio TTS: %s", _cp_exc)
                 logger.error(error_msg)
                 db.update_job(job_id, status="failed", error_msg=error_msg[:500])
                 db.update_video(video_id, status="error", progress_phase="tts",
@@ -1611,6 +1684,10 @@ def run_job(
                 "audio_path": audio_data.get("audio_path", ""),
                 "timestamps_path": audio_data.get("timestamps_path", ""),
                 "cta_audio_path": audio_data.get("cta_audio_path", ""),
+                # Explícito: este audio SÍ está verificado. Sin este falso se
+                # heredaba el flag del intento fallido y se re-verificaba en
+                # cada reanudación (nov 2026).
+                "pending_verification": False,
             }, db)
             log_phase_end(db, entity_type='video', entity_id=video_id, phase='tts', channel_id=channel_id)
         

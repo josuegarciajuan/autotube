@@ -373,7 +373,13 @@ def _context_is_alive(context) -> bool:
 
 
 def _is_dead_context_error(exc: BaseException) -> bool:
-    """True si la excepción indica que el contexto/navegador murió."""
+    """True si la excepción indica que el contexto/navegador murió.
+
+    Incluye el Playwright detenido/reutilizado ("Event loop is closed") — nov
+    2026: ese error no se clasificaba como contexto muerto, así que
+    ``_reset_context()`` no se ejecutaba y los 3 intentos de
+    ``mark_altered_content`` fallaban con la MISMA sesión ya parada.
+    """
     msg = str(exc).lower()
     return any(s in msg for s in (
         "has been closed",
@@ -382,6 +388,11 @@ def _is_dead_context_error(exc: BaseException) -> bool:
         "browser closed",
         "connection closed",
         "target page, context or browser",
+        "event loop is closed",
+        "playwright is already stopped",
+        "playwright has been stopped",
+        "cannot switch to a different thread",
+        "run-driver",
     ))
 
 
@@ -608,8 +619,13 @@ class YouTubeBrowser:
         # y falla con "Event loop is closed! Is Playwright already stopped?".
         pw = self._playwright
         _cleanup_current_thread_playwright()
-        if pw is not None and not getattr(pw, _PLAYWRIGHT_STOPPED_ATTR, False):
-            _stop_playwright(pw)
+        if (
+            pw is not None
+            and not getattr(pw, _PLAYWRIGHT_STOPPED_ATTR, False)
+            and _stop_playwright(pw) is False
+        ):
+            # No se pudo parar (otro hilo o driver vivo): el reaper lo cobra.
+            logger.debug("Playwright no detenido en reset; queda para el reaper")
         self._playwright = None
         time.sleep(1.5)
 

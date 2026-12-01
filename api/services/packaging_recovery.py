@@ -133,6 +133,7 @@ def recover_packaging_held_videos(
         db = ExtendedDatabase()
 
     from api.services.upload_scheduler import validate_upload_packaging
+    from api.services.publishable_inventory import longform_readiness
     from config.config_bridge import get_channel_config
 
     scanned = recovered = skipped = errors = 0
@@ -187,16 +188,31 @@ def recover_packaging_held_videos(
         # vuelve a ser inventario subible. Sin este guard, packaging_recovery lo
         # devolvía a awaiting_upload (solo validaba título/miniatura) y el gate
         # de subida lo retenía otra vez → bucle y cobertura falsa.
-        if _render_truncated(row):
+        #
+        # nov 2026: el guard ahora usa el mismo criterio que el gate final
+        # (``publishable_inventory``): archivo presente, narración no truncada y
+        # marcador ASR válido. Antes solo miraba la duración, así que un vídeo
+        # sin certificado ASR entraba en el ciclo reencolar→rechazar (439 holds
+        # en 3 días). Un vídeo held por ASR se verifica explícitamente con
+        # scripts/verify_narration_inventory.py --apply, no reencolándolo a ciegas.
+        readiness = longform_readiness(row)
+        if not readiness.get("prepared"):
             skipped += 1
             details.append({
                 "video_id": vid, "slug": slug,
-                "action": "narration_truncated",
+                "action": readiness.get("kind"),
+                "reason": readiness.get("reason"),
             })
-            logger.warning(
-                "packaging recovery: #%s held — render shorter than narration "
-                "(needs re-render/reassembly)", vid,
-            )
+            if _render_truncated(row):
+                logger.warning(
+                    "packaging recovery: #%s held — render shorter than narration "
+                    "(needs re-render/reassembly)", vid,
+                )
+            else:
+                logger.info(
+                    "packaging recovery: #%s no reencolado (%s)",
+                    vid, readiness.get("reason"),
+                )
             continue
 
         video = {

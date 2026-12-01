@@ -1074,6 +1074,114 @@ def _apply_same_channel_gap(db, ch_cfg: dict, channel_id: int,
     return earliest
 
 
+def _hold_unpublishable_candidates(db, rows) -> set[int]:
+    """Remove, before selection, candidates the final gate would always reject.
+
+    nov 2026: the scheduler picked ONE candidate by urgency and then ran the
+    narration/packaging gates on it; a blocked candidate returned ``None`` and
+    the whole pass ended without trying the next, valid video — even though the
+    generation failure had nothing to do with uploads. Classification now
+    happens up front and blocked rows leave ``awaiting_upload`` so they stop
+    occupying queue slots and publication coverage.
+
+    Side effects are intentional and idempotent: narration problems →
+    ``validation_failed`` (+ alert) so ``packaging_recovery``/
+    ``verify_narration_inventory`` can verify them explicitly; a missing file →
+    ``error`` (same as the late gate). Already-uploaded rows only get their
+    status corrected. Returns the ids to exclude from this pass.
+    """
+    from api.services.publishable_inventory import (
+        MISSING_FILE, NARRATION_TRUNCATED, longform_readiness,
+    )
+
+    # Se clasifica TODA la cola, no solo lo que ya venció: si se espera a la
+    # hora de subida, un vídeo sin verificar sigue mostrándose como "pendiente"
+    # durante horas y el operador no ve el estado real. La consulta es propia
+    # para no depender del filtro temporal del despacho.
+    try:
+        with db._connect() as conn:
+            extra = conn.execute(
+                """SELECT v.id, v.channel_id, v.canal, v.video_path, v.audio_path,
+                          v.yt_video_id, v.publish_mode, c.slug AS channel_slug
+                   FROM videos v JOIN channels c ON v.channel_id = c.id
+                   WHERE v.status = 'awaiting_upload'
+                     AND v.video_path IS NOT NULL AND v.video_path != ''
+                   ORDER BY COALESCE(v.target_public_at, v.scheduled_upload_at) ASC
+                   LIMIT 60"""
+            ).fetchall()
+        if extra:
+            rows = list(extra) + list(rows)
+    except Exception as exc:  # noqa: BLE001 — se clasifica lo que haya llegado
+        logger.debug("full-queue classification query skipped: %s", exc)
+
+    blocked: set[int] = set()
+    seen: set[int] = set()
+    for row in rows:
+        try:
+            video_id = int(row["id"])
+            channel_id = int(row["channel_id"] or 0)
+            slug = (row["channel_slug"] if "channel_slug" in row.keys()
+                    else (row["canal"] if "canal" in row.keys() else "?"))
+        except Exception:
+            continue
+        if video_id in seen:
+            continue
+        seen.add(video_id)
+
+        # Ya subido: corregir estado, nunca re-subir.
+        yt_id = str(row["yt_video_id"] or "").strip() if "yt_video_id" in row.keys() else ""
+        if yt_id:
+            logger.warning(
+                "📤 Video #%d (%s): ya subido (yt=%s) — corrigiendo estado, no se re-sube",
+                video_id, slug, yt_id,
+            )
+            pub_mode = str(row["publish_mode"] or "") if "publish_mode" in row.keys() else ""
+            corrected = "uploaded_private" if pub_mode.lower() == "scheduled" else "uploaded"
+            try:
+                db.update_video(video_id, status=corrected, progress=100,
+                                progress_phase="upload")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("status correction failed for #%d: %s", video_id, exc)
+            blocked.add(video_id)
+            continue
+
+        readiness = longform_readiness(dict(row))
+        if readiness.get("prepared"):
+            continue
+
+        kind = readiness.get("kind")
+        blocked.add(video_id)
+        logger.warning(
+            "📤 Video #%d (%s) fuera de la cola: %s", video_id, slug,
+            readiness.get("reason"),
+        )
+        try:
+            if kind == MISSING_FILE:
+                db.update_video(video_id, status="error", progress_phase="upload",
+                                error_message="archivo de vídeo ausente")
+            else:
+                # El motivo queda en error_message: el operador (y el script de
+                # verificación) necesita saber POR QUÉ se retuvo este render.
+                db.update_video(video_id, status="validation_failed",
+                                progress_phase="upload",
+                                error_message=f"retenido: {readiness.get('reason')}")
+            from api.services.lifecycle_monitor import emit_alert
+            emit_alert(
+                db, entity_type="video", entity_id=video_id,
+                channel_id=channel_id,
+                alert_type=("narration_truncated" if kind == NARRATION_TRUNCATED
+                            else "narration_unverified"),
+                severity="critical",
+                title=f"{'Narración truncada' if kind == NARRATION_TRUNCATED else 'Narración sin verificar'} — {slug}",
+                message=f"Retenido fuera de la cola: {readiness.get('reason')}",
+                metadata={"kind": kind, "video_path": row["video_path"],
+                          "audio_path": row["audio_path"]},
+            )
+        except Exception as exc:  # noqa: BLE001 — never break the pass
+            logger.debug("hold unpublishable #%d failed: %s", video_id, exc)
+    return blocked
+
+
 def dispatch_due_uploads(loop=None, db=None) -> dict | None:
     """Check for awaiting_upload videos and dispatch upload jobs.
 
@@ -1172,7 +1280,7 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
     with db._connect() as conn:
         rows = conn.execute(
             """SELECT v.id, v.channel_id, v.canal, v.video_path, v.audio_path,
-                       v.thumbnail_path,
+                       v.thumbnail_path, v.yt_video_id, v.uploaded_at,
                        v.titulo_final, v.thumbnail_text, v.thumbnail_badge_text,
                        v.description, v.tags_json, v.target_public_at,
                        v.scheduled_upload_at, v.publish_mode, c.slug as channel_slug, c.config_json
@@ -1196,6 +1304,19 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
             (MAX_UPLOAD_RETRY_PER_VIDEO,),
         ).fetchall()
 
+    if not rows:
+        return None
+
+    # ── 2b. Clasificación previa: fuera los candidatos que el gate final
+    # rechazará siempre (sin verificación ASR, truncados, archivo ausente o ya
+    # subidos). Antes se seleccionaba uno de ellos y la pasada entera terminaba
+    # sin probar el siguiente vídeo válido (nov 2026).
+    try:
+        _blocked_ids = _hold_unpublishable_candidates(db, rows)
+        if _blocked_ids:
+            rows = [r for r in rows if int(r["id"]) not in _blocked_ids]
+    except Exception as exc:  # noqa: BLE001 — la clasificación nunca bloquea
+        logger.debug("📤 Candidate classification skipped: %s", exc)
     if not rows:
         return None
 
@@ -1356,8 +1477,17 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
             dispatch_due_uploads._last_noop_log = _t.time()
         return None
 
-    # ── Sort: past-due videos first, then by created_at ──
-    eligible.sort(key=lambda v: (not v["past_due"], v["row"].get("created_at", "")))
+    # ── Sort: por publicación objetivo más próxima (lo antes posible) ──
+    # Antes se ordenaba por (not past_due, created_at): ``past_due`` era siempre
+    # False, así que el orden caía a la antigüedad y se perdía la prioridad por
+    # urgencia que ya traía el SELECT (el calentando podía superar 48 h mientras
+    # un vídeo reciente se subía antes).
+    eligible.sort(key=lambda v: str(
+        v["row"].get("target_public_at")
+        or v["row"].get("scheduled_upload_at")
+        or v["row"].get("created_at")
+        or ""
+    ))
 
     # ── 3b. Daily upload limit: skip channels that already hit their quota today ──
     today_uploads = {}  # channel_id → count of uploads today
@@ -1597,7 +1727,8 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
                     slug, video_id, _render_dur, _narration_dur,
                 )
                 db.update_video(video_id, status="validation_failed",
-                                progress_phase="upload")
+                                progress_phase="upload",
+                                error_message="narración truncada: render más corto que el audio")
                 try:
                     from api.services.lifecycle_monitor import emit_alert
                     emit_alert(
@@ -1633,7 +1764,8 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
                 slug, video_id,
             )
             db.update_video(video_id, status="validation_failed",
-                            progress_phase="upload")
+                            progress_phase="upload",
+                            error_message="narración sin verificación ASR válida")
             try:
                 from api.services.lifecycle_monitor import emit_alert
                 emit_alert(
@@ -1693,7 +1825,8 @@ def dispatch_due_uploads(loop=None, db=None) -> dict | None:
             # abajo; un ERROR aquí duplicaba una alerta crítica por vídeo.
             logger.warning("[%s] Video #%d held: unsafe packaging (%s)",
                            slug, video_id, ", ".join(packaging.reasons))
-            db.update_video(video_id, status="validation_failed", progress_phase="upload")
+            db.update_video(video_id, status="validation_failed", progress_phase="upload",
+                            error_message="packaging inválido: " + ", ".join(packaging.reasons))
             from api.services.lifecycle_monitor import emit_alert
             emit_alert(db, entity_type="video", entity_id=video_id,
                        channel_id=channel_id, alert_type="packaging_invalid",

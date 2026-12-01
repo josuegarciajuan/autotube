@@ -35,6 +35,39 @@ from api.services.publish_allocator import (
 
 logger = logging.getLogger("autotube.shorts_scheduler")
 
+# ── Native short registration (nov 2026) ─────────────────────────
+# SQL y parámetros viven juntos y en un solo sitio para que el test pueda
+# comprobar la correspondencia columna↔valor. Antes la sentencia mezclaba un
+# placeholder suelto con el CASE de ``actual_published_at``: la fecha real se
+# guardaba NULL en subidas inmediatas (y ``has_subscribe_cta`` recibía un
+# timestamp), lo que falseaba la confirmación de publicación diaria.
+_NATIVE_SHORT_INSERT_SQL = """INSERT INTO shorts
+   (channel_id, type, title, hook_title, hook_text, topic, duration,
+    status, file_path, youtube_id, youtube_url, published_at,
+    publish_at, yt_visibility, yt_checked_at, yt_checked_source,
+    actual_published_at, has_subscribe_cta,
+    longform_linked, longform_linked_at)
+   VALUES (?, 'native', ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           datetime('now'), ?, ?, datetime('now','localtime'), 'upload',
+           CASE WHEN ? IS NULL THEN datetime('now') ELSE NULL END,
+           ?, 1, datetime('now','localtime'))"""
+
+
+def _native_short_insert_params(*, channel_id, title, hook_text, topic,
+                                duration_sec, status, video_path, yt_id,
+                                url, sched_iso, has_subscribe_cta):
+    """Bindings for ``_NATIVE_SHORT_INSERT_SQL`` (orden 1:1 con las columnas)."""
+    return (
+        channel_id, title, (title or "")[:60], hook_text, topic,
+        duration_sec,
+        status, str(video_path), yt_id, url or "",
+        sched_iso,                       # publish_at
+        'scheduled' if sched_iso else 'public',   # yt_visibility
+        sched_iso,                       # CASE → actual_published_at
+        int(bool(has_subscribe_cta)),    # has_subscribe_cta
+    )
+
+
 # Clip shorts are globally disabled during anti-spam remediation. This is a
 # code-level gate, so stale rows or per-channel config cannot re-enable them.
 CLIP_SHORTS_ENABLED = False
@@ -5062,7 +5095,8 @@ def _defer_slot_pacing_reason(slot_id: int, channel_id: int) -> str:
     el slot NO debe cancelarse: la válvula de goteo lo reintentará cuando el
     bloqueo expire. Devuelve "" si no hay bloqueo de pacing (fallo real).
 
-    Orden de precedencia: spam-block > cap duro diario > cap global > cuota.
+    Orden de precedencia: spam-block > cap duro diario > cap global > cuota >
+    espaciado del mismo canal.
     """
     try:
         from database.db_extended import ExtendedDatabase
@@ -5073,6 +5107,27 @@ def _defer_slot_pacing_reason(slot_id: int, channel_id: int) -> str:
             return "tope duro diario de shorts alcanzado"
         if _global_shorts_daily_cap_reached(_db_e):
             return "tope global diario de shorts alcanzado"
+        # Espaciado del mismo canal: un bloqueo de minutos NO es un fallo del
+        # short. Antes solo se consultaban caps/cuota, así que tras 2 intentos
+        # se CANCELABA el slot aunque faltaran 249 s para poder subir (incident
+        # nov 2026, canal4). El render ya está hecho: se difiere y se reintenta.
+        try:
+            short_type = "native"
+            try:
+                with _db_e._connect() as _conn:
+                    _row = _conn.execute(
+                        "SELECT short_type FROM shorts_planned_slots WHERE id = ?",
+                        (slot_id,),
+                    ).fetchone()
+                if _row and _row["short_type"]:
+                    short_type = str(_row["short_type"])
+            except Exception:
+                pass
+            _sp_ok, _sp_wait = _channel_short_spacing_ok(channel_id, short_type, _db_e)
+            if not _sp_ok:
+                return f"espaciado mismo-canal ({_sp_wait}s)"
+        except Exception:
+            pass
         # Cuota del proyecto del canal (0 cuota, devuelve False sin excepción)
         try:
             slug = ""
@@ -6201,23 +6256,14 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
     canonical_status = 'scheduled' if sched_iso else 'published'
     conn = sqlite3.connect(str(DATABASE_PATH), timeout=30)
     cursor = conn.execute(
-        """INSERT INTO shorts
-           (channel_id, type, title, hook_title, hook_text, topic, duration,
-            status, file_path, youtube_id, youtube_url, published_at,
-            publish_at, yt_visibility, yt_checked_at, yt_checked_source,
-            actual_published_at, has_subscribe_cta,
-            longform_linked, longform_linked_at)
-           VALUES (?, 'native', ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                   datetime('now'), ?, ?, datetime('now','localtime'), 'upload',
-                    ?, CASE WHEN ? IS NULL THEN datetime('now') ELSE NULL END,
-                   1, datetime('now','localtime'))""",
-        (channel_id, title, title[:60], hook_text, topic,
-         render_meta["duration_sec"],
-         canonical_status, str(video_path), yt_id, result.get("url", ""),
-         sched_iso,
-          'scheduled' if sched_iso else 'public',
-          sched_iso,
-         int(has_subscribe_cta)),
+        _NATIVE_SHORT_INSERT_SQL,
+        _native_short_insert_params(
+            channel_id=channel_id, title=title, hook_text=hook_text,
+            topic=topic, duration_sec=render_meta["duration_sec"],
+            status=canonical_status, video_path=video_path, yt_id=yt_id,
+            url=result.get("url", ""), sched_iso=sched_iso,
+            has_subscribe_cta=has_subscribe_cta,
+        ),
     )
     short_id = cursor.lastrowid
     conn.commit()

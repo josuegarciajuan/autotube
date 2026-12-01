@@ -58,10 +58,17 @@ UPLOADED_VIDEO_STATUSES = {
 UPLOADED_SHORT_STATUSES = {"published", "scheduled"}
 
 # Extensions / suffixes that are preserved during the orphan sweep (main SEO
-# subtitles + chapter timestamps). Entity purge handles CTA-derived files
-# explicitly.
+# subtitles + chapter timestamps + narration integrity markers). Entity purge
+# handles CTA-derived files explicitly.
+#
+# The narration markers (~500-byte JSON proofs) are handled by
+# ``_is_orphan_narration_marker`` plus the sidecar protection in
+# ``build_reference_index``: alive markers of pending artifacts are protected by
+# reference, markers whose media is gone are reclaimed.
 PRESERVED_SUFFIXES = ("_subtitles.srt", "_timestamps.json")
 PRESERVED_EXTENSIONS = (".srt",)
+
+NARRATION_MARKER_SUFFIXES = (".narration_ok.json", ".narration_fail.json")
 
 # Orphan sweep categories → (root path, recursive). ``videos_root`` only
 # scans immediate files because its subdirectories are separate categories.
@@ -202,6 +209,16 @@ def _abs_path(path_value) -> Optional[Path]:
     return PROJECT_ROOT / posix
 
 
+def _is_orphan_narration_marker(path: Path) -> bool:
+    """A narration marker whose companion media file no longer exists."""
+    name = path.name.lower()
+    for suffix in NARRATION_MARKER_SUFFIXES:
+        if name.endswith(suffix):
+            companion = path.with_name(path.name[: -len(suffix)])
+            return not companion.exists()
+    return False
+
+
 def _is_preserved_path(path: Path) -> bool:
     """Files that must never be swept (thumbnails + main SEO subtitles)."""
     if "output/thumbnails" in path.as_posix():
@@ -289,6 +306,25 @@ def _iter_reference_rows(db) -> Iterable[tuple[str, bool, str, int]]:
                 yield bn, uploaded, "short", row["id"]
 
 
+def _related_media_basenames(basename: str) -> set[str]:
+    """Narration artifacts belonging to ``basename`` (markers + shorts audio).
+
+    Local import to keep ``pipeline.narration_verify`` (which pulls whisper at
+    call time, not import time) out of this module's import graph.
+    """
+    try:
+        from pipeline.narration_verify import related_media_basenames
+    except Exception:  # noqa: BLE001 — retention must keep working without ASR
+        logger.warning("media_retention: narration_verify unavailable", exc_info=True)
+        return set()
+    try:
+        return related_media_basenames(basename)
+    except Exception:  # noqa: BLE001
+        logger.warning("media_retention: could not derive sidecars for %s",
+                       basename, exc_info=True)
+        return set()
+
+
 def build_reference_index(db) -> dict:
     """Build the basename reference sets used by every purge decision.
 
@@ -311,6 +347,10 @@ def build_reference_index(db) -> dict:
             uploaded_refs.add(bn)
         else:
             protected_refs.add(bn)
+            if kind in ("video", "short"):
+                # The narration marker sidecar and the shorts' TTS audio are not
+                # columns of the DB, so protect them by naming convention.
+                protected_refs.update(_related_media_basenames(bn))
             entries = protected_rows.setdefault(bn, [])
             entry = {"kind": kind, "id": rid}
             if entry not in entries:
@@ -1350,6 +1390,8 @@ def _reclaim_reason(path: Path, protected: set[str], locked: set[str],
     """Return None if the file can be reclaimed, else the preservation reason."""
     if path.name in locked:
         return "locked"
+    if _is_orphan_narration_marker(path):
+        return None
     if _is_preserved_path(path):
         return "preserved_artifact"
     if path.name in protected:
