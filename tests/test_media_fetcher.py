@@ -214,6 +214,11 @@ class TestSceneRangesSync:
             target_video_pct=0,  # no video slots → all image
             min_video_pct=0,
             video_fallback_queries=[],
+            # Isolation: this unit test must never reach local_sd/stable_horde
+            # or Pollo. AI tiers are disabled AND guarded below.
+            ai_image_primary=False,
+            ai_image_fallback=False,
+            ai_max_per_video=0,
         )
         fetcher = MediaFetcher(config=cfg)
         # Real value (6s max image scene) — un MagicMock flotaría a ~1-2.5
@@ -235,10 +240,21 @@ class TestSceneRangesSync:
 
         fetcher._fetch_asset_exhaustive = MagicMock(side_effect=mock_fetch_exhaustive)
 
-        results = fetcher.fetch_for_script(
-            bloques=[{"texto": "test", "tipo": "desarrollo"}] * 2,
-            scene_ranges=scenes,
-        )
+        def _forbidden_generation(*args, **kwargs):
+            raise AssertionError(
+                "test_media_tipo_synced_after_fetch must not invoke AI image "
+                "generation (local_sd/stable_horde/Pollo); mock the stock tier"
+            )
+
+        with patch.object(
+            fetcher, "_try_ai_image_chain", side_effect=_forbidden_generation
+        ), patch.object(
+            fetcher, "_try_pollo_scene", side_effect=_forbidden_generation
+        ):
+            results = fetcher.fetch_for_script(
+                bloques=[{"texto": "test", "tipo": "desarrollo"}] * 2,
+                scene_ranges=scenes,
+            )
 
         # After fetch, scene_ranges should be synced
         assert scenes[0]["media_tipo"] == "image", (
@@ -1381,6 +1397,5 @@ class TestVideoCoverageFase4b:
             pct = f._report_video_time_target(scenes, results)
         assert pct == 100.0
         assert not any("not met" in r.message for r in caplog.records)
-
 
 

@@ -79,7 +79,8 @@ class PipelineOrchestrator:
     def __init__(self, canal: str, db_path: str = None, db_video_id: Optional[int] = None,
                  progress_callback: Optional[callable] = None,
                  source_mode: str = "original", viral_candidate_id: Optional[int] = None,
-                 is_marathon: bool = False, marathon_config: dict = None):
+                 is_marathon: bool = False, marathon_config: dict = None,
+                 visual_snapshot: object = None):
         self.canal = canal
         self.db_video_id = db_video_id  # Si != None, modo API: update en vez de insert
         self._progress_cb = progress_callback  # (percent, phase, message) → None
@@ -87,6 +88,11 @@ class PipelineOrchestrator:
         self.viral_candidate_id = viral_candidate_id  # raw_content.id for viral mode
         self.is_marathon = is_marathon  # flag for marathon ~1h video mode
         self.marathon_config = marathon_config or {}  # {duration_target, num_sections, narrative_format, ...}
+
+        # P01.2: immutable visual configuration snapshot for this generation.
+        # None (default) keeps the exact legacy media path. It is resolved by
+        # the job runner, never mutated here, and never used by shorts.
+        self._visual_snapshot = visual_snapshot
 
         # Phase timing tracking
         self._timing: dict = {"phases": {}}
@@ -2119,6 +2125,157 @@ class PipelineOrchestrator:
         """
         return None
 
+    def _compute_scene_ranges_for_media(
+        self,
+        bloques: list[dict],
+        timestamps: list[dict],
+        audio_data: Optional[dict] = None,
+    ) -> list[dict]:
+        """Return the enforceable visual timeline for the media phase.
+
+        P02.2: when the persisted P01.2 visual snapshot is enabled, the
+        semantic fragmenter is the authority.  Its fragments are converted to
+        the existing scene-range contract without splitting/merging them.
+        Any semantic failure falls back to the legacy
+        ``VideoEditor._compute_block_ranges`` timeline; a disabled/absent
+        snapshot never invokes the new path.
+        """
+        _voice_dur = None
+        try:
+            _ap = (audio_data or {}).get("audio_path")
+            if _ap:
+                _voice_dur = self.video_editor._get_voice_duration(Path(_ap))
+        except Exception:  # noqa: BLE001
+            _voice_dur = None
+
+        if self._visual_snapshot is not None and timestamps and bloques:
+            from pipeline.longform_visual.segmentation import SemanticDurationFloorError
+
+            try:
+                from pipeline.longform_visual.integration import (
+                    resolve_scene_tolerance,
+                    try_build_semantic_scene_ranges,
+                )
+
+                tolerance = resolve_scene_tolerance(self.config, self._visual_snapshot)
+                semantic_ranges = try_build_semantic_scene_ranges(
+                    bloques,
+                    timestamps,
+                    audio_duration=_voice_dur,
+                    config=self.config,
+                    snapshot=self._visual_snapshot,
+                    tolerance=tolerance,
+                )
+                if semantic_ranges:
+                    # P03.1: attach one visual query per semantic subscene.
+                    # The P01.2 snapshot is the opt-in flag for the whole
+                    # long-form visual path; with it disabled this helper is
+                    # never reached and the legacy block query is untouched.
+                    self._maybe_enrich_fragment_queries(semantic_ranges, bloques)
+                    logger.info(
+                        "[%s] P02.2 semantic scene ranges: %d fragments "
+                        "(snapshot=%s)",
+                        self.canal,
+                        len(semantic_ranges),
+                        getattr(self._visual_snapshot, "snapshot_id", "-"),
+                    )
+                    return semantic_ranges
+            except SemanticDurationFloorError:
+                # AGR-015: a semantic scene below 2 s cannot be produced without
+                # fusing blocks or inventing time.  Never fall back to legacy
+                # here: that would silently use the legacy merge path.
+                logger.error(
+                    "[%s] P02.3 semantic duration floor violation — aborting "
+                    "semantic planning instead of delegating to legacy",
+                    self.canal,
+                )
+                raise
+            except Exception as exc:  # noqa: BLE001 - fail-open to legacy
+                logger.warning(
+                    "[%s] P02.2 semantic scene planning failed "
+                    "(fail-open to legacy timeline): %s",
+                    self.canal,
+                    exc,
+                )
+
+        return self.video_editor._compute_block_ranges(
+            bloques, timestamps, audio_duration=_voice_dur,
+        )
+
+    def _maybe_enrich_fragment_queries(
+        self,
+        scene_ranges: list[dict],
+        bloques: list[dict],
+    ) -> None:
+        """P03.1 — attach ``fragment_query`` to each semantic subscene.
+
+        This is deliberately fail-open and side-effect free for media
+        selection: it only writes ``fragment_query`` /
+        ``fragment_query_source`` on the already-built scenes and reuses the
+        existing script-generator LLM failover client.  ``search_query_en`` is
+        left untouched; P03.2 consumes only the valid ``llm`` query in
+        ``MediaFetcher._build_query_pool`` and keeps the legacy pool
+        byte-equivalent for fallbacks or when the flag is OFF.
+        """
+        if not scene_ranges or not bloques:
+            return
+
+        # Do not instantiate the script generator from a partially-built
+        # orchestrator (unit tests / legacy callers).  By the media phase the
+        # real pipeline has already generated the script, so it is present.
+        script_gen = getattr(self, "_script_gen", None)
+        if script_gen is None:
+            return
+
+        try:
+            from pipeline.longform_visual.fragment_queries import (
+                FragmentQueryStats,
+                build_fragment_queries,
+            )
+
+            stats = FragmentQueryStats(enabled=True)
+
+            def _llm_call(**kwargs):
+                return script_gen._call_with_failover(
+                    phase="fragment_queries",
+                    thinking=False,
+                    **kwargs,
+                )
+
+            queries = build_fragment_queries(
+                scene_ranges,
+                narrative_context=bloques,
+                theme_context=getattr(self, "_theme_context", None),
+                llm_call=_llm_call,
+                enabled=True,
+                stats=stats,
+            )
+        except Exception as exc:  # noqa: BLE001 - never break media planning
+            logger.warning(
+                "[%s] P03.1 fragment query enrichment failed (fail-open, "
+                "legacy queries remain authoritative): %s",
+                self.canal, exc,
+            )
+            return
+
+        by_fragment = {query.fragment_id: query for query in queries}
+        for scene in scene_ranges:
+            fragment_id = str(scene.get("fragment_id") or "")
+            query = by_fragment.get(fragment_id)
+            if query is None:
+                continue
+            scene["fragment_query"] = query.query
+            scene["fragment_query_source"] = query.source
+
+        self._last_fragment_query_stats = stats.to_dict()
+        logger.info(
+            "[%s] P03.1 fragment queries attached to %d/%d scenes (%s)",
+            self.canal,
+            len(by_fragment),
+            len(scene_ranges),
+            stats.to_dict(),
+        )
+
     def phase_media(self, script: dict, audio_data: Optional[dict] = None, job_id: int = None) -> Optional[list[dict]]:
         """Fetch media (video/image) for each enforceable scene range.
 
@@ -2131,6 +2288,7 @@ class PipelineOrchestrator:
 
         try:
             import json
+            from pipeline.longform_visual.segmentation import SemanticDurationFloorError
 
             # Get bloques from script
             bloques_raw = script.get("bloques") or script.get("bloques_json")
@@ -2149,18 +2307,13 @@ class PipelineOrchestrator:
             timestamps = audio_data.get("timestamps") if audio_data else None
             if timestamps and bloques:
                 try:
-                    _voice_dur = None
-                    try:
-                        _ap = (audio_data or {}).get("audio_path")
-                        if _ap:
-                            _voice_dur = self.video_editor._get_voice_duration(Path(_ap))
-                    except Exception:  # noqa: BLE001
-                        _voice_dur = None
-                    scene_ranges = self.video_editor._compute_block_ranges(
-                        bloques, timestamps, audio_duration=_voice_dur,
+                    scene_ranges = self._compute_scene_ranges_for_media(
+                        bloques, timestamps, audio_data,
                     )
                     logger.info("[%s] Computed %d scene ranges from TTS timestamps "
                                 "(each subscene gets its own media)", self.canal, len(scene_ranges))
+                except SemanticDurationFloorError:
+                    raise
                 except Exception as e:
                     logger.warning("[%s] Could not compute scene ranges: %s", self.canal, e)
 
@@ -2194,6 +2347,7 @@ class PipelineOrchestrator:
                 bloques=bloques,
                 scene_ranges=scene_ranges,
                 progress_cb=_media_progress,
+                visual_snapshot=self._visual_snapshot,
             )
             self._last_media_assets = media_assets
 

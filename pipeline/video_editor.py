@@ -3120,8 +3120,7 @@ class VideoEditor:
             if not text:
                 continue
 
-            start = br.get("start", 0)
-            dur = br.get("duration", 5.0)
+            start, dur = self._onscreen_overlay_span(br)
             if dur <= 0:
                 continue
 
@@ -3163,6 +3162,36 @@ class VideoEditor:
                 )
 
         return clips
+
+    @staticmethod
+    def _onscreen_overlay_span(block_range: dict) -> tuple[float, float]:
+        """Return ``(start, duration)`` for one onscreen-text overlay.
+
+        Legacy ranges use the scene's own ``start``/``duration``.  P02.2
+        semantic ranges can additionally carry ``overlay_start``/``overlay_end``
+        so a single parent overlay keeps its original span while the parent is
+        split into several child scenes (no duplicated overlay clips).
+        """
+
+        raw_start = block_range.get("overlay_start", block_range.get("start", 0.0))
+        try:
+            start = float(raw_start or 0.0)
+        except (TypeError, ValueError):
+            start = 0.0
+
+        raw_end = block_range.get("overlay_end")
+        if raw_end is None:
+            try:
+                duration = float(block_range.get("duration", 5.0) or 0.0)
+            except (TypeError, ValueError):
+                duration = 0.0
+            end = start + max(0.0, duration)
+        else:
+            try:
+                end = float(raw_end)
+            except (TypeError, ValueError):
+                end = start
+        return start, max(0.0, end - start)
 
     def _make_text_clip(
         self,

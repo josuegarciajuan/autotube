@@ -21,7 +21,10 @@ class TestPhaseGenerateScript:
         return {
             "id": script_id,
             "guion": "palabra " * word_count,
-            "titulo_options": ["Título test"],
+            # On-niche for canal2's strict niche guard (the production config
+            # has NICHE_GUARD_STRICT=True).  The test targets the length gate,
+            # not the niche policy.
+            "titulo_options": ["Sincronicidades reales documentadas"],
             "escenas": [],
             "duracion_estimada": word_count / 165.0,
         }
@@ -68,7 +71,15 @@ class TestPhaseGenerateScript:
         db = MockDB()
         orch = self._setup_orchestrator(
             db,
-            content_items=[{"id": 1, "title": "Test", "text": "source", "score": 100}],
+            # canal2 has NICHE_GUARD_STRICT=True: the fixture must provide an
+            # on-niche source, otherwise the strict guard correctly defers it.
+            content_items=[{
+                "id": 1,
+                "title": "Sincronicidades reales",
+                "text": "Coincidencias imposibles documentadas y casualidades "
+                        "que cambiaron la historia.",
+                "score": 100,
+            }],
             script_results=[self._make_mock_script_result(4000)],
         )
         result = orch.phase_generate_script()

@@ -35,6 +35,10 @@ from pipeline.visual_coherence import VisualCoherenceEngine
 
 logger = logging.getLogger(__name__)
 
+# P03.2 — sentinel to distinguish "no P01.2 snapshot attribute" (unit/legacy
+# callers built with ``object.__new__``) from an explicit ``None`` (flag OFF).
+_VISUAL_SNAPSHOT_UNSET = object()
+
 # ── Pollinations circuit breaker (oct 2026) ───────────────────────────────
 # The free Pollinations endpoint is frequently walled with HTTP 402 (Payment
 # Required). Retrying it for every AI scene floods logs/alerts and wastes the
@@ -171,6 +175,19 @@ class MediaFetcher:
         self._p04_current_target_dur: float = 5.0
         if self._p04_enabled:
             logger.info("P04 source router ENABLED (opt-in; MEDIA_SELECTOR unchanged)")
+
+        # ── P04.1: joint video evaluation (opt-in, long-form only) ──
+        # Resolved per generation in fetch_for_script, once the P01.2
+        # snapshot is known.  ``None``/disabled keeps the legacy video path.
+        self._joint_video_config = None
+        self._last_joint_video_result = None
+
+        # ── P01.2: long-form visual boundary (explicit opt-in, OFF default) ──
+        # The snapshot is supplied by the long-form orchestrator/worker. When
+        # absent or disabled, fetch_for_script keeps the exact legacy path.
+        self._visual_snapshot = None
+        self._visual_contracts: list = []
+        self._visual_contract_errors: list[str] = []
         logger.info(
             "Media selector mode=%s shadow=%s threshold=%.2f",
             self._semantic_config.mode,
@@ -1049,13 +1066,19 @@ class MediaFetcher:
         Returns:
             Asset info dict: {path, type, duration, source}.
         """
-        block_query = block.get("search_query_en", "")
         media_tipo = block.get("media_tipo", "imagen")
         target_dur = target_duration or block.get("media_duracion", 5)
         block_tipo = block.get("tipo", "desarrollo")
 
         # Build query: scene topic + video-level full theme context (v8), fitting Pixabay's 100-char limit
         ctx = theme_context or self._theme_context
+        # P03.2: long-form subscenes may carry a per-fragment LLM query.  It is
+        # preferred only under the opt-in flag and when valid; otherwise the
+        # legacy block query is used unchanged.
+        block_query = (
+            self._preferred_fragment_query(block, ctx)
+            or block.get("search_query_en", "")
+        )
         query = self._build_search_query(
             query=block_query,
             theme_keywords=ctx.theme_keywords_en if ctx else None,
@@ -1117,6 +1140,7 @@ class MediaFetcher:
         theme_context=None,
         scene_ranges: list[dict] | None = None,
         progress_cb: callable = None,
+        visual_snapshot=None,
     ) -> list[dict]:
         """Fetch media for every scene in a script.
 
@@ -1131,6 +1155,9 @@ class MediaFetcher:
             theme_context: Optional ThemeContext for enriched queries.
             scene_ranges: List of enforceable scene range dicts (post merge/split)
                           from ``video_editor._compute_block_ranges``.
+            visual_snapshot: Optional P01.2 ``VisualSnapshot``. Only an enabled
+                             snapshot attaches the typed scene contract; media
+                             selection and tier order are never changed.
 
         Returns:
             List of asset info dicts (same order as scene_ranges).
@@ -1206,6 +1233,96 @@ class MediaFetcher:
         except Exception as exc:  # fail-open: legacy behaviour must survive
             logger.warning("P01 SceneSpec attachment failed (fail-open): %s", exc)
             self._scene_specs = []
+
+        # ── P01.2: long-form visual contract (opt-in, selection untouched) ──
+        # This block only builds/validates metadata. It never chooses a
+        # provider, changes a tier, calls an LLM or generates an image.
+        self._visual_snapshot = (
+            visual_snapshot
+            if getattr(visual_snapshot, "enabled", False)
+            else None
+        )
+        # ── P04.1: resolve the isolated joint-video route for THIS generation ──
+        # Activation requires BOTH the P01.2 long-form snapshot and the
+        # explicit P04_VIDEO_JOINT_EVAL opt-in (plus optional job scope).
+        # Everything else keeps the legacy first-success-wins video chain.
+        self._joint_video_config = None
+        self._last_joint_video_result = None
+        try:
+            from pipeline.longform_visual.video_joint_evaluation import (
+                resolve_joint_video_config,
+            )
+
+            joint_config = resolve_joint_video_config(
+                longform_enabled=self._visual_snapshot is not None,
+                budget=self._semantic_config.budget,
+                media_strategy=self._media_strategy,
+                min_relevance_score=self._semantic_config.min_relevance_score,
+            )
+            self._joint_video_config = joint_config
+            if joint_config.enabled:
+                logger.info(
+                    "P04.1 joint video evaluation ENABLED (long-form, job=%s; "
+                    "legacy/shorts unchanged)",
+                    joint_config.job_id or "-",
+                )
+        except Exception as exc:  # fail-open to the unchanged legacy path
+            self._joint_video_config = None
+            logger.warning(
+                "P04.1 joint video config unavailable (legacy path kept): %s", exc,
+            )
+        self._visual_contracts = []
+        self._visual_contract_errors = []
+        if self._visual_snapshot is not None:
+            try:
+                from pipeline.longform_visual import (
+                    VisualContractError,
+                    VisualSceneContract,
+                    build_visual_contract,
+                )
+
+                raw_tolerance = dict(self._visual_snapshot.visual_fields).get(
+                    "SCENE_SYNC_TOLERANCE_SEC", 0.15
+                )
+                tolerance = float(raw_tolerance if raw_tolerance is not None else 0.15)
+                # P02.2 semantic scenes already carry the richer P02.1 contract
+                # (sentence count, exception reasons, WordBoundary indexes).
+                # Rebuilding it from the flat P01.2 fields would silently drop
+                # that metadata, so preserve the semantic payload verbatim and
+                # only build contracts for legacy ranges.
+                contracts = []
+                seen_request_ids: set[str] = set()
+                for index, scene in enumerate(scenes):
+                    payload = scene.get("visual_contract")
+                    if scene.get("semantic_fragment") and isinstance(payload, dict):
+                        contract = VisualSceneContract.from_dict(
+                            payload, tolerance=tolerance,
+                        )
+                    else:
+                        contract = build_visual_contract(
+                            scene, index=index, tolerance=tolerance,
+                        )
+                    if contract.media_request_id in seen_request_ids:
+                        raise VisualContractError(
+                            f"duplicate media_request_id {contract.media_request_id!r}"
+                        )
+                    seen_request_ids.add(contract.media_request_id)
+                    contracts.append(contract)
+                for scene, contract in zip(scenes, contracts):
+                    scene["visual_contract"] = contract.to_dict()
+                self._visual_contracts = contracts
+                logger.info(
+                    "P01.2 visual contract attached to %d scenes (snapshot=%s, "
+                    "selection unchanged)",
+                    len(contracts), self._visual_snapshot.snapshot_id,
+                )
+            except Exception as exc:  # fail-open: legacy selection continues
+                self._visual_contracts = []
+                self._visual_contract_errors.append(str(exc))
+                logger.warning(
+                    "P01.2 visual contract build failed (fail-open, selection "
+                    "unchanged): %s", exc,
+                )
 
         # ── Phase 2: Classify scenes (video_priority vs stock_image vs ai_image) ──
         video_scenes, stock_image_scenes, scene_types = self._classify_scenes(scenes)
@@ -1742,7 +1859,10 @@ class MediaFetcher:
         own [start, end] range, therefore subsequent timestamps are unchanged.
         """
         from pipeline.scene_planner import ScenePlanner
+        from pipeline.longform_visual.integration import is_semantic_scene
+
         planner = ScenePlanner(self._config)
+        semantic_image_max = planner.limits("image")[1]
 
         expanded_scenes: list[dict] = []
         expanded_assets: list[dict] = []
@@ -1758,6 +1878,25 @@ class MediaFetcher:
             if actual_type != "image":
                 expanded_scenes.append(scene)
                 expanded_assets.append(asset)
+                continue
+
+            # P02.2: a semantic fragment is an indivisible narrative/visual
+            # identity.  A video→image fallback may change the resource type,
+            # but it must NOT create extra scenes/requests for sub-intervals:
+            # the fragment keeps its timeline, id, text and context.  The
+            # existing soft-exception flag records an overlong image instead
+            # of silently resplitting the narration.
+            if is_semantic_scene(scene):
+                scene = dict(scene)
+                # The integration already set soft_exception from the
+                # snapshot-authoritative limits.  Only provide a fallback when
+                # a caller built the semantic scene manually without it.
+                if "soft_exception" not in scene and duration > semantic_image_max + 1e-9:
+                    scene["soft_exception"] = True
+                self._sync_asset_motion_duration(asset, duration)
+                expanded_scenes.append(scene)
+                expanded_assets.append(asset)
+                video_identity_tokens.update(self._asset_identity_tokens(asset))
                 continue
 
             # Decide how many image scenes this narration region should become,
@@ -2665,11 +2804,276 @@ class MediaFetcher:
 
         Uses the same `_fetch_asset_exhaustive` with video priority,
         but also captures resolution metadata for quality scoring.
+
+        P04.1: when the isolated joint-video route is explicitly enabled for
+        THIS long-form job, it replaces only this stock-video tier.  Images,
+        AI, Pollo and shorts keep their untouched paths, and with the flag off
+        this method is byte-equivalent to the legacy call below.
         """
+        if self._joint_video_route_active():
+            return self._try_joint_video_route(scene, query_pool, target_dur, ctx)
         return self._fetch_asset_exhaustive(
             scene, query_pool, want_video=True,
             target_dur=target_dur, ctx=ctx, force_images=False,
         )
+
+    # ── P04.1: isolated joint video evaluation (long-form opt-in) ──
+
+    def _joint_video_route_active(self) -> bool:
+        """True only for an explicitly enabled long-form job."""
+
+        config = getattr(self, "_joint_video_config", None)
+        if config is None or not getattr(config, "enabled", False):
+            return False
+        snapshot = getattr(self, "_visual_snapshot", None)
+        return bool(getattr(snapshot, "enabled", False))
+
+    def _joint_video_provider_map(self) -> dict:
+        """Return the configured video providers, dynamically resolved."""
+
+        mapping: dict = {}
+        for provider in self.video_providers or []:
+            name = getattr(provider, "name", "")
+            if name:
+                mapping[str(name)] = provider
+        return mapping
+
+    @staticmethod
+    def _joint_video_candidate_dict(asset, provider_name: str) -> dict:
+        """Convert a provider ``VideoAsset`` into the legacy candidate shape.
+
+        Mirrors ``_search_video_provider_page`` so normalisation receives the
+        same metadata fields the legacy/semantic paths use.  No extra request
+        is made and no complete video is downloaded here.
+
+        Declared ``resolution`` is carried as ``width``/``height`` so the
+        existing declared-size filter can veto low-resolution candidates
+        *before* they become eligible, without downloading the clip.
+        """
+
+        resolution = getattr(asset, "resolution", None) or ()
+        width = resolution[0] if len(resolution) >= 2 else None
+        height = resolution[1] if len(resolution) >= 2 else None
+        return {
+            "id": "",
+            "_asset_obj": asset,
+            "url": getattr(asset, "url", ""),
+            "type": "video",
+            "duration": getattr(asset, "duration", None),
+            "width": width,
+            "height": height,
+            "source": provider_name,
+            "provider": provider_name,
+            "title": getattr(asset, "title", ""),
+            "tags": getattr(asset, "tags", []) or [],
+            "page_url": getattr(asset, "page_url", ""),
+            "thumbnail_url": getattr(asset, "thumbnail_url", "") or "",
+            "preview_url": getattr(asset, "preview_url", "") or "",
+            "preview_type": getattr(asset, "preview_type", "") or "",
+            "preview_width": getattr(asset, "preview_width", None),
+            "preview_height": getattr(asset, "preview_height", None),
+            "preview_duration": getattr(asset, "preview_duration", None),
+            "visual_source": getattr(asset, "visual_source", "") or "",
+            "preview_status": getattr(asset, "preview_status", "") or "",
+        }
+
+    def _try_joint_video_route(
+        self,
+        scene: dict,
+        query_pool: list[str],
+        target_dur: float,
+        ctx,
+    ) -> dict | None:
+        """Run the isolated P04.1 video step for one long-form scene.
+
+        The route returns ``None`` for every non-selected outcome (no eligible
+        candidate, partial search, pending mandatory search, download failure).
+        It deliberately does NOT call the legacy first-success-wins video
+        search afterwards: that would bypass the joint comparison the flag
+        exists to enforce.  The caller continues with the next approved tier
+        (image/AI) only when no authoritative video was selected.
+        """
+
+        from pipeline.longform_visual.video_joint_evaluation import (
+            ProviderPage,
+            ProviderUnavailableError,
+            evaluate_video_candidates,
+        )
+
+        config = self._joint_video_config
+        mapping = self._joint_video_provider_map()
+        provider_names = list(mapping.keys())
+        unavailable = {
+            name for name in provider_names
+            if (
+                name in getattr(self, "_vp_disabled", set())
+                or getattr(mapping[name], "available", True) is False
+            )
+        }
+
+        min_dur = max(float(target_dur or 5.0) * 0.8, 1.0)
+        max_dur = float(target_dur or 5.0) * 4.0
+
+        def _search_page(provider: str, query: str, page: int, per_page: int):
+            provider_obj = mapping.get(provider)
+            if provider_obj is None:
+                raise ProviderUnavailableError("provider_not_configured")
+            if provider in unavailable:
+                raise ProviderUnavailableError("provider_disabled_or_unavailable")
+            try:
+                page_result = provider_obj.search_page(
+                    query, min_dur, max_dur, page=page, per_page=per_page,
+                )
+            except Exception:
+                raise
+            if page_result is None:
+                return ProviderPage([], 0, per_page)
+            assets = list(getattr(page_result, "assets", []) or [])
+            return ProviderPage(
+                candidates=[
+                    self._joint_video_candidate_dict(asset, provider)
+                    for asset in assets
+                ],
+                total_available=int(getattr(page_result, "total_available", 0) or 0),
+                per_page=int(getattr(page_result, "per_page", per_page) or per_page),
+            )
+
+        scene_context = self._enrich_with_intent(
+            self._scene_context(scene, scene.get("scene_idx", 0)), scene
+        )
+        self._last_scene_context = scene_context
+
+        def _filter_reason(candidate):
+            raw = dict(getattr(candidate, "raw_candidate", None) or {})
+            if not raw:
+                raw = {
+                    "id": candidate.provider_asset_id,
+                    "url": candidate.asset_url,
+                    "download_url": candidate.download_url,
+                    "page_url": candidate.page_url,
+                    "source": candidate.provider,
+                    "provider": candidate.provider,
+                    "type": "video",
+                }
+            try:
+                if self._is_asset_duplicate(raw):
+                    return "duplicate_asset_in_generation_or_history"
+            except Exception:
+                pass
+            try:
+                if self._is_anachronistic_for_scene(raw, ctx, scene_context):
+                    return "anachronism"
+            except Exception:
+                pass
+            return ""
+
+        def _download(candidate):
+            provider_obj = mapping.get(candidate.provider)
+            if provider_obj is None:
+                return None
+            raw = dict(getattr(candidate, "raw_candidate", None) or {})
+            if not raw:
+                raw = {
+                    "id": candidate.provider_asset_id,
+                    "url": candidate.asset_url,
+                    "download_url": candidate.download_url,
+                    "page_url": candidate.page_url,
+                    "source": candidate.provider,
+                    "provider": candidate.provider,
+                    "type": "video",
+                }
+            asset = self._download_candidate(provider_obj, raw)
+            if not asset or not asset.get("path"):
+                return None
+            if not self._visual_candidate_ok(
+                asset, scene, float(target_dur or 5.0),
+            ):
+                return None
+            try:
+                if self._is_asset_duplicate(raw):
+                    return None
+            except Exception:
+                pass
+            self._record_asset_used(raw)
+            self._record_asset_for_history(asset)
+            asset.update({
+                "provider": candidate.provider,
+                "provider_asset_id": candidate.provider_asset_id,
+                "page_url": candidate.page_url,
+                "thumbnail_url": candidate.thumbnail_url,
+                "preview_url": candidate.preview_url,
+                "query": candidate.query,
+            })
+            return asset
+
+        def _validate(asset, candidate) -> bool:
+            if asset.get("type") != "video":
+                return False
+            duration = asset.get("duration")
+            if duration is None:
+                duration = candidate.duration
+            if duration is not None:
+                try:
+                    value = float(duration)
+                except (TypeError, ValueError):
+                    value = 0.0
+                if value > 0 and (value < min_dur or value > max_dur):
+                    return False
+            return True
+
+        spec = self._scene_spec_for(scene, scene_idx=scene.get("scene_idx", 0))
+        scene["joint_video_route"] = "p04.1"
+        try:
+            result = evaluate_video_candidates(
+                scene_spec=spec,
+                queries=query_pool,
+                providers=provider_names,
+                config=config,
+                search_page=_search_page,
+                unavailable_providers=unavailable,
+                filter_reason=_filter_reason,
+                download=_download,
+                validate=_validate,
+            )
+        except Exception as exc:  # fail-closed to the next approved tier
+            logger.warning("P04.1 joint video evaluation failed: %s", exc)
+            scene["joint_video_status"] = "search_failed_recovery_required"
+            self._last_joint_video_result = None
+            return None
+
+        self._last_joint_video_result = result
+        scene["joint_video_status"] = result.outcome
+        scene["joint_video_search_complete"] = bool(result.search_complete)
+        scene["joint_video_providers_queried"] = list(result.providers_queried)
+        scene["joint_video_pending_providers"] = list(result.pending_providers)
+        scene["joint_video_partial_reasons"] = list(result.partial_reasons)
+        scene["joint_video_candidates"] = int(result.candidates_evaluated)
+        scene["joint_video_eligible"] = int(result.candidates_eligible)
+        if result.selected_score is not None:
+            scene["joint_video_selected_score"] = round(
+                float(result.selected_score), 6,
+            )
+        if result.best_candidate is not None:
+            scene["joint_video_best_provider"] = result.best_candidate.provider
+        logger.info(
+            "P04.1 scene %s video step: outcome=%s complete=%s "
+            "queried=%s candidates=%d eligible=%d",
+            scene.get("scene_idx", "-"), result.outcome,
+            result.search_complete, ",".join(result.providers_queried) or "-",
+            result.candidates_evaluated, result.candidates_eligible,
+        )
+        if result.outcome != "video_eligible_selected" or not result.selected:
+            return None
+        asset = dict(result.selected)
+        asset["selector"] = "p04.1_joint_video"
+        asset["joint_video_outcome"] = result.outcome
+        asset["joint_video_score"] = result.selected_score
+        asset["joint_video_candidate"] = (
+            result.selected_candidate.to_dict()
+            if result.selected_candidate is not None else None
+        )
+        return asset
+
 
     def _score_video_quality(
         self,
@@ -3572,6 +3976,13 @@ class MediaFetcher:
           - the era anchor is appended to EVERY non-timeless variant;
           - deduplicated, every variant fits the provider ``max_len``.
 
+        P03.2/P03.3: a valid P03.1 ``fragment_query`` (source ``llm``) is
+        prepended when the long-form visual flag is enabled.  P03.3 selects
+        deterministically among several declared candidates.  The rest of the
+        legacy ladder is kept as fallback and the final list is
+        exact-deduplicated.  Without an override the returned list is
+        byte-equivalent to legacy.
+
         Returns deduplicated list of non-empty queries.
         """
         from pipeline.cinematic_staging import (
@@ -3704,7 +4115,118 @@ class MediaFetcher:
         for fb in fallbacks:
             add("symbolic", fb)
 
-        return build_fallback_ladder(tiers, max_len=100)
+        legacy_pool = build_fallback_ladder(tiers, max_len=100)
+
+        # ── P03.2: per-fragment query priority (long-form opt-in only) ──
+        # The fragment query is produced by P03.1 only while the P01.2
+        # long-form visual snapshot is enabled.  When it is absent, invalid,
+        # from a P03.1 fallback, or the flag is OFF, the legacy pool is
+        # returned byte-for-byte unchanged.
+        fragment_query = self._preferred_fragment_query(scene, ctx)
+        if not fragment_query:
+            return legacy_pool
+
+        combined = self._dedupe_exact_queries(
+            [fragment_query, *legacy_pool], max_len=100,
+        )
+        if not combined:
+            return legacy_pool
+        logger.debug(
+            "P03.2 fragment query prioritized for scene %s: %r",
+            scene.get("fragment_id", "-"), fragment_query,
+        )
+        return combined
+
+    def _fragment_query_opt_in_active(self) -> bool:
+        """True only when the P01.2 long-form visual snapshot is enabled.
+
+        Real ``MediaFetcher`` instances always carry ``_visual_snapshot``
+        (``None`` by default).  Unit/legacy callers built with
+        ``object.__new__`` may not have the attribute; in that case a scene
+        carrying P03.1 output is treated as explicitly scoped.
+        """
+
+        snapshot = getattr(self, "_visual_snapshot", _VISUAL_SNAPSHOT_UNSET)
+        if snapshot is _VISUAL_SNAPSHOT_UNSET:
+            return True
+        return bool(getattr(snapshot, "enabled", False))
+
+    @staticmethod
+    def _normalise_query_text(query: object) -> str:
+        """P03.2 minimal normalisation: strip + collapse internal whitespace.
+
+        Deliberately no case folding, punctuation removal, fuzzy matching or
+        semantic comparison.  Used only for stable exact deduplication.
+        """
+
+        return re.sub(r"\s+", " ", str(query or "")).strip()
+
+    @classmethod
+    def _dedupe_exact_queries(
+        cls,
+        queries,
+        max_len: int = 100,
+    ) -> list[str]:
+        """Deduplicate variants exactly, preserving the first appearance.
+
+        Normalisation is limited to ``strip`` + internal-space collapse.  The
+        provider length cap is applied with the existing ``_sanitize_for_pixabay``
+        helper (complete-word truncation).
+        """
+
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in queries or []:
+            normalised = cls._normalise_query_text(raw)
+            if not normalised:
+                continue
+            normalised = cls._sanitize_for_pixabay(normalised, max_len=max_len)
+            if not normalised or normalised in seen:
+                continue
+            seen.add(normalised)
+            ordered.append(normalised)
+        return ordered
+
+    def _preferred_fragment_query(self, scene: dict, ctx) -> str:
+        """Return a valid P03.1/P03.3 fragment query or ``""``.
+
+        P03.3 adds deterministic selection among several candidates while
+        preserving P03.2 exactly for a single ``fragment_query``:
+
+        * the P01.2 long-form flag must be enabled;
+        * only ``fragment_query_source == "llm"`` candidates are eligible
+          (missing source remains accepted for P03.2 compatibility);
+        * every candidate passes the P03.1 validator;
+        * the first valid candidate in discovery order wins.
+
+        P03.1 fallbacks (``inherited`` / ``deterministic``) and invalid queries
+        return ``""`` so ``_build_query_pool`` keeps the exact legacy output.
+        """
+
+        if not isinstance(scene, dict):
+            return ""
+        if not self._fragment_query_opt_in_active():
+            return ""
+
+        try:
+            from pipeline.longform_visual.fragment_queries import (
+                select_fragment_query,
+            )
+
+            selected = select_fragment_query(
+                scene, ctx, enabled=True, max_chars=100,
+            )
+        except Exception:  # noqa: BLE001 - fail-open to legacy pool
+            return ""
+        if selected is None:
+            if self._normalise_query_text(scene.get("fragment_query")):
+                logger.debug(
+                    "P03.2/P03.3 ignoring fragment query for scene %s — "
+                    "legacy pool kept",
+                    scene.get("fragment_id", "-"),
+                )
+            return ""
+        return self._normalise_query_text(selected.query)
 
     # ── Relevance & anachronism filtering (v9) ─────────────────
 
