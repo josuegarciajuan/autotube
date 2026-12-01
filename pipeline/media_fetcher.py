@@ -176,6 +176,12 @@ class MediaFetcher:
         if self._p04_enabled:
             logger.info("P04 source router ENABLED (opt-in; MEDIA_SELECTOR unchanged)")
 
+        # ── P04.1: joint video evaluation (opt-in, long-form only) ──
+        # Resolved per generation in fetch_for_script, once the P01.2
+        # snapshot is known.  ``None``/disabled keeps the legacy video path.
+        self._joint_video_config = None
+        self._last_joint_video_result = None
+
         # ── P01.2: long-form visual boundary (explicit opt-in, OFF default) ──
         # The snapshot is supplied by the long-form orchestrator/worker. When
         # absent or disabled, fetch_for_script keeps the exact legacy path.
@@ -1236,6 +1242,35 @@ class MediaFetcher:
             if getattr(visual_snapshot, "enabled", False)
             else None
         )
+        # ── P04.1: resolve the isolated joint-video route for THIS generation ──
+        # Activation requires BOTH the P01.2 long-form snapshot and the
+        # explicit P04_VIDEO_JOINT_EVAL opt-in (plus optional job scope).
+        # Everything else keeps the legacy first-success-wins video chain.
+        self._joint_video_config = None
+        self._last_joint_video_result = None
+        try:
+            from pipeline.longform_visual.video_joint_evaluation import (
+                resolve_joint_video_config,
+            )
+
+            joint_config = resolve_joint_video_config(
+                longform_enabled=self._visual_snapshot is not None,
+                budget=self._semantic_config.budget,
+                media_strategy=self._media_strategy,
+                min_relevance_score=self._semantic_config.min_relevance_score,
+            )
+            self._joint_video_config = joint_config
+            if joint_config.enabled:
+                logger.info(
+                    "P04.1 joint video evaluation ENABLED (long-form, job=%s; "
+                    "legacy/shorts unchanged)",
+                    joint_config.job_id or "-",
+                )
+        except Exception as exc:  # fail-open to the unchanged legacy path
+            self._joint_video_config = None
+            logger.warning(
+                "P04.1 joint video config unavailable (legacy path kept): %s", exc,
+            )
         self._visual_contracts = []
         self._visual_contract_errors = []
         if self._visual_snapshot is not None:
@@ -2769,11 +2804,276 @@ class MediaFetcher:
 
         Uses the same `_fetch_asset_exhaustive` with video priority,
         but also captures resolution metadata for quality scoring.
+
+        P04.1: when the isolated joint-video route is explicitly enabled for
+        THIS long-form job, it replaces only this stock-video tier.  Images,
+        AI, Pollo and shorts keep their untouched paths, and with the flag off
+        this method is byte-equivalent to the legacy call below.
         """
+        if self._joint_video_route_active():
+            return self._try_joint_video_route(scene, query_pool, target_dur, ctx)
         return self._fetch_asset_exhaustive(
             scene, query_pool, want_video=True,
             target_dur=target_dur, ctx=ctx, force_images=False,
         )
+
+    # ── P04.1: isolated joint video evaluation (long-form opt-in) ──
+
+    def _joint_video_route_active(self) -> bool:
+        """True only for an explicitly enabled long-form job."""
+
+        config = getattr(self, "_joint_video_config", None)
+        if config is None or not getattr(config, "enabled", False):
+            return False
+        snapshot = getattr(self, "_visual_snapshot", None)
+        return bool(getattr(snapshot, "enabled", False))
+
+    def _joint_video_provider_map(self) -> dict:
+        """Return the configured video providers, dynamically resolved."""
+
+        mapping: dict = {}
+        for provider in self.video_providers or []:
+            name = getattr(provider, "name", "")
+            if name:
+                mapping[str(name)] = provider
+        return mapping
+
+    @staticmethod
+    def _joint_video_candidate_dict(asset, provider_name: str) -> dict:
+        """Convert a provider ``VideoAsset`` into the legacy candidate shape.
+
+        Mirrors ``_search_video_provider_page`` so normalisation receives the
+        same metadata fields the legacy/semantic paths use.  No extra request
+        is made and no complete video is downloaded here.
+
+        Declared ``resolution`` is carried as ``width``/``height`` so the
+        existing declared-size filter can veto low-resolution candidates
+        *before* they become eligible, without downloading the clip.
+        """
+
+        resolution = getattr(asset, "resolution", None) or ()
+        width = resolution[0] if len(resolution) >= 2 else None
+        height = resolution[1] if len(resolution) >= 2 else None
+        return {
+            "id": "",
+            "_asset_obj": asset,
+            "url": getattr(asset, "url", ""),
+            "type": "video",
+            "duration": getattr(asset, "duration", None),
+            "width": width,
+            "height": height,
+            "source": provider_name,
+            "provider": provider_name,
+            "title": getattr(asset, "title", ""),
+            "tags": getattr(asset, "tags", []) or [],
+            "page_url": getattr(asset, "page_url", ""),
+            "thumbnail_url": getattr(asset, "thumbnail_url", "") or "",
+            "preview_url": getattr(asset, "preview_url", "") or "",
+            "preview_type": getattr(asset, "preview_type", "") or "",
+            "preview_width": getattr(asset, "preview_width", None),
+            "preview_height": getattr(asset, "preview_height", None),
+            "preview_duration": getattr(asset, "preview_duration", None),
+            "visual_source": getattr(asset, "visual_source", "") or "",
+            "preview_status": getattr(asset, "preview_status", "") or "",
+        }
+
+    def _try_joint_video_route(
+        self,
+        scene: dict,
+        query_pool: list[str],
+        target_dur: float,
+        ctx,
+    ) -> dict | None:
+        """Run the isolated P04.1 video step for one long-form scene.
+
+        The route returns ``None`` for every non-selected outcome (no eligible
+        candidate, partial search, pending mandatory search, download failure).
+        It deliberately does NOT call the legacy first-success-wins video
+        search afterwards: that would bypass the joint comparison the flag
+        exists to enforce.  The caller continues with the next approved tier
+        (image/AI) only when no authoritative video was selected.
+        """
+
+        from pipeline.longform_visual.video_joint_evaluation import (
+            ProviderPage,
+            ProviderUnavailableError,
+            evaluate_video_candidates,
+        )
+
+        config = self._joint_video_config
+        mapping = self._joint_video_provider_map()
+        provider_names = list(mapping.keys())
+        unavailable = {
+            name for name in provider_names
+            if (
+                name in getattr(self, "_vp_disabled", set())
+                or getattr(mapping[name], "available", True) is False
+            )
+        }
+
+        min_dur = max(float(target_dur or 5.0) * 0.8, 1.0)
+        max_dur = float(target_dur or 5.0) * 4.0
+
+        def _search_page(provider: str, query: str, page: int, per_page: int):
+            provider_obj = mapping.get(provider)
+            if provider_obj is None:
+                raise ProviderUnavailableError("provider_not_configured")
+            if provider in unavailable:
+                raise ProviderUnavailableError("provider_disabled_or_unavailable")
+            try:
+                page_result = provider_obj.search_page(
+                    query, min_dur, max_dur, page=page, per_page=per_page,
+                )
+            except Exception:
+                raise
+            if page_result is None:
+                return ProviderPage([], 0, per_page)
+            assets = list(getattr(page_result, "assets", []) or [])
+            return ProviderPage(
+                candidates=[
+                    self._joint_video_candidate_dict(asset, provider)
+                    for asset in assets
+                ],
+                total_available=int(getattr(page_result, "total_available", 0) or 0),
+                per_page=int(getattr(page_result, "per_page", per_page) or per_page),
+            )
+
+        scene_context = self._enrich_with_intent(
+            self._scene_context(scene, scene.get("scene_idx", 0)), scene
+        )
+        self._last_scene_context = scene_context
+
+        def _filter_reason(candidate):
+            raw = dict(getattr(candidate, "raw_candidate", None) or {})
+            if not raw:
+                raw = {
+                    "id": candidate.provider_asset_id,
+                    "url": candidate.asset_url,
+                    "download_url": candidate.download_url,
+                    "page_url": candidate.page_url,
+                    "source": candidate.provider,
+                    "provider": candidate.provider,
+                    "type": "video",
+                }
+            try:
+                if self._is_asset_duplicate(raw):
+                    return "duplicate_asset_in_generation_or_history"
+            except Exception:
+                pass
+            try:
+                if self._is_anachronistic_for_scene(raw, ctx, scene_context):
+                    return "anachronism"
+            except Exception:
+                pass
+            return ""
+
+        def _download(candidate):
+            provider_obj = mapping.get(candidate.provider)
+            if provider_obj is None:
+                return None
+            raw = dict(getattr(candidate, "raw_candidate", None) or {})
+            if not raw:
+                raw = {
+                    "id": candidate.provider_asset_id,
+                    "url": candidate.asset_url,
+                    "download_url": candidate.download_url,
+                    "page_url": candidate.page_url,
+                    "source": candidate.provider,
+                    "provider": candidate.provider,
+                    "type": "video",
+                }
+            asset = self._download_candidate(provider_obj, raw)
+            if not asset or not asset.get("path"):
+                return None
+            if not self._visual_candidate_ok(
+                asset, scene, float(target_dur or 5.0),
+            ):
+                return None
+            try:
+                if self._is_asset_duplicate(raw):
+                    return None
+            except Exception:
+                pass
+            self._record_asset_used(raw)
+            self._record_asset_for_history(asset)
+            asset.update({
+                "provider": candidate.provider,
+                "provider_asset_id": candidate.provider_asset_id,
+                "page_url": candidate.page_url,
+                "thumbnail_url": candidate.thumbnail_url,
+                "preview_url": candidate.preview_url,
+                "query": candidate.query,
+            })
+            return asset
+
+        def _validate(asset, candidate) -> bool:
+            if asset.get("type") != "video":
+                return False
+            duration = asset.get("duration")
+            if duration is None:
+                duration = candidate.duration
+            if duration is not None:
+                try:
+                    value = float(duration)
+                except (TypeError, ValueError):
+                    value = 0.0
+                if value > 0 and (value < min_dur or value > max_dur):
+                    return False
+            return True
+
+        spec = self._scene_spec_for(scene, scene_idx=scene.get("scene_idx", 0))
+        scene["joint_video_route"] = "p04.1"
+        try:
+            result = evaluate_video_candidates(
+                scene_spec=spec,
+                queries=query_pool,
+                providers=provider_names,
+                config=config,
+                search_page=_search_page,
+                unavailable_providers=unavailable,
+                filter_reason=_filter_reason,
+                download=_download,
+                validate=_validate,
+            )
+        except Exception as exc:  # fail-closed to the next approved tier
+            logger.warning("P04.1 joint video evaluation failed: %s", exc)
+            scene["joint_video_status"] = "search_failed_recovery_required"
+            self._last_joint_video_result = None
+            return None
+
+        self._last_joint_video_result = result
+        scene["joint_video_status"] = result.outcome
+        scene["joint_video_search_complete"] = bool(result.search_complete)
+        scene["joint_video_providers_queried"] = list(result.providers_queried)
+        scene["joint_video_pending_providers"] = list(result.pending_providers)
+        scene["joint_video_partial_reasons"] = list(result.partial_reasons)
+        scene["joint_video_candidates"] = int(result.candidates_evaluated)
+        scene["joint_video_eligible"] = int(result.candidates_eligible)
+        if result.selected_score is not None:
+            scene["joint_video_selected_score"] = round(
+                float(result.selected_score), 6,
+            )
+        if result.best_candidate is not None:
+            scene["joint_video_best_provider"] = result.best_candidate.provider
+        logger.info(
+            "P04.1 scene %s video step: outcome=%s complete=%s "
+            "queried=%s candidates=%d eligible=%d",
+            scene.get("scene_idx", "-"), result.outcome,
+            result.search_complete, ",".join(result.providers_queried) or "-",
+            result.candidates_evaluated, result.candidates_eligible,
+        )
+        if result.outcome != "video_eligible_selected" or not result.selected:
+            return None
+        asset = dict(result.selected)
+        asset["selector"] = "p04.1_joint_video"
+        asset["joint_video_outcome"] = result.outcome
+        asset["joint_video_score"] = result.selected_score
+        asset["joint_video_candidate"] = (
+            result.selected_candidate.to_dict()
+            if result.selected_candidate is not None else None
+        )
+        return asset
+
 
     def _score_video_quality(
         self,
