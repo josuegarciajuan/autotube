@@ -151,7 +151,35 @@ def classify_performance(stats: dict, cfg) -> dict:
 
 
 def fetch_external_video_state(video: dict) -> dict:
-    """Read a video's public state with yt-dlp; no YouTube Data API calls."""
+    """Read a video's public state with yt-dlp; no YouTube Data API calls.
+
+    Si el vídeo pertenece a un canal gestionado, la consulta sale por su gateway
+    (fail-closed: nunca por la IP del servidor principal).
+    """
+    slug = str(video.get("canal") or "")
+    try:
+        from api.services.egress_delegation import egress_client_for
+
+        client = egress_client_for(slug) if slug else None
+        if client is not None:
+            res = client.ytdlp("classify", {"yt_id": video.get("yt_video_id")})
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error", "classify vía gateway falló"))
+            vis = (res.get("result") or {}).get("visibility") or "unknown"
+            return {
+                "available": vis in ("public", "scheduled", "private"),
+                "visibility": vis,
+                "title": "",
+                "via_gateway": True,
+            }
+    except Exception as exc:  # noqa: BLE001
+        if slug:
+            from api.services.egress_policy import requires_gateway
+
+            if requires_gateway(slug):
+                raise
+        logger.debug("editorial_reviews: gateway classify no disponible: %s", exc)
+
     try:
         from yt_dlp import YoutubeDL
         with YoutubeDL({"quiet": True, "skip_download": True, "no_warnings": True}) as ydl:

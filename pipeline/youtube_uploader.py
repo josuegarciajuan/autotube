@@ -203,6 +203,17 @@ class YouTubeUploader:
         """
         return self.channel_slug or self.account_name or "unknown"
 
+    def _policy_slug(self) -> str:
+        """Slug para la política de egress (sin confundir la cuenta Google).
+
+        ``YouTubeUploader("canal5")`` pasa el slug como ``account_name``; un
+        caller puede pasar una etiqueta de cuenta. La política solo bloquea si
+        el identificador es un canal nuestro que exige gateway.
+        """
+        if self.channel_slug:
+            return self.channel_slug
+        return self.account_name if self.account_name != "default" else ""
+
     @property
     def _client_secret_path(self) -> Path:
         """Get the client secret file path for this channel.
@@ -653,6 +664,12 @@ class YouTubeUploader:
         Serialised per-account via a threading.Lock to prevent two
         threads from racing on the same pickle file.
         """
+        # Choke point de origen (default-deny): un canal gestionado no toca las
+        # credenciales ni la Data API desde el servidor principal.
+        from api.services.egress_delegation import assert_local_yt_allowed
+
+        assert_local_yt_allowed(self._policy_slug(), "youtube API auth")
+
         lock = self._get_token_lock()
         with lock:
             self._credentials = None
@@ -940,6 +957,9 @@ class YouTubeUploader:
 
     def _get_service(self) -> Any:
         """Build authenticated YouTube API service (with optional proxy)."""
+        from api.services.egress_delegation import assert_local_yt_allowed
+
+        assert_local_yt_allowed(self._policy_slug(), "youtube API service")
         if self._service is None:
             if self._credentials is None or not self._credentials.valid:
                 if not self.authenticate():

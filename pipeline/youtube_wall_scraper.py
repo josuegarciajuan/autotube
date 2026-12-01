@@ -17,6 +17,7 @@ Feed URL:  https://www.youtube.com/feeds/videos.xml?channel_id=UCxxx
 from __future__ import annotations
 
 import logging
+import os
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Dict, Optional
@@ -55,13 +56,17 @@ def _parse_published_utc(raw: Optional[str]) -> Optional[str]:
 
 
 def fetch_channel_public_video_ids(
-    channel_id: str, timeout: int = 30, raise_on_http_error: bool = False
+    channel_id: str, timeout: int = 30, raise_on_http_error: bool = False,
+    slug: str = "",
 ) -> Dict[str, str]:
     """Fetch the channel's recent public uploads from its RSS feed.
 
     Args:
         channel_id: YouTube channel ID (UCxxx). Must be non-empty.
         timeout: HTTP timeout in seconds.
+        slug: canal al que pertenece el feed. Si es gestionado, la petición sale
+            por su gateway (``pipeline/yt_egress_http.py``), nunca por la IP del
+            servidor.
 
     Returns:
         Mapping of {yt_video_id: published_iso_utc} for the public uploads
@@ -78,24 +83,13 @@ def fetch_channel_public_video_ids(
 
     url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     try:
-        resp = requests.get(
-            url,
-            timeout=timeout,
-            headers={"User-Agent": _USER_AGENT, "Accept-Language": "es-ES,es;q=0.9"},
-        )
-        if resp.status_code != 200:
-            logger.warning(
-                "wall_scraper: RSS HTTP %d for channel %s",
-                resp.status_code, channel_id,
-            )
-            if raise_on_http_error:
-                raise FeedUnavailable(
-                    f"RSS HTTP {resp.status_code} for channel {channel_id}"
-                )
-            return {}
-    except FeedUnavailable:
-        raise
-    except Exception as exc:
+        from pipeline.yt_egress_http import fetch_text
+
+        slug = slug or os.getenv("AUTOTUBE_CHANNEL_SLUG", "")
+        text = fetch_text(slug or None, url, timeout=timeout)
+        resp = None
+        content = text.encode("utf-8") if isinstance(text, str) else b""
+    except Exception as exc:  # noqa: BLE001
         logger.warning(
             "wall_scraper: RSS fetch error for channel %s: %s",
             channel_id, str(exc)[:200],
@@ -107,7 +101,7 @@ def fetch_channel_public_video_ids(
         return {}
 
     try:
-        root = ET.fromstring(resp.content)
+        root = ET.fromstring(content)
     except ET.ParseError as exc:
         logger.warning(
             "wall_scraper: RSS XML parse error for channel %s: %s",

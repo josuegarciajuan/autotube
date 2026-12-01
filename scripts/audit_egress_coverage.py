@@ -39,6 +39,7 @@ ALLOWED_PREFIXES = (
     "specs/",
     "api/services/egress_",
     "api/services/youtube_gateway.py",
+    "pipeline/yt_egress_http.py",
 )
 
 # Archivos legacy con rutas locales revisadas. Para un canal gestionado deben

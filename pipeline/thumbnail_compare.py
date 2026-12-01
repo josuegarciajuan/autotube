@@ -45,19 +45,22 @@ def _to_grid(image) -> Optional[list[int]]:
         return None
 
 
-def fetch_served_thumbnail(video_id: str, timeout: int = 20):
+def fetch_served_thumbnail(video_id: str, timeout: int = 20, slug: str = ""):
     """Download the maxres thumbnail YouTube serves for ``video_id``.
 
     Returns a PIL Image or ``None`` if it cannot be fetched (404/private/network).
+    Si el vídeo pertenece a un canal gestionado, la descarga sale por su gateway
+    (nunca por la IP del servidor).
     """
     from PIL import Image  # noqa: F401 (ensures hard dependency is explicit)
 
     url = f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
     try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": _UA, "Cache-Control": "no-cache"},
-        )
-        data = urllib.request.urlopen(req, timeout=timeout).read()
+        from pipeline.yt_egress_http import fetch_bytes
+
+        data = fetch_bytes(slug or None, url, timeout=timeout)
+        if not data:
+            return None
         return Image.open(io.BytesIO(data))
     except Exception as exc:  # noqa: BLE001
         logger.debug("thumbnail_compare: fetch failed for %s: %s", video_id, exc)
@@ -70,6 +73,7 @@ def thumbnails_match(
     threshold: float = DEFAULT_THRESHOLD,
     timeout: int = 20,
     served_image=None,
+    slug: str = "",
 ) -> Optional[bool]:
     """Compare the local thumbnail with the one YouTube serves.
 
@@ -87,7 +91,12 @@ def thumbnails_match(
     if local_px is None:
         return None
 
-    image = served_image if served_image is not None else fetch_served_thumbnail(video_id, timeout=timeout)
+    if served_image is not None:
+        image = served_image
+    elif slug:
+        image = fetch_served_thumbnail(video_id, timeout=timeout, slug=slug)
+    else:
+        image = fetch_served_thumbnail(video_id, timeout=timeout)
     if image is None:
         return None
 

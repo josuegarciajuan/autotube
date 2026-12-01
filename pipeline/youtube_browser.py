@@ -2488,6 +2488,13 @@ def get_browser(account: str, fingerprint: dict | None = None,
     rebuild with new settings (used by the egress agent when fingerprint or
     proxy are configured per account).
     """
+    # Choke point de origen: un canal gestionado abre su navegador en el nodo
+    # (IP de salida del gateway), nunca en el servidor principal.
+    from api.services.egress_delegation import assert_local_yt_allowed
+    from api.services.egress_policy import managed_account_slug
+
+    assert_local_yt_allowed(managed_account_slug(account), "youtube studio browser")
+
     with _browser_lock:
         if account not in _browser_instances:
             _browser_instances[account] = YouTubeBrowser(account, fingerprint=fingerprint, proxy=proxy)
