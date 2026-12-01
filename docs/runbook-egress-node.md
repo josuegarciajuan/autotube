@@ -1,265 +1,175 @@
-# Runbook: alta de un canal con gateway propio
+# Egress aislado por canal — invariante y arquitectura
 
-Aplica a los 2 canales nuevos. Los 4 actuales no se migran.
+> **Invariante (NO relajar):** todo canal marcado como gestionado debe realizar
+> **todas** sus interacciones con YouTube/Google desde su gateway/IP de salida.
+> Si el gateway no está disponible, la IP no es la esperada o el perfil está
+> incompleto, la operación se **bloquea**. Nunca se cae a la IP del servidor.
 
-## 0. Decisiones fijas de esta fase
+## 1. Objetivo
 
-- Nodo: `encuestaCitas` (`vps649560`), IP `151.80.142.93`.
-- Un contenedor por canal; mismo host, distinto puerto/perfil.
-- Cuenta Google, proyecto GCP y perfil de navegador nuevos por canal.
-- Alta **asistida**: el operador crea Gmail/YouTube/GCP desde TightVNC.
-- Contenedor aislado: sin DB del servidor, sin correo/web del host.
+Evitar que un strike/ban de un canal arrastre a los demás por compartir IP.
+Cada canal nuevo tiene su propia identidad de salida, cuenta Google, proyecto
+GCP y perfil de navegador. Los canales antiguos pueden seguir como están.
 
-## 1. Preparar el nodo
+## 1.b Política default-deny por grupos (dic 2026)
 
-```sh
-ssh root@100.90.30.60
-cd /opt/autotube   # o clonar el repo
-git pull --ff-only
-IMAGE=autotube-egress:1 ./deploy/egress-node/build.sh
+- `api/services/egress_policy.py` define `LEGACY_LOCAL_CHANNELS = {canal2,
+  canal3, canal4, canal5, test}`. Es la ÚNICA lista que puede salir por la IP
+  del servidor principal; el entorno (`AUTOTUBE_EGRESS_LOCAL_CHANNELS`) solo
+  puede ampliarla, nunca reducirla.
+- Cualquier otro slug es **gestionado por construcción** (`requires_gateway`),
+  aunque `channels.egress_managed=0` y el registro estén vacíos.
+- **Grupos** (`channels.egress_group` / `group` del registro): una IP/cuenta de
+  salida. `assert_isolated_pair(a, b)` lanza `EgressIsolationError` si dos
+  canales nuestros de grupos distintos intentan interrelacionarse.
+- `get_profile` rechaza `expected_ip` igual a una IP del servidor
+  (`AUTOTUBE_SERVER_IPS`): un aislamiento falso es peor que no tener gateway.
+- **Choke points en el origen** (no por llamador): `YouTubeUploader.authenticate`
+  / `_get_service`, `get_browser`, los `build(...)` de la Data API y el wrapper
+  `pipeline/yt_egress_http.py`. Solo se permite la ruta local dentro del agente
+  (`AUTOTUBE_AGENT_MODE=1`).
+- **Estado por grupos (dic 2026)**: grupo `A` = canal6+canal7 (cuenta
+  `cuenta-A`), grupo `B` = canal8+canal9 (cuenta `cuenta-B`); los 4 viven en
+  `vps649560` (151.80.142.93), un contenedor por canal, con turno único de
+  Chromium y guardia de RAM en el agente.
+- **Límites de cgroup**: el nodo (Debian 8) no expone memory/cpu/pids, así que
+  `install.sh` omite los límites de docker si no se piden explícitamente.
+
+## 2. Unidad de aislamiento
+
+**1 canal = 1 gateway = 1 IP de salida = 1 cuenta Google = 1 proyecto GCP = 1
+perfil de Chromium.** No se comparte ninguno de esos elementos entre canales.
+
+Si dos canales comparten host pero deben aislarse entre sí, el gateway debe
+usar un proxy/IP distinta por canal (`playwright_proxy` + proxy explícito en
+`requests`, `httplib2` y `yt-dlp`). Mientras compartan IP, quedan aislados del
+resto de canales pero no entre ellos.
+
+## 3. Fuentes de verdad
+
+| Dato | Dónde vive | Notas |
+|---|---|---|
+| "Es gestionado" | `channels.egress_managed = 1` (DB) **y/o** `config/egress_agents.json` | Unión OR. La DB es durable: si el JSON se pierde, sigue gestionado. |
+| URL/token del agente | `config/egress_agents.json` (gitignored) en el servidor principal | Secreto. No va a `config_json`. |
+| IP esperada | `config/egress_agents.json` + `channels.egress_expected_ip` | Deben coincidir. |
+| OAuth (`*.pickle`) | Solo en el gateway (`/data/tokens/<slug>.pickle`) | Nunca en el servidor principal. |
+| `client_secret_*.json` | Solo en el gateway (`/data`) | Nunca en el servidor principal. |
+| Perfil de Chromium | Solo en el gateway (`/data/tokens/<cuenta>_browser_profile`) | Un perfil por cuenta. |
+
+`api/services/egress_registry.py` resuelve el perfil y lanza
+`EgressConfigurationError` si falta cualquier campo. `is_egress_managed`
+devuelve `True` aunque el perfil esté incompleto, para que el caller aplique
+fail-closed.
+
+## 4. Arquitectura
+
+```
+Servidor principal (autotube)
+  · generación, DB, panel, planificación
+  · egress_registry / egress_client
+  · NUNCA habla con YouTube/Google de un canal gestionado
+        │  HTTP + X-Agent-Token (tailnet)
+        ▼
+Nodo del canal (contenedor aislado)
+  · egress-agent
+  · Chromium/Playwright + XFCE + X11VNC
+  · OAuth, client_secret, perfil, staging
+  · sale por la IP del nodo (o su proxy)
 ```
 
-Comprobar disco:
+El gateway es un **servicio systemd persistente**, no un job efímero de
+SuperServer. Los jobs distribuidos no deben manejar credenciales OAuth ni
+perfiles de navegador.
 
-```sh
-df -h /
-```
+## 5. Puntos de interacción cubiertos
 
-Debe haber >= 8 GB libres. Si no, liberar antes de continuar.
+Para un canal gestionado, deben delegarse o bloquearse explícitamente:
 
-## 2. Instalar el gateway del primer canal
+- Subida long-form y shorts (stage → upload → cleanup).
+- `publishAt`, privacidad, título, descripción, thumbnail.
+- Estadísticas: Data API, Analytics API, scraper público (vistas/likes/subs).
+- Playlists, comentarios, respuestas, colaboraciones.
+- Acciones de YouTube Studio: marcar contenido IA, end screens, hold, link,
+  studio scan, comentarios.
+- Reconciliación de visibilidad: yt-dlp, RSS, watch page, `i.ytimg.com`.
+- OAuth: URL, intercambio de código, refresco de token.
+- Lecturas Google: Google News/Suggest si el canal las usa.
+- Descarga de clips/audio de YouTube (yt-dlp).
 
-```sh
-./deploy/egress-node/install.sh \
-  --slug canal6 \
-  --agent-port 9106 \
-  --vnc-port 5956 \
-  --expected-ip 151.80.142.93 \
-  --google-account PENDIENTE
-```
+Cualquier ruta no delegada debe fallar con `EgressAgentUnavailableError` o
+`EgressConfigurationError`; nunca ejecutar la versión local.
 
-Guardar la salida:
+## 6. Contrato fail-closed
 
-- entrada JSON para `config/egress_agents.json`;
-- comando de túnel SSH;
-- password VNC.
-
-## 3. Registrar en el servidor principal
-
-1. Copiar la entrada a `config/egress_agents.json` (gitignored, permisos 600).
-2. Marcar el canal en la DB:
-
-```sql
-UPDATE channels
-SET egress_managed = 1,
-    egress_expected_ip = '151.80.142.93',
-    egress_status = 'provisioning',
-    egress_mode = 'gateway',
-    egress_label = 'encuestaCitas'
-WHERE slug = 'canal6';
-```
-
-3. Reiniciar la API para que el registro se recargue:
-
-```sh
-bash scripts/apply_changes.sh
-```
-
-4. Comprobar que el monitor no marca error:
-
-```sh
-curl -s localhost:8000/api/system/egress-status || true
-```
-
-## 4. Abrir el escritorio VNC
-
-En tu máquina:
-
-```sh
-ssh -L 5956:127.0.0.1:5956 root@100.90.30.60
-```
-
-TightVNC Viewer → `localhost:5956`, password del instalador.
-
-Dentro del escritorio:
-
-```sh
-/app/deploy/egress-node/navegador.sh
-```
-
-Verificar en el navegador: `https://api.ipify.org` debe mostrar
-`151.80.142.93`. Si no coincide, **parar**.
-
-## 5. Crear la identidad (manual asistido)
-
-En ese Chromium, con el perfil del canal:
-
-1. Crear Gmail nuevo con teléfono nuevo (nunca usado en otras cuentas).
-2. Activar 2FA y recuperación.
-3. Crear el canal de YouTube con esa cuenta.
-4. Crear un proyecto GCP **bajo esa misma cuenta**.
-5. Habilitar YouTube Data API v3, Analytics API y Reporting API (si se usa).
-6. Crear OAuth client tipo Desktop.
-7. Descargar el JSON del client como `client_secret_canal6.json`.
-
-No abrir ninguna otra cuenta Google en ese perfil.
-
-## 6. Desplegar el secreto solo en el nodo
-
-```sh
-scp client_secret_canal6.json root@100.90.30.60:/opt/autotube-egress/canal6/
-ssh root@100.90.30.60 '
-  mv /opt/autotube-egress/canal6/client_secret_canal6.json \
-     /opt/autotube-egress/canal6/client_secret_canal6.json
-  chown 1000:1000 /opt/autotube-egress/canal6/client_secret_canal6.json
-  chmod 600 /opt/autotube-egress/canal6/client_secret_canal6.json
-  systemctl restart egress-canal6.service
-'
-```
-
-Nunca copiar el `client_secret` al servidor principal.
-
-## 7. OAuth vía agente
-
-En el panel o API del servidor principal:
-
-1. `POST /api/channels/{id}/auth-start` → devuelve URL.
-2. Abrir la URL **en el Chromium del VNC** (misma IP).
-3. Autorizar; copiar el `code`.
-4. `POST /api/channels/{id}/auth-code` con el código.
-5. `GET /api/channels/{id}/auth-status` debe estar OK.
-
-El token queda en `/opt/autotube-egress/canal6/tokens/canal6.pickle`.
-
-## 8. Login de YouTube Studio
-
-En el mismo Chromium del VNC:
-
-1. Abrir `https://studio.youtube.com`.
-2. Iniciar sesión con la cuenta del canal.
-3. Comprobar que carga el canal correcto.
-
-## 9. Verificación final
-
-En el servidor principal:
-
-```sh
-python3 scripts/verify_egress.py --slug canal6 --skip-browser
-python3 scripts/verify_egress.py --slug canal6
-```
-
-Debe salir `PASS` y la IP `151.80.142.93`. Además:
-
-- `GET /api/channels/{id}/check-egress` → `managed: true`, IP correcta.
-- No debe existir `tokens/canal6.pickle` ni
-  `config/client_secret_canal6.json` en el servidor principal.
-- `GET /api/system/channel-restrictions` para ese canal, sin restricciones.
-
-## 10. Activar y observar
-
-1. Configurar planificación con cadencia baja (1 long + 1 short/día).
-2. Activar el canal.
-3. Primer ciclo: subida privada + `publishAt`, thumbnail, marcado IA, end
-   screens, stats, playlist.
-4. Revisar logs del contenedor:
-
-```sh
-journalctl -u egress-canal6 -n 100 --no-pager
-docker logs egress-canal6 --tail 100
-```
-
-## 11. Repetir para el segundo canal
-
-Mismo host, pero:
-
-- `--slug canal7`;
-- `--agent-port 9107`;
-- `--vnc-port 5957`;
-- cuenta Google, GCP y perfil nuevos.
-
-Los dos canales comparten la IP del nodo. Quedan aislados de los 4 actuales,
-pero no entre sí. Si más adelante se quiere aislamiento total, añadir un proxy
-por canal (`playwright_proxy` + proxy explícito en `requests`/`googleapiclient`/
-`yt-dlp`) y actualizar `expected_ip`.
-
-## 12. Actualizaciones y réplica en otro nodo
-
-Actualizar:
-
-```sh
-cd /opt/autotube && git pull --ff-only
-IMAGE=autotube-egress:1 ./deploy/egress-node/build.sh
-systemctl restart egress-canal6.service egress-canal7.service
-```
-
-Replicar en otro nodo:
-
-1. Instalar Docker/systemd y clonar el repo.
-2. Construir/cargar la imagen.
-3. Ejecutar `install.sh` con el nuevo `--expected-ip`.
-4. Copiar la nueva entrada a `config/egress_agents.json`.
-5. Alta asistida del canal desde el VNC de ese nodo.
-
-## 13. Incidentes
-
-| Síntoma | Acción |
+| Escenario | Resultado |
 |---|---|
-| `egress_down_<slug>=1` | Revisar `healthz`, red/proxy, `expected_ip`; no operar hasta verde. |
-| Subida atascada en `awaiting_vps_upload` | Logs del contenedor; revisar disco y token; reintentar. |
-| Disco alto | `docker system df`, purgar staging, revisar TTL. |
-| Chromium/VNC no arranca | `docker logs`; reconstruir imagen; reiniciar servicio. |
-| Cambio de IP | Actualizar `expected_ip` en el nodo y en `egress_agents.json`; reiniciar. |
+| Gateway inaccesible | Operación bloqueada; job en `awaiting_egress`; alerta. |
+| IP de salida ≠ `expected_ip` | Bloqueo + `egress_down_<slug>=1` + alerta crítica. |
+| `expected_ip` ausente | Bloqueo (no se acepta "cualquier IP"). |
+| URL/token ausentes | `EgressConfigurationError`; bloqueo. |
+| El JSON secreto desaparece pero la DB dice gestionado | Bloqueo (no se vuelve local). |
+| Credenciales locales en el servidor | Arranque marca `egress_status=error` + alerta. |
+| `egress_down_<slug>=1` | Toda operación se bloquea antes de la red. |
 
-## 14. Alta asistida con software
+## 7. Staging y limpieza
 
-El alta de un canal nuevo se reduce a un comando (desde el servidor principal):
+- El servidor transfiere el mp4 a `/data/staging/<ref>/video.mp4`.
+- El gateway sube y el servidor llama a `/cleanup` con la ruta staged.
+- `/cleanup` solo acepta rutas dentro de `staging_dir`; borra el vídeo, sus
+  thumbnails y el directorio vacío.
+- Purga por TTL (`staging_ttl_hours`, por defecto 6 h).
+- Cuotas: `staging_max_gb` (por canal), `min_free_gb` (global) y `max_body_mb`.
+- Si el disco baja del mínimo, `/stage` responde 507 y el servidor difiere.
 
-```sh
-python3 scripts/provision_egress_channel.py \
-  --slug canal7 \
-  --name "Canal 7" \
-  --ssh-host 100.90.30.60 \
-  --expected-ip 151.80.142.93 \
-  --agent-port 9107 \
-  --vnc-port 5957 \
-  --google-account canal7
-```
+## 8. Alta de un canal (resumen)
 
-Hace:
+1. Elegir IP de salida y cuenta Google nuevas; proyecto GCP propio.
+2. Instalar el contenedor en el nodo con `install.sh`.
+3. Copiar la entrada a `config/egress_agents.json` y marcar
+   `channels.egress_managed=1`.
+4. Abrir VNC por túnel SSH; verificar `api.ipify.org` = IP esperada.
+5. Crear Gmail + canal de YouTube + proyecto GCP + OAuth client **desde ese
+   navegador**; descargar `client_secret_<slug>.json`.
+6. Copiar el `client_secret` solo al nodo (`/data/client_secret_<slug>.json`).
+7. OAuth vía agente (`auth-start`/`auth-code`); el token queda solo en el nodo.
+8. Login en YouTube Studio en el mismo perfil.
+9. `verify_egress --deep` en verde; sin credenciales locales en el servidor.
+10. Activar con cadencia baja y monitorizar el primer ciclo.
 
-- crea/marca el canal con `egress_managed=1`;
-- instala/actualiza `egress-canal7.service` en el nodo;
-- escribe la entrada en `config/egress_agents.json` (0600);
-- guarda el password VNC en `/root/.config/autotube/egress-canal7-vnc.txt`;
-- imprime el túnel SSH y el checklist.
+## 9. Regla para cambios futuros
 
-Después, el operador entra por TightVNC y crea Gmail/YouTube/GCP. Cuando tenga
-el `client_secret`:
+- Toda llamada nueva a YouTube/Google debe pasar por el router/gateway. Si aún
+  no está delegada, se bloquea con `fail_closed_if_managed`.
+- No añadir rutas locales para canales gestionados, ni siquiera "temporales".
+- No mover tokens/perfiles al servidor principal.
+- Si se comparte un nodo entre canales, añadir proxy por canal antes de
+  considerarlos aislados entre sí.
+- Los tests estáticos y los de contrato deben seguir cubriendo cada operación.
 
-```sh
-python3 scripts/deploy_channel_oauth.py \
-  --slug canal7 --file client_secret_canal7.json
-```
+## 10. Referencias
 
-Y completa OAuth/Studio siguiendo la sección 7-8.
+- `deploy/egress-node/README.md` — build/install/verify del contenedor.
+- `docs/runbook-egress-node.md` — alta de los 2 canales y réplica.
+- `specs/egress-aislado.md` — arquitectura original del agente.
+- `specs/onboarding-canal-egress.md` — checklist de onboarding.
 
-## 15. Actualización de todos los gateways
+## 11. Implementación software (nov 2026)
 
-Tras un cambio de código:
+| Pieza | Función |
+|---|---|
+| `api/services/youtube_gateway.py` | Fachada única; delega o falla, nunca local para gestionados. |
+| `api/services/egress_guard.py` | Hook DNS en el worker: bloquea Google/YouTube directo. |
+| `api/services/egress_registry.py` | Marca durable DB + registro secreto; perfiles incompletos fallan. |
+| `egress_agent/server.py` | `/stage`, `/upload` idempotente, `/cleanup`, `/thumbnail`, `/fetch-bytes`. |
+| `egress_agent/youtube_api.py` | Ops: upload, status, título, descripción, privacidad, publishAt, thumbnail, stats, playlists, comentarios. |
+| `egress_agent/scraper.py` | yt-dlp: classify, rss, watch, audio, clip; fetch con allowlist Google/YouTube. |
+| `scripts/provision_egress_channel.py` | Alta DB + instalación del gateway + registro + password VNC. |
+| `scripts/deploy_channel_oauth.py` | Copia el client_secret solo al nodo y reinicia el gateway. |
+| `scripts/sync_egress_gateways.py` | Rebuild/transfer/restart/healthz de todos los gateways. |
+| `scripts/audit_egress_coverage.py` | Gate estático contra rutas locales nuevas. |
+| `scripts/verify_egress.py --deep` | healthz + IP curl + navegador/WebRTC + get_channel_info + sin credenciales locales. |
+| `GET /api/system/egress-status` | Estado por canal (IP, expected, down, última verificación). |
 
-```sh
-python3 scripts/sync_egress_gateways.py
-```
-
-Reconstruye la imagen, la transfiere a cada nodo, reinicia `egress-<slug>` y
-verifica `healthz`/IP. Si falla un gateway, no se considera actualizado.
-
-## 16. Gate antes de operar
-
-```sh
-python3 scripts/audit_egress_coverage.py
-python3 scripts/verify_egress.py --slug canal7 --deep
-```
-
-Ambos deben estar en verde. `--deep` además prueba `get_channel_info` vía
-gateway y comprueba que no hay credenciales locales del canal en el servidor.
+Estados de subida: `pending → transferring → staged → uploading → done` y
+`awaiting_egress` cuando el gateway no está disponible. `upload_ref` es estable
+por vídeo+archivo; el ledger del gateway evita duplicados tras un crash.

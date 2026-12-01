@@ -738,44 +738,73 @@ PROXY_PORT=1080
 PROXY_CHANNELS=canal2         # vacío = todos los canales
 ```
 
-## 🛰️ Egress aislado por cuenta (agente egress en VPS)
-> **Invariante egress (NO relajar):** cualquier interacción con YouTube/Google de
-> un canal **con IP/VPS externo configurado** DEBE salir por esa IP (agente egress
-> del VPS). Solo los canales SIN egress externo usan la IP del server. **Nunca**
-> mezclar la IP del server con canales con egress propio. Ver `specs/egress-aislado.md`.
+## 🛰️ Egress aislado por grupo (canales nuevos) — dic 2026
 
-> **Egress por canal (nov 2026, canales nuevos):** cada canal nuevo tiene su
-> propio gateway contenedor (`deploy/egress-node/`), su IP/cuenta GCP/perfil. El
-> flag durable `channels.egress_managed` + `api/services/egress_registry.py`
-> deciden si el canal es gestionado; si el JSON secreto se pierde, sigue
-> bloqueado. TODA interacción con YouTube/Google pasa por
-> `api/services/youtube_gateway.py`. El worker instala
-> `api/services/egress_guard.py` (bloquea DNS directo a Google/YouTube). El gate
-> estático `scripts/audit_egress_coverage.py` debe estar en verde antes de
-> desplegar. Runbook: `docs/runbook-egress-node.md`; invariantes:
-> `specs/egress-por-canal.md`; alta: `scripts/provision_egress_channel.py`.
-> **Regla:** cualquier ruta nueva a YouTube/Google sin gateway debe fallar en el
-> escáner estático y en los tests `test_egress_no_local_fallback`.
+> **Invariante egress (NO relajar):** todo canal que **no** esté en la lista
+> cerrada de canales legacy habla con YouTube/Google **solo** por su gateway.
+> Si el gateway no está sano, la operación se bloquea (nunca se usa la IP del
+> servidor). Ver `specs/egress-por-canal.md`.
 
-- Un canal se marca como gestionado añadiéndolo a **`config/egress_agents.json`**
-  (gitignored) con `{url, token}` del agente. Entonces todo su egress se **delega**
-  al agente del VPS (subidas, navegador, reconciler, OAuth, comentarios, colabs,
-  sweep) o se **bloquea fail-closed** (stats/playlists/comments-API/metadata aún no
-  delegados → `EgressAgentUnavailableError`, nunca filtra la IP del server).
-- **IP de egreso:** el agente sale por la IP residencial `58.68.169.25` (Madrid).
-  Verificar con `/egress-check` que devuelve esa IP, nunca la del server.
-- **Despliegue remoto automático:** `scripts/apply_changes.sh` incluye un
-  **Step 4** que hace `git pull --ff-only` en `/opt/autotube` del VPS +
-  `systemctl restart egress-agent` (fail-open si el VPS no responde). Un hook
-  `post-merge` en `main` ejecuta `apply_changes.sh` automáticamente tras cada
-  merge (flock para evitar solapamiento). El VPS sigue `origin/main`.
-- **Servicios systemd en el VPS** (`194.233.67.64`): `egress-agent`, y el entorno
-  visual de creación de cuenta `xvfb`/`xfce-desktop`/`vnc`/`novnc` (acceso por
-  túnel SSH `:6080`, password `canal6madrid`, Chromium `/opt/navegador_canal6.sh`
-  sale por la IP residencial).
-- Credenciales SSH/proxy viven en `.env` (`VPS_SSH_*`, `EGRESS_PROXY1`), gitignored.
-- **Onboarding de un canal gestionado** (crear cuenta primero en el entorno visual
-  del VPS con la IP residencial, luego darlo de alta): ver `specs/onboarding-canal-egress.md`.
+### Política default-deny (`api/services/egress_policy.py`)
+
+- `LEGACY_LOCAL_CHANNELS = {canal2, canal3, canal4, canal5, test}` — lista
+  cerrada en código. Son los únicos que pueden salir por la IP del servidor.
+- **Cualquier otro slug es gestionado por construcción**, aunque la DB diga
+  `egress_managed=0` y el registro secreto esté vacío. Un canal nuevo nace
+  aislado; si le falta perfil, no puede operar (fail-closed).
+- **Grupos**: cada canal gestionado pertenece a un grupo (una cuenta de salida).
+  Hoy: `A` = canal6+canal7 (cuenta `cuenta-A`), `B` = canal8+canal9
+  (cuenta `cuenta-B`), ambos en el nodo `vps649560`. `legacy` = canal2-5.
+- **Aislamiento**: `egress_policy.assert_isolated_pair()` impide cualquier
+  vínculo entre canales de grupos distintos (cross-promotion, colaboraciones,
+  playlists, comentarios, enlace short→long-form). Un tercero externo no se
+  bloquea.
+- `expected_ip` de un canal gestionado **nunca** puede ser la IP del servidor
+  (`egress_registry.get_profile` la rechaza).
+
+### Choke points (bloqueo en el origen, no en cada llamador)
+
+| Punto | Qué hace |
+|---|---|
+| `api/services/egress_delegation.py::assert_local_yt_allowed` | Bloquea la ruta local para un canal gestionado salvo `AUTOTUBE_AGENT_MODE=1`. |
+| `pipeline/youtube_uploader.py` (`authenticate`/`_get_service`) | Cubre las 28 instanciaciones de `YouTubeUploader` (API Data/Analytics). |
+| `pipeline/youtube_browser.py::get_browser` | Cubre todas las acciones de YouTube Studio (marcado IA, end screens, hold, link). |
+| `pipeline/yt_egress_http.py` | Wrapper único de lecturas (RSS, watch page, `i.ytimg.com`). |
+| `api/services/egress_guard.py` | Hook DNS por canal (contextvar + `AUTOTUBE_CHANNEL_SLUG`), instalado en workers y API. |
+
+Operaciones delegadas al gateway: subida (stage→upload→cleanup), `publishAt`,
+privacidad, título, descripción, thumbnail, stats (`collect_stats`), playlists
+(crear/listar/añadir/pertenencia), comentarios (listar/publicar/responder),
+metadata de canal y de vídeo, Studio (marcado IA, end screens, hold, link),
+RSS/watch/ytimg y descarga de clips/audio. **Única excepción**: Reporting API
+(`youtube_reach`, CTR por informe) sigue fail-closed (bloqueada, nunca local).
+
+### Registro durable (`config/egress_agents.json`, gitignored)
+
+`{slug: {url, token, expected_ip, group, google_account, egress_label}}`.
+Si el JSON se pierde, la marca `channels.egress_managed` mantiene el bloqueo.
+Un canal inactivo sin gateway queda en `egress_status='pending'` (sin alertas).
+
+### Nodo `vps649560` (IP 151.80.142.93)
+
+- 4 gateways: `egress-canal6..9` en `100.90.30.60:9106..9109`, VNC
+  `127.0.0.1:5956..5959` (solo tailnet / túnel SSH).
+- Código en `/opt/autotube-src/deploy/egress-node/`; imagen `autotube-egress:2`.
+- **Recursos**: el kernel del nodo (Debian 8 / cgroup sin memory/cpu/pids) no
+  aplica límites de docker. La protección es del agente: turno único de Chromium
+  (`/opt/autotube-egress/_shared/chromium.lock`, flock común) y guardia de RAM
+  (`min_available_mb`): si el host está bajo, se rechaza (reintentable).
+- Migración del nodo antiguo (`mail`, Singapur): `egress-agent` **parado** y
+  perfil `canal6` borrado. El proxy residencial de Madrid está muerto; su
+  credencial se considera expuesta y debe rotarse/darse de baja.
+- Flota: `dedi3133109` no sirve (sus contenedores no crean hilos: Chromium no
+  arranca). `vps649560` es el único nodo válido fuera de los equipos personales.
+
+### Alta de canales nuevos
+
+`specs/onboarding-canal-egress.md`: crear cuenta/canal/proyecto GCP desde el VNC
+del nodo (IP del nodo), un `client_secret` y un token OAuth por canal, y
+registrar el slug en `config/egress_agents.json`.
 
 ## 🧹 Ciclo de vida de Playwright (anti-fuga de drivers Node)
 > **Spec completo:** `specs/playwright-driver-leak.md`. Invariantes duras:
