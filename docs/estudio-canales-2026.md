@@ -17,12 +17,29 @@ La numeración de slugs respeta la ficha del estudio que empieza en “Canal 6 �
 Viral o Falso”. Si se prefiere ordenar por prioridad, se pueden intercambiar
 los slugs antes de publicar (los gateways/registros se actualizan después).
 
+> **Actualización dic-2026.** Este documento define nicho e identidad. La
+> validación de mercado (competencia, keywords, fuentes virales, formato y
+> riesgos de política) y las decisiones tomadas están en
+> `docs/estudio-mercado-canales-2026-12.md`. Resumen de lo que cambia aquí:
+> - **canal7**: ángulo mito/realidad + cosas cotidianas + hispano; keyword
+>   principal `curiosidades del mundo`; long-form 8-12 min.
+> - **canal8**: long-form 12-20 min (media 16); fuera casos con víctimas,
+>   autolesión y creepypasta vendida como real.
+> - **canal9**: keyword principal `historias con giro`; «historia real» baja al
+>   15 %; modo viral desactivado.
+> - **canal6**: keyword principal `es real o falso`; categoría 27 (Educación);
+>   feeds de verificación reales.
+> - **Todos**: sin intro hablada, peso viral ~30 %, `UPLOAD_WINDOWS` y CPM
+>   realistas.
+
 ## 2. Configuración común
 
 - Idioma: español internacional.
 - Público inicial: España y Latinoamérica.
 - Sin presentador físico; narración por voz IA distinta por canal.
-- Formatos: long-form 16:9 (8-15 min) + shorts 9:16 (30-55 s).
+- Formatos: long-form 16:9 (8-20 min según canal: 8-12 canal6/7, 12-20 canal8,
+  8-13 canal9) + shorts 9:16 (30-55 s; canal9 apunta a 35-50 s con cierre en
+  bucle).
 - Publicación programada; cadencia inicial baja (1 long + 1 short/día).
 - Contenido original, fuentes trazables y revisión editorial.
 - Sin contenido ilegal, gore, acoso ni explotación de tragedias reales.
@@ -292,6 +309,10 @@ El script `scripts/create_2026_channels.py`:
 
 ## 8. Pendiente
 
+0. Los parámetros ya están ajustados al estudio de dic-2026 (ver
+   `docs/estudio-mercado-canales-2026-12.md`): antes de activar cada canal solo
+   queda validar con Analytics propio las franjas de `UPLOAD_WINDOWS` y la
+   cadencia.
 1. Revisar nombres/handles y disponibilidad real.
 2. Crear las cuentas Google/YouTube desde el VNC (cuando toque).
 3. Enganchar los 4 al egress de encuestaCitas (restaurar registro + `egress_managed=1`).

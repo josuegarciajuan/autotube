@@ -29,29 +29,38 @@ Aquí encontrarás:
 
 Si quieres saber si algo es real antes de compartirlo, este es tu canal."""
 CHANNEL_KEYWORDS = [
-    "viral o falso", "verificación de noticias", "fact checking", "bulos",
-    "fake news", "noticias falsas", "desmentir bulos", "verificar vídeos",
-    "periodismo", "alfabetización mediática", "deepfakes", "IA",
+    "viral o falso", "es real o falso", "verificación de hechos", "bulos",
+    "fake news ejemplos", "noticias falsas", "desmentir bulos", "verificar vídeos",
+    "periodismo", "deepfake", "imagen creada con IA",
     "manipulación digital", "redes sociales", "actualidad", "comprobar fuentes",
-    "engaños virales", "misinformation",
+    "engaños virales", "mito o realidad",
 ]
 CANAL_INITIALS = "VF"
 LOGO_SIZE = 140
 
 # ── Producción ───────────────────────────────────────────────────
-PROD_SCRIPT_WORDS_MIN = 1900
-PROD_SCRIPT_WORDS_MAX = 3200
+# Palabras derivadas de la voz real (VOICE_RATE "+2%" → 147 ppm × 1,05 =
+# 154 pal/min): 8 min ≈ 1.235, 12 min ≈ 1.853.
+PROD_SCRIPT_WORDS_MIN = 1200
+PROD_SCRIPT_WORDS_MAX = 1900
 PROD_SCRIPT_SCENES_MIN = 10
 PROD_SCRIPT_SCENES_MAX = 16
 PROD_VIDEO_DURATION_MIN = 8
-PROD_VIDEO_DURATION_MAX = 14
+PROD_VIDEO_DURATION_MAX = 12
 VIDEO_AVERAGE_DURATION_MIN = 10
+VIDEO_DURATION_DISCREPANCY_MIN = 2
 
 # ── Audiencia y tono ─────────────────────────────────────────────
 CANAL_TONE = (
     "Periodístico, escéptico y claro. Explica sin condescendencia, muestra las "
     "fuentes y distingue hechos de interpretaciones. No ridiculiza a quien cae "
-    "en un bulo: le enseña a comprobarlo."
+    "en un bulo: le enseña a comprobarlo.\n"
+    "Reglas editoriales duras: no se reproduce el bulo con fidelidad, se muestra "
+    "recortado, marcado como FALSO y contextualizado; solo se desmontan claims de "
+    "salud con fuente de autoridad sanitaria y NUNCA se da consejo médico ni "
+    "diagnóstico; no se cubren elecciones sin doble fuente; se verifica la "
+    "afirmación, no se ataca a la persona; cada vídeo muestra las fuentes en "
+    "pantalla y en la descripción."
 )
 TARGET_AUDIENCE = (
     "Adultos de 25-55 años en España y Latinoamérica, con hábitos digitales, "
@@ -84,7 +93,11 @@ TTS_ENGINE = "edgetts"
 VOICE_ID = "es-ES-AlvaroNeural"
 VOICE_RATE = "+2%"
 VOICE_PITCH = "+0Hz"
-INTRO_VOICE_TEXT = "Bienvenidos a Viral o Falso, el canal donde comprobamos lo que se hace viral."
+# Sin intro hablada: el gancho va en la primera frase del guion.
+INTRO_VOICE_TEXT = ""
+
+# Fuentes citadas en metadatos: reales, nunca inventadas (canal de verificación).
+FICTIONAL_SOURCES_IN_METADATA = False
 
 # ── Fuentes ──────────────────────────────────────────────────────
 REDDIT_SUBREDDITS = [
@@ -103,7 +116,20 @@ SCRAPE_SOURCES = [
     {"plugin": "google_news", "priority": 4},
 ]
 ATLAS_OBSCURA_CATEGORIES = ["unique", "technology"]
-RSS_FEEDS = []
+# URLs comprobadas (1-dic-2026) con feedparser: devuelven entradas.
+# AFP, AP, Reuters, Político Animal y Politifact responden 403/401/404/504.
+RSS_FEEDS = [
+    "https://maldita.es/malditobulo/feed/",
+    "https://www.newtral.es/feed/",
+    "https://verifica.efe.com/feed/",
+    "https://chequeado.com/feed/",
+    "https://colombiacheck.com/feed",
+    "https://verificado.com.mx/feed/",
+    "https://verificat.cat/feed/",
+    "https://www.snopes.com/fact-check/feed/",
+    "https://www.bbc.com/news/reality_check/rss.xml",
+    "https://fullfact.org/feed/all/",
+]
 GOOGLE_NEWS_QUERIES = [
     "bulo viral desmentido", "fake news verificada", "noticia falsa desmentida",
     "verificación viral", "manipulación vídeo viral", "deepfake desmentido",
@@ -125,11 +151,12 @@ FILM_GRAIN_OPACITY = 3
 KEN_BURNS_ZOOM_MIN = 3
 KEN_BURNS_ZOOM_MAX = 8
 THUMBNAIL_VISUAL_STYLE = (
-    "Split composition: left side 'VIRAL' with red tint, right side 'FALSO' "
-    "with cyan tint, central magnifying glass or evidence marker, bold white "
-    "text, high contrast, documentary news aesthetic."
+    "Split composition with a clear seal: 'VERIFICADO' (cyan) or 'FALSO' (red) "
+    "stamp over a claim/evidence element, central magnifying glass, bold white "
+    "text, high contrast, documentary news aesthetic. Never use URGENT/breaking "
+    "news red-yellow alert styling: it mimics disinformation channels."
 )
-THUMBNAIL_MANUAL_STYLE = "Red/cyan split, evidence, magnifying glass, bold sans-serif, no clutter."
+THUMBNAIL_MANUAL_STYLE = "Claim + VERIFICADO/FALSO seal, evidence, magnifying glass, bold sans-serif, no clutter."
 THUMBNAIL_BORDER_COLOR = (200, 30, 45)
 THUMBNAIL_TEXT_STROKE_COLOR = (0, 0, 0)
 THUMBNAIL_BORDER_WIDTH = 6
@@ -156,21 +183,31 @@ CTA_VOICE_TEXT = "Antes de compartir, comprueba. Suscríbete para más verificac
 OUTRO_VOICE_TEXT = "Gracias por ver. No te fíes del titular: comprueba la fuente."
 
 # ── YouTube / SEO ────────────────────────────────────────────────
-YT_CATEGORY_ID = "25"  # News & Politics
+# Categoría 27 (Educación) en vez de 25 (Noticias y política): el contenido es
+# verificación evergreen, y muchos anunciantes excluyen noticias/política por
+# defecto. Cambiar a "25" solo si se decide cubrir actualidad partidista.
+YT_CATEGORY_ID = "27"  # Education
 PUBLISH_MODE = "scheduled"
+# Franjas (hora Madrid). Long 18-20; shorts a media tarde y tras el prime.
+UPLOAD_WINDOWS = [
+    {"start": 18, "end": 20},
+    {"start": 14, "end": 15},
+    {"start": 21, "end": 22},
+]
 YT_DEFAULT_TAGS = [
     "viral o falso", "verificación", "fact checking", "bulos", "fake news",
     "noticias falsas", "desinformación", "deepfake", "verificar vídeos",
     "periodismo", "actualidad", "español",
 ]
-SEO_PRIMARY_KEYWORD = "verificar noticias virales"
+SEO_PRIMARY_KEYWORD = "es real o falso"
 SEO_SECONDARY_KEYWORDS = [
-    "viral o falso", "bulos desmentidos", "fact checking español",
-    "fake news", "deepfakes", "cómo verificar una noticia",
+    "viral o falso", "bulos desmentidos", "verificación de hechos",
+    "cómo detectar un deepfake", "fake news ejemplos", "mito o realidad",
+    "imagen creada con IA", "búsqueda inversa de imágenes",
 ]
-SEO_HASHTAGS = ["#ViralOFalso", "#FactChecking", "#Bulos", "#FakeNews", "#Verificación"]
+SEO_HASHTAGS = ["#ViralOFalso", "#Bulos", "#Verificación"]
 SHORTS_PER_DAY = 1
-SHORTS_HASHTAGS = ["#shorts", "#ViralOFalso", "#Bulos", "#SabíasQue"]
+SHORTS_HASHTAGS = ["#shorts", "#ViralOFalso", "#Bulos"]
 
 DESCRIPTION_TEMPLATE = """🔎 {titulo}
 ———
@@ -187,8 +224,8 @@ DESCRIPTION_TEMPLATE = """🔎 {titulo}
 
 🎙️ Viral o Falso — comprobamos lo que se comparte sin verificar.
 
-📚 Fuentes: medios originales, comunicados, verificadores independientes, registros públicos y archivos.
-⚠️ Si detectas un error, escríbenos: corregimos con transparencia.
+📚 Fuentes: se muestran en pantalla y se citan en este texto (medios originales, verificadores, registros públicos).
+⚠️ Si detectas un error, escríbenos: corregimos con transparencia en público.
 
 🔔 Suscríbete para no compartir bulos.
 💬 ¿Has visto otro caso? Déjalo en comentarios.
@@ -196,7 +233,9 @@ DESCRIPTION_TEMPLATE = """🔎 {titulo}
 #ViralOFalso #FactChecking #Bulos #FakeNews"""
 
 # ── Monetización ─────────────────────────────────────────────────
-MONETIZATION_TARGET_CPM = 8.0
+# Audiencia mixta ES+LatAm con CPM por audiencia de 1-5 USD: un objetivo de 2-4
+# es realista; 8 era teórico.
+MONETIZATION_TARGET_CPM = 3.0
 MONETIZATION_VERTICALS = [
     "medios y educación", "tecnología e IA", "seguridad digital",
     "finanzas responsables", "consumo",
@@ -229,12 +268,27 @@ CONTENT_PILLARS = [
     {"name": "Herramientas de verificación", "ratio": 20,
      "desc": "Cómo comprobar vídeos, imágenes y cuentas."},
 ]
+# Orden = prioridad: youtube_viral.py consume solo las 8 primeras por sesión
+# (VIRAL_MAX_QUERIES). Se buscan vídeos virales verificables, no ensayos.
 NICHE_KEYWORDS_ENG = [
-    "fact checking", "viral claims", "fake news", "misinformation",
-    "debunking", "deepfake detection", "media literacy", "internet myths",
-    "verification", "viral video analysis", "hoax", "disinformation",
-    "news verification", "ai manipulation", "fact check video",
+    "viral video debunked",
+    "fake viral video exposed",
+    "is this real viral video",
+    "deepfake or real",
+    "AI generated viral video fake",
+    "viral claim fact check",
+    "viral scam exposed",
+    "old footage passed off as new",
+    "internet hoax explained",
+    "viral photo manipulated",
+    "common myths debunked",
+    "viral challenge scam",
 ]
+# Umbrales del modo viral ajustados al nicho: un debunk de 5-12 min rara vez
+# pasa de 500k en 29 días y el bulo caduca en días.
+VIRAL_MIN_VIEWS = 150000
+VIRAL_MAX_AGE_DAYS = 45
+VIRAL_MIN_DURATION_SEC = 300
 VIRAL_PLAYLIST_KEYWORDS = [
     "fact checking", "viral news", "debunked", "fake news", "deepfake",
 ]

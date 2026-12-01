@@ -2096,6 +2096,24 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
         n_blocks = len(bloques)
         total_words = len(full_guion.split())
 
+        # Canales de verificación/documental con fuentes visibles (canal6, canal7)
+        # no pueden citar fuentes inventadas: el metadato acaba en la descripción
+        # pública y una fuente falsa es desinformación de manual. Default True
+        # preserva el comportamiento histórico del resto de canales.
+        if bool(getattr(self.canal_config, "FICTIONAL_SOURCES_IN_METADATA", True)):
+            sources_instruction = (
+                f"8. fuentes_citadas: 3-5 fuentes ficticias pero verosímiles.\n"
+                f"   Formato: [\"Autor (año). Título. Editorial.\"].\n\n"
+            )
+        else:
+            sources_instruction = (
+                f"8. fuentes_citadas: 3-5 fuentes REALES y verificables que respalden el guion.\n"
+                f"   Nunca inventes autor, año, título ni dominio. Si no conoces el dato "
+                f"exacto, cita solo el medio o la institución (p. ej. \"Organización Mundial "
+                f"de la Salud\") sin inventar cifras, fechas ni enlaces.\n"
+                f"   Formato: [\"Medio — Título del artículo (fecha si se conoce)\"].\n\n"
+            )
+
         system_prompt = (
             "Eres un editor de documentales para YouTube. Genera metadatos "
             "profesionales para un guion narrativo ya escrito.\n\n"
@@ -2130,8 +2148,7 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
             f"7. cta: llamada a la acción final.\n"
             f"   Formato: {{\"tipo\": \"cta\", \"texto\": \"...\"}}.\n"
             f"   15-25 palabras, invitando a suscribirse y comentar.\n\n"
-            f"8. fuentes_citadas: 3-5 fuentes ficticias pero verosímiles.\n"
-            f"   Formato: [\"Autor (año). Título. Editorial.\"].\n\n"
+            f"{sources_instruction}"
             f"Responde: {{\"titulo_options\": [...], \"keywords\": [...], \"hashtags\": [...], "
             f"\"descripcion_seo\": \"...\", \"chapters\": [...], \"parrafos\": [...], "
             f"\"cta\": {{...}}, \"fuentes_citadas\": [...]}}"
