@@ -267,3 +267,39 @@ def test_longform_channels_enable_the_new_visual_pipeline():
         # Escenas cortas de long-form: 2 s de suelo, 7 s de máximo flexible.
         assert cfg.LONGFORM_IMAGE_SCENE_DURATION_MIN == 2.0
         assert cfg.LONGFORM_IMAGE_SCENE_DURATION_MAX == 7.0
+
+
+# ── Prosodia versionada (DB vieja) ─────────────────────────────────
+
+def test_stale_prosody_profiles_in_db_are_replaced_by_defaults():
+    """Una copia antigua en config_json no puede anular los perfiles nuevos."""
+    from config import config_bridge as cb
+    from config import defaults
+
+    py_mod = cb._load_python_module("canal4")
+    assert py_mod is not None
+    stale = {
+        "PROSODY_PROFILES": {
+            "revelacion": {"rate": "+8%", "pitch": "+2Hz", "volume": "+3%",
+                           "pause_after_ms": 250},
+        },
+    }
+    merged = cb._merge_configs(py_mod, stale, cb._load_defaults_module())
+    assert merged.PROSODY_PROFILES["revelacion"]["rate"] == "-4%"
+    assert merged.PROSODY_PROFILES["revelacion"]["pause_before_ms"] == 800
+    assert merged.PROSODY_PROFILES_VERSION == defaults.PROSODY_PROFILES_VERSION
+
+
+def test_db_prosody_with_current_version_is_kept():
+    from config import config_bridge as cb
+    from config import defaults
+
+    py_mod = cb._load_python_module("canal4")
+    custom = {"rate": "+3%", "pitch": "+1Hz", "volume": "+0%",
+              "pause_after_ms": 100, "pause_before_ms": 0}
+    db = {
+        "PROSODY_PROFILES": {"revelacion": custom},
+        "PROSODY_PROFILES_VERSION": defaults.PROSODY_PROFILES_VERSION,
+    }
+    merged = cb._merge_configs(py_mod, db, cb._load_defaults_module())
+    assert merged.PROSODY_PROFILES["revelacion"]["rate"] == "+3%"
