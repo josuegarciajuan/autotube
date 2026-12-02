@@ -51,13 +51,16 @@ logger = logging.getLogger("autotube.optimal_slots")
 WEIGHTS_LONG = {"activity": 0.5, "historical": 0.3, "watchtime": 0.2}
 WEIGHTS_SHORT = {"activity": 0.40, "historical": 0.40, "watchtime": 0.2}
 
-# ── Peak counts per content type (v12: 3 long, 3 shorts) ────────
-NUM_PEAKS_LONG = 3
-NUM_PEAKS_SHORT = 3
+# ── Peak counts per content type (dic 2026: 4 long, 5 shorts) ───
+# Cada canal tiene sus propias franjas de largos y de shorts. Se generan de
+# mejor (rank 1) a peor; el planificador diario usa las de mejor rank y rota
+# el resto por días para que todas se aprovechen.
+NUM_PEAKS_LONG = 4
+NUM_PEAKS_SHORT = 5
 
 # ── Peak detection ────────────────────────────────────────────────
 MIN_PEAK_SPACING_HOURS = 3
-EXCLUSION_ZONE = 1.5  # ±1.5h around each selected peak excluded
+EXCLUSION_ZONE = 1.0  # ±1h around each selected peak excluded (caben 4-5 picos)
 
 # ── Replan threshold ──────────────────────────────────────────────
 SLOT_CHANGE_THRESHOLD_HOURS = 1  # Trigger replan only if slot shifts >1h
@@ -228,6 +231,9 @@ class OptimalSlotsCalculator:
 
         # Read per-channel overrides from config
         long_num_peaks = self._get_config_override(slug, "OPTIMAL_PEAKS_LONG", NUM_PEAKS_LONG)
+        short_num_peaks = self._get_config_override(
+            slug, "OPTIMAL_PEAKS_SHORT", NUM_PEAKS_SHORT,
+        )
         forced_primary_hour = self._get_config_override(slug, "PUBLISH_TARGET_HOUR", None)
 
         # 1. Fetch data sources
@@ -286,7 +292,7 @@ class OptimalSlotsCalculator:
         long_slots = self._find_top_peaks(long_scores, timezone, country_split, "long",
                                            num_peaks=long_num_peaks)
         short_slots = self._find_top_peaks(short_scores, timezone, country_split, "short",
-                                            num_peaks=NUM_PEAKS_SHORT)
+                                            num_peaks=short_num_peaks)
 
         # 5. Check if slots changed from previous
         old_long = self._db.get_optimal_slots(channel_id, "long")
@@ -334,8 +340,8 @@ class OptimalSlotsCalculator:
             )
             slots_stored += 1
 
-        # Clean up orphaned long-form slots from previous configs with higher num_peaks
-        # (e.g. when reducing from 3 to 2 peaks per channel)
+        # Clean up orphaned slots from previous configs with higher num_peaks
+        # (e.g. when reducing from 5 to 4 peaks per channel).
         if long_num_peaks > 0:
             with self._db._connect() as conn:
                 conn.execute(
@@ -343,6 +349,16 @@ class OptimalSlotsCalculator:
                        WHERE channel_id = ? AND content_type = ?
                          AND slot_rank > ?""",
                     (channel_id, "long", long_num_peaks),
+                )
+                conn.commit()
+
+        if short_num_peaks > 0:
+            with self._db._connect() as conn:
+                conn.execute(
+                    """DELETE FROM optimal_publish_slots
+                       WHERE channel_id = ? AND content_type = ?
+                         AND slot_rank > ?""",
+                    (channel_id, "short", short_num_peaks),
                 )
                 conn.commit()
 

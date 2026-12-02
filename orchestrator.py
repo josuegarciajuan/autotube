@@ -1589,11 +1589,22 @@ class PipelineOrchestrator:
             if wiki_scraper:
                 self._emit_progress(14, "marathon_scrape",
                                     f"Raspando artículos profundos de Wikipedia...")
-                # Use deep mode: full articles with higher category limit
+                # Use deep mode with a hard wall-clock budget and sane limits.
+                # Antes: 15 categorías × 20 artículos a 8 s/petición ≈ horas;
+                # el maratón se quedaba al 14% y lo mataba el watchdog.
+                _deep_budget = getattr(
+                    self.config, "MARATHON_DEEP_SCRAPE_MAX_SEC", 600,
+                )
+                try:
+                    _deep_budget = max(60, int(_deep_budget))
+                except (TypeError, ValueError):
+                    _deep_budget = 600
                 deep_items = wiki_scraper.scrape(
                     config=self.config,
                     mode="deep",
-                    limit=20,
+                    limit=8,
+                    deep_category_limit=6,
+                    max_seconds=_deep_budget,
                 )
                 if deep_items:
                     # ── Save to raw_content so they get valid DB IDs ──

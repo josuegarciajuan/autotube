@@ -26,7 +26,10 @@ from typing import Optional
 
 import pytz
 
-from api.services.planning_service import _resolve_generation_per_day
+from api.services.planning_service import (
+    _resolve_generation_per_day,
+    _resolve_publication_per_day,
+)
 
 logger = logging.getLogger("autotube.recovery_planner")
 # ── Constants ────────────────────────────────────────────────────
@@ -254,7 +257,12 @@ def _auto_recover_missing_publications_impl(db=None) -> dict:
         cfg = db.get_channel_planning_config(channel_id)
         if not cfg.get("planning_enabled", True):
             continue
-        target = _resolve_generation_per_day(cfg, today, db=db)
+        # La cobertura es de PUBLICACIÓN: el tope es el del panel
+        # (`public_longform_per_day`), nunca el de generación. canal2 tiene
+        # generation=1 y public=2; usar el de generación publicaba 1/día.
+        target = _resolve_publication_per_day(
+            {"channel_id": channel_id, **cfg}, today, db=db,
+        )
         if target <= 0:
             continue
 
