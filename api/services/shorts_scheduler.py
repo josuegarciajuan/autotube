@@ -2406,21 +2406,14 @@ def normalize_pending_shorts_starts(db=None) -> int:
     return updated
 
 
-def retime_overdue_shorts_slots(db=None, now=None, *,
-                                statuses: tuple[str, ...] = ("pending", "generated"),
-                                stale_after_min: int | None = None) -> int:
-    """Move native slots whose planned franja is no longer reachable.
+def _retime_overdue_pending_slots(db=None, now=None, *,
+                                  statuses: tuple[str, ...] = ("pending",),
+                                  stale_after_min: int | None = None) -> int:
+    """Reparte slots PENDING vencidos (render no llega a la franja).
 
-    - ``pending`` slots: overdue when ``target_publish_at - lead`` is in the
-      past (the render cannot finish before the franja). They move to the next
-      ranked franja, so an API restart does not create a burst.
-    - ``generated`` slots (already rendered, queued): there is no render lead,
-      so they are only retimed when their target is STALE (older than
-      ``stale_after_min``). A stale target would otherwise be drained by the
-      upload valve in the first tick of the day (the night avalanche).
-
-    The target public time and the derived start time are both rewritten. The
-    status of the slot is never changed here.
+    Se mantiene el algoritmo per-slot histórico para pendientes. Los slots
+    ``generated`` (ya renderizados) se reparten con
+    :func:`redistribute_backlog_shorts_slots` en lote por días/cap.
     """
     if db is None:
         from database.db_extended import ExtendedDatabase
@@ -2577,6 +2570,315 @@ def retime_overdue_shorts_slots(db=None, now=None, *,
                                slug, slot["id"], exc)
     if moved:
         logger.info("Shorts reconcile: %d overdue slot(s) retimed", moved)
+    return moved
+
+
+def _native_daily_cap(db, channel_id: int, day: str | None = None) -> int:
+    """Shorts nativos/día del canal (panel > perfil > 3 de respaldo)."""
+    try:
+        from api.services.channel_policy import policy_value
+        value = policy_value(
+            channel_id, "native_shorts_per_day", db=db, default=0, day=day,
+        )
+        if value and int(value) > 0:
+            return int(value)
+    except Exception:
+        pass
+    try:
+        value = db.get_native_shorts_per_day(channel_id)
+        if value and int(value) > 0:
+            return int(value)
+    except Exception:
+        pass
+    return 3
+
+
+def _cancel_pending_native_for_day(db, channel_id: int, day_key: str) -> int:
+    """Cancela los slots pending (generación) de un canal/día.
+
+    Mientras el canal drena backlog, sus franjas las ocupa el backlog ya
+    renderizado: no tiene sentido generar más para ese día.
+    """
+    try:
+        with db._connect() as conn:
+            cur = conn.execute(
+                """UPDATE shorts_planned_slots
+                      SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+                    WHERE channel_id = ? AND short_type = 'native'
+                      AND status = 'pending' AND date_key = ?""",
+                (int(channel_id), str(day_key)[:10]),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+    except Exception:
+        return 0
+
+
+def redistribute_backlog_shorts_slots(db=None, now=None, *,
+                                      stale_after_min: int = 10,
+                                      cancel_orphans: bool = True,
+                                      force: bool = False) -> dict:
+    """Reparte en lote el backlog de slots ``generated`` (short ya renderizado).
+
+    Modelo de producto (dic 2026): cada canal publica como máximo ``cap``
+    shorts al día (3) y tiene 4-5 franjas. El backlog NO puede apilarse en una
+    sola franja con offsets de 3 min: se reparte por días completos, ``cap``
+    por día, usando franjas distintas (la de mejor rank siempre, el resto rota
+    por día). Además:
+
+    - los slots ``generated`` cuyo short ya está ``cancelled``/``failed`` se
+      cancelan (slots fantasma que ocupaban franjas);
+    - los slots con ``short_id`` nulo (legado/manual) no se cancelan;
+    - solo se mueven los targets vencidos más de ``stale_after_min`` (un
+      target recién vencido debe publicarse ya, no retrasarse). Con
+      ``force=True`` (reparación) también se recolocan los futuros apilados.
+
+    Devuelve ``{"retimed": n, "cancelled_orphans": m, "channels": {...}}``.
+    """
+    if db is None:
+        from database.db_extended import ExtendedDatabase
+        db = ExtendedDatabase()
+
+    import sqlite3
+
+    now_utc = now or datetime.now(UTC)
+    result = {"retimed": 0, "cancelled_orphans": 0, "channels": {}}
+
+    # ── 1. Cancelar slots fantasma (short cancelled/failed) ──────────
+    if cancel_orphans:
+        try:
+            with db._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """SELECT sps.id
+                       FROM shorts_planned_slots sps
+                       JOIN shorts s ON s.id = sps.short_id
+                       WHERE sps.status = 'generated'
+                         AND sps.short_type = 'native'
+                         AND s.status IN ('cancelled', 'failed')"""
+                ).fetchall()
+                ids = [int(r["id"]) for r in rows]
+                if ids:
+                    conn.executemany(
+                        "UPDATE shorts_planned_slots "
+                        "SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = ?",
+                        [(i,) for i in ids],
+                    )
+                    conn.commit()
+                result["cancelled_orphans"] = len(ids)
+        except Exception as exc:
+            logger.warning("redistribute backlog: cancel orphans failed: %s", exc)
+
+    # ── 2. Reunir slots generated movibles ──────────────────────────
+    try:
+        with db._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT sps.*, s.status AS _short_status
+                   FROM shorts_planned_slots sps
+                   LEFT JOIN shorts s ON s.id = sps.short_id
+                   WHERE sps.status = 'generated'
+                     AND sps.short_type = 'native'
+                     AND (s.id IS NULL OR s.status = 'generated')"""
+            ).fetchall()
+    except Exception as exc:
+        logger.warning("redistribute backlog: query failed: %s", exc)
+        return result
+
+    grace = timedelta(minutes=max(0, int(stale_after_min)))
+    by_channel: dict[int, list[dict]] = {}
+    for row in rows:
+        raw = row["target_publish_at"] or row["target_upload_at"]
+        if not raw:
+            continue
+        try:
+            target_utc = datetime.strptime(
+                str(raw)[:19], "%Y-%m-%d %H:%M:%S"
+            ).replace(tzinfo=UTC)
+        except (ValueError, TypeError):
+            continue
+        if not force and target_utc >= now_utc - grace:
+            continue  # todavía due: la válvula lo sube; no se retrasa
+        # force=True (reparación): se recoloca todo el backlog, también el que
+        # está apilado en una franja futura o recién vencida.
+        by_channel.setdefault(int(row["channel_id"]), []).append(dict(row))
+
+    if not by_channel:
+        return result
+
+    spacing = _global_publish_spacing_minutes(db)
+    today_local_cache: dict[int, date] = {}
+
+    for channel_id, slots in by_channel.items():
+        slug = slots[0].get("channel_slug") or ""
+        try:
+            franjas = _load_shorts_franjas(db, channel_id)
+        except Exception:
+            franjas = []
+        if not franjas:
+            continue
+        tz = _resolve_channel_tz(db, channel_id, slug)
+        cap = _native_daily_cap(db, channel_id)
+        if cap <= 0:
+            continue
+        today_local = now_utc.astimezone(tz).date()
+        today_local_cache[channel_id] = today_local
+
+        # Uso real por día (pendientes/en curso/terminados) para no sobre-pasar
+        # el cap al recolocar. Los `generated` que estamos moviendo NO cuentan.
+        used: dict[str, int] = {}
+        busy: list[datetime] = []
+        moving_ids = {int(s["id"]) for s in slots}
+        try:
+            with db._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                busy_rows = conn.execute(
+                    """SELECT id, date_key, status, target_publish_at, target_upload_at
+                       FROM shorts_planned_slots
+                       WHERE channel_id = ?
+                         AND short_type = 'native'
+                         AND status IN ('pending', 'running', 'completed', 'generated')""",
+                    (channel_id,),
+                ).fetchall()
+        except Exception:
+            busy_rows = []
+        for row in busy_rows:
+            if int(row["id"]) in moving_ids:
+                continue
+            dk = str(row["date_key"] or "")[:10]
+            if dk:
+                used[dk] = used.get(dk, 0) + 1
+            # Los `pending` de días futuros se cancelan si el backlog los
+            # necesita; no deben bloquear el reparto por espaciado.
+            if str(row["status"]) == "pending":
+                continue
+            raw = row["target_publish_at"] or row["target_upload_at"]
+            dt = parse_utc(raw)
+            if dt is not None:
+                busy.append(dt.astimezone(tz))
+
+        slots.sort(key=lambda s: (str(s.get("target_publish_at") or ""), int(s["id"])))
+        idx = 0
+        day = today_local
+        retimed_ch = 0
+        for _guard in range(0, 366):
+            if idx >= len(slots):
+                break
+            dk = day.isoformat()
+            remaining = cap - used.get(dk, 0)
+            if remaining <= 0 and idx < len(slots):
+                # Liberar capacidad: el backlog ya renderizado sustituye a los
+                # slots pending (generación) de ese día.
+                freed = _cancel_pending_native_for_day(db, channel_id, dk)
+                if freed:
+                    used[dk] = max(0, used.get(dk, 0) - freed)
+                    remaining = cap - used.get(dk, 0)
+            if remaining > 0:
+                if day == today_local:
+                    earliest = max(
+                        datetime.combine(day, datetime.min.time(), tzinfo=tz),
+                        now_utc.astimezone(tz) + timedelta(minutes=5),
+                    )
+                else:
+                    earliest = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+                k = min(remaining, len(slots) - idx)
+                try:
+                    allocated = assign_franja_slots(
+                        franjas,
+                        [(day, k)],
+                        tz=tz,
+                        earliest=earliest,
+                        daily_cap=cap,
+                        busy=busy,
+                        soft_busy=True,
+                        soft_gap=True,
+                        busy_spacing_minutes=spacing,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] redistribute allocate failed: %s", slug, exc,
+                    )
+                    allocated = []
+                if allocated:
+                    for franja_slot, slot in zip(allocated, slots[idx:]):
+                        when_utc = franja_slot.when.astimezone(UTC)
+                        when_str = when_utc.strftime("%Y-%m-%d %H:%M:%S")
+                        try:
+                            with db._connect() as conn:
+                                conn.execute(
+                                    """UPDATE shorts_planned_slots
+                                          SET scheduled_at = ?, target_upload_at = ?,
+                                              target_publish_at = ?, date_key = ?,
+                                              slot_rank = ?, franja_dup_index = ?,
+                                              updated_at = CURRENT_TIMESTAMP
+                                        WHERE id = ? AND status = 'generated'""",
+                                    (when_str, when_str, when_str,
+                                     franja_slot.when.date().isoformat(),
+                                     int(franja_slot.franja.rank),
+                                     int(franja_slot.duplicate_index),
+                                     int(slot["id"])),
+                                )
+                                conn.commit()
+                        except Exception as exc:
+                            logger.warning(
+                                "[%s] redistribute update #%s failed: %s",
+                                slug, slot.get("id"), exc,
+                            )
+                            continue
+                        busy.append(franja_slot.when)
+                        used[dk] = used.get(dk, 0) + 1
+                        idx += 1
+                        retimed_ch += 1
+                    if idx >= len(slots):
+                        break
+            day += timedelta(days=1)
+
+        if retimed_ch:
+            result["channels"][slug or str(channel_id)] = retimed_ch
+            result["retimed"] += retimed_ch
+            logger.info(
+                "[%s] Backlog shorts redistribuido: %d slot(s) a %d/día",
+                slug or channel_id, retimed_ch, cap,
+            )
+
+    if result["retimed"] or result["cancelled_orphans"]:
+        logger.info(
+            "Shorts backlog: %d recolocados, %d slots fantasma cancelados",
+            result["retimed"], result["cancelled_orphans"],
+        )
+    return result
+
+
+def retime_overdue_shorts_slots(db=None, now=None, *,
+                                statuses: tuple[str, ...] = ("pending", "generated"),
+                                stale_after_min: int | None = None) -> int:
+    """Replanifica slots nativos vencidos.
+
+    - ``pending``: per-slot (el render debe apartarse de una franja ya pasada).
+    - ``generated``: en lote por días/cap (nunca apilar el backlog en una
+      franja con offsets de 3 min).
+    """
+    if db is None:
+        from database.db_extended import ExtendedDatabase
+        db = ExtendedDatabase()
+    moved = 0
+    if "pending" in statuses:
+        try:
+            moved += _retime_overdue_pending_slots(
+                db, now, statuses=("pending",), stale_after_min=stale_after_min,
+            )
+        except Exception as exc:
+            logger.warning("Pending shorts retime failed: %s", exc)
+    if "generated" in statuses:
+        try:
+            res = redistribute_backlog_shorts_slots(
+                db, now=now,
+                stale_after_min=int(stale_after_min or 10),
+            )
+            moved += int(res.get("retimed", 0) or 0)
+        except Exception as exc:
+            logger.warning("Generated shorts backlog redistribution failed: %s", exc)
     return moved
 
 

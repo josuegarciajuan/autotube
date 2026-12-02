@@ -11843,9 +11843,12 @@ class ExtendedDatabase(Database):
                          AND s.file_path IS NOT NULL AND s.file_path != ''
                          AND (s.youtube_id IS NULL OR s.youtube_id = '')"""
             if due_only:
-                query += (" AND sps.target_publish_at IS NOT NULL"
-                          " AND sps.target_publish_at <= datetime('now')")
-            query += (" ORDER BY COALESCE(sps.target_publish_at, '9999-12-31') ASC,"
+                # Un short generado SIN slot (huérfano) también es subible: se
+                # trata como due por su fecha de creación. Antes `due_only`
+                # exigía slot y esos shorts quedaban atrapados para siempre.
+                query += (" AND (sps.target_publish_at IS NULL"
+                          " OR sps.target_publish_at <= datetime('now'))")
+            query += (" ORDER BY COALESCE(sps.target_publish_at, s.created_at) ASC,"
                       " s.id ASC LIMIT ?")
             rows = conn.execute(query, (channel_id, limit)).fetchall()
         return [dict(r) for r in rows]
