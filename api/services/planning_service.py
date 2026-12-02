@@ -714,6 +714,37 @@ def _resolve_generation_per_day(ch: dict, date_str: str, db=None) -> int:
     )
 
 
+def _resolve_publication_per_day(ch: dict, date_str: str, db=None) -> int:
+    """Long-forms PÚBLICOS/día del canal (panel > rotación > config).
+
+    Regla dura (nov 2026): la cadencia de PUBLICACIÓN la fija la Configuración
+    de Programación (`public_longform_per_day`, con bonus de rotación). La
+    generación es otra cosa: se produce lo que la cola y el plan necesitan.
+    Usar el tope de generación como tope de publicación recortaba canal2 a
+    1/día (gen=1, public=2).
+    """
+    ch_id = int(ch.get("channel_id", 0) or 0)
+    if db is not None and ch_id:
+        try:
+            from api.services.channel_policy import policy_value
+            value = policy_value(
+                ch_id, "public_longform_per_day", db=db, default=None,
+                day=date_str,
+            )
+            if value is not None:
+                return max(0, int(value))
+        except Exception:
+            pass
+    for key in ("public_videos_per_day", "PUBLIC_VIDEOS_PER_DAY"):
+        raw = ch.get(key)
+        if raw is not None:
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                pass
+    return max(0, int(_resolve_generation_per_day(ch, date_str, db=db) or 0))
+
+
 def _with_awaiting_upload_buffer(ch: dict, base: int, db) -> int:
     """Añade +1 a la generación diaria si el canal está por debajo del colchón.
 
@@ -1380,7 +1411,7 @@ def compute_daily_slots(
     for ch in channel_configs:
         if not ch.get("planning_enabled", True):
             continue
-        n = _resolve_generation_per_day(ch, date_str, db=db)
+        n = _resolve_publication_per_day(ch, date_str, db=db)
         if db is not None:
             n = _resolve_long_cap(alloc, ch.get("slug", ""), n)
         if n <= 0:
@@ -1821,7 +1852,7 @@ def _horizon_scheduled_allocations(
         day_counts: list[tuple[date, int]] = []
         for offset in range(horizon_days):
             d = today + timedelta(days=offset)
-            n = _resolve_generation_per_day(ch, d.isoformat(), db=db)
+            n = _resolve_publication_per_day(ch, d.isoformat(), db=db)
             cap = int(daily_caps.get(d, 0) or 0)
             # El plan PÚBLICO no debe superar el cap; el buffer de generación
             # es un objetivo distinto y no ocupa franja pública.
@@ -1941,7 +1972,7 @@ def compute_horizon_slots(
         for ch in channel_configs:
             if not ch.get("planning_enabled", True):
                 continue
-            n = _resolve_generation_per_day(ch, date_str, db=db)
+            n = _resolve_publication_per_day(ch, date_str, db=db)
             if db is not None:
                 n = _resolve_long_cap(alloc, ch.get("slug", ""), n)
             if n <= 0:
