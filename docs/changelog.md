@@ -36,8 +36,9 @@ relación con lo narrado).
   (`longform_visual/fragment_queries.py`); escenas de 3-6 s vía claves nuevas
   `LONGFORM_{IMAGE,VIDEO}_SCENE_DURATION_{MIN,MAX}` (2-7 s, sólo long-form);
   imagen de stock con paneo ANTES de la IA (`P04.2`, flag
-  `longform_visual_stock_before_ai`). Pipeline visual activado en canal2-5
-  (`longform_visual_optin`, `P04_VIDEO_JOINT_EVAL`).
+  `longform_visual_stock_before_ai`). Pipeline visual activado en canal2-5 (`longform_visual_optin`); la
+  evaluación conjunta de vídeo (P04.1) queda OFF: exige `P04_VIDEO_JOINT_EVAL=1`
+  más job id en el entorno, por diseño fail-closed.
 - **Títulos**: `pipeline/title_guard.py` (punto único de validación de título
   completo) aplicado en `db.update_video` y en la subida; se rechazan títulos
   cortados a mitad de frase en vez de recortarlos por caracteres.

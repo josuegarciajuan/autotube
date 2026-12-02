@@ -292,7 +292,6 @@ MEDIA_STRATEGY = {
     # Kill-switch por canal: poner longform_visual_optin=False y reiniciar.
     "longform_visual_optin": True,
     "longform_visual_stock_before_ai": True,
-    "P04_VIDEO_JOINT_EVAL": True,
 }
 
 # Intro / Outro

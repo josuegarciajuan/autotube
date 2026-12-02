@@ -262,6 +262,8 @@ def test_longform_channels_enable_the_new_visual_pipeline():
         ms = getattr(cfg, "MEDIA_STRATEGY", {}) or {}
         assert ms.get("longform_visual_optin") is True, slug
         assert ms.get("longform_visual_stock_before_ai") is True, slug
+        # P04.1 (joint video) requiere env + job id: no se activa por config.
+        assert "P04_VIDEO_JOINT_EVAL" not in ms, slug
         # Escenas cortas de long-form: 2 s de suelo, 7 s de máximo flexible.
         assert cfg.LONGFORM_IMAGE_SCENE_DURATION_MIN == 2.0
         assert cfg.LONGFORM_IMAGE_SCENE_DURATION_MAX == 7.0

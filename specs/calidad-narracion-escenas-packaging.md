@@ -102,3 +102,15 @@ Diagnóstico completo: mesas de expertos del 2026-12-02 (resumen abajo).
 Integridad de narración (ASR gate, segmentos 100 %, sin recortes), content safety de temas,
 dedup de escenas, límites de concurrencia y RAM, planificación/publicación/anti-strike, shorts
 (segmentación y queries), egress.
+
+## Nota de activación (2026-12-02)
+
+- Activo en producción vía config de canal (llega a la DB al arrancar porque
+  `sync_config_to_db` fusiona `MEDIA_STRATEGY` en profundidad con Python como
+  ganador de las claves que define): `longform_visual_optin`,
+  `longform_visual_stock_before_ai` y `LONGFORM_{IMAGE,VIDEO}_SCENE_DURATION_*`.
+- **P04.1 (evaluación conjunta de vídeo) queda OFF**: su activación exige
+  `P04_VIDEO_JOINT_EVAL=1` en el entorno más un job id, por diseño fail-closed.
+  Activarlo requiere una validación real antes (latencia/cuota entre proveedores).
+- Kill-switch de todo el bloque visual por canal: `longform_visual_optin=false`
+  + reinicio de la API.
