@@ -1138,3 +1138,32 @@ reglas duras (spec: `specs/narracion-integridad.md`):
     (`/var/lib/taildeck/tts_certification.json`) ya no provoca
     `no_certified_node`: se ignora y manda la allowlist (modo legacy), con
     warning en el log.
+
+## 🎙️ Calidad de narración, escenas y packaging (dic 2026)
+
+Spec: `specs/calidad-narracion-escenas-packaging.md` · changelog 2026-12-02.
+
+- **Etiquetado compacto del guion (invariante).** El etiquetado por lotes NO
+  devuelve el texto del bloque: sólo metadatos, identificados por `idx`, y se
+  aceptan respuestas parciales (reintento por bloque). El fallback determinista
+  por bloque **nunca** usa el título del vídeo como `search_query_en` ni deja
+  `tono` vacío (`ENRICH_COMPACT_BATCH`, `ENRICH_BLOCK_RETRIES`).
+- **Reglas de retención posicionales.** El playbook completo se inyecta sólo en
+  el arranque; cada lote recibe la regla de su tramo y la prohibición de reabrir
+  el gancho. Los capítulos avanzan por presupuesto de palabras. Las anclas de
+  `SCRIPT_STRUCTURE` se describen por tipo, nunca como frases copiables.
+- **Lint de estilo obligatorio tras generar el guion**
+  (`pipeline/narration_style_lint.py`): muletillas máx. 1 por guion
+  («se especula» 0) y 4-gramas repetidos → reescritura del bloque conservando
+  cifras y nombres. KILL: `SCRIPT_STYLE_LINT_ENABLED=false`.
+- **Prosodia:** el tono SUMA su delta al `VOICE_RATE`/`VOICE_PITCH` del canal
+  (no lo sustituye) con topes; `pause_before_ms` es silencio real. Las voces de
+  cada canal no cambian.
+- **Escenas de long-form:** 2-7 s por clave `LONGFORM_*` (los shorts no se
+  tocan); query por subescena vetando título y español; imagen de stock con
+  paneo antes que la IA. Activo en canal2-5 vía `longform_visual_optin`.
+- **Título completo:** todo `titulo_final` pasa por `pipeline/title_guard.py`
+  (`db.update_video` y subida). Nunca se recorta por caracteres.
+- **Miniaturas:** perfil saneado en runtime (`brighten_style_profile`), QC con
+  luma objetivo 100-125, gradiente sólo detrás del texto, texto que complementa
+  el título (≤1 palabra de contenido compartida) con evidencia del guion.
