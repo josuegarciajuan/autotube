@@ -1167,3 +1167,27 @@ Spec: `specs/calidad-narracion-escenas-packaging.md` · changelog 2026-12-02.
 - **Miniaturas:** perfil saneado en runtime (`brighten_style_profile`), QC con
   luma objetivo 100-125, gradiente sólo detrás del texto, texto que complementa
   el título (≤1 palabra de contenido compartida) con evidencia del guion.
+
+## 🗓️ Franjas y cadencia de shorts/longs (dic 2026)
+
+- **Franjas por canal y tipo**: cada canal tiene sus propias franjas de
+  shorts (**4-5**, `NUM_PEAKS_SHORT`/`OPTIMAL_PEAKS_SHORT`) y de longs
+  (**3-4**, `NUM_PEAKS_LONG`/`OPTIMAL_PEAKS_LONG`), rankeadas 1=mejor. Se
+  recalculan con el botón **"Optimizar franjas"** (o 1×/día) a partir de las
+  vistas por hora REAL de publicación del tipo (`video_stats_history` /
+  `short_stats`), watchtime y país (ES/LATAM), con fallback de nicho.
+- **Reparto**: el día usa siempre la franja de mejor rank y rota las demás por
+  días para aprovechar todas (`publish_allocator._rank_rotating_selection`).
+- **Publicación ≠ generación (longs)**: los slots públicos/día los fija
+  `public_longform_per_day` (panel + bonus de rotación). La generación se
+  dimensiona por necesidad (slots sin vídeo en cola) y `long_drain` es el único
+  freno. `longform_generation_per_day` NO recorta la publicación.
+  Helpers: `planning_service._resolve_publication_per_day`.
+- **Nunca apilar el backlog de shorts**: `redistribute_backlog_shorts_slots`
+  reparte los slots `generated` por días completos a `cap`/día (3) y franjas
+  distintas; cancela slots fantasma (short cancelled/failed) y asigna slot a
+  shorts huérfanos. Reparación manual: `scripts/repair_shorts_slot_backlog.py`
+  (dry-run por defecto; `--apply` hace backup antes).
+- **Maratones**: el scrape profundo de Wikipedia tiene presupuesto de reloj
+  (`MARATHON_DEEP_SCRAPE_MAX_SEC`, def. 600 s) y límites (6 categorías × 8
+  artículos, rate limit ≤2 s). Sin esto se quedaba horas al 14%.
