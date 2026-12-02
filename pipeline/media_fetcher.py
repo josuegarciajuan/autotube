@@ -87,6 +87,18 @@ _PROVIDER_CLASSES: dict[str, type] = {
 _NO_KEY_PROVIDERS: set[str] = {"mixkit", "coverr", "youtube_cc"}
 
 
+def _prioritize_stock_before_ai(tiers: list[str]) -> list[str]:
+    """Move ``stock_image`` before ``ai_image`` (P04.2 long-form order)."""
+    tiers = list(tiers)
+    if "ai_image" not in tiers or "stock_image" not in tiers:
+        return tiers
+    if tiers.index("stock_image") < tiers.index("ai_image"):
+        return tiers
+    rest = [t for t in tiers if t != "stock_image"]
+    rest.insert(rest.index("ai_image"), "stock_image")
+    return rest
+
+
 class MediaFetcher:
     """Orchestrates hybrid media fetching with multi-provider fallback chain.
 
@@ -2742,6 +2754,14 @@ class MediaFetcher:
         else:
             tiers = ["ai_image", "stock_image", "stock_video", "pollo_ai", "placeholder"]
 
+        # ── P04.2 (long-form): imagen de stock con paneo ANTES que la IA ──
+        # Orden aprobado: mejor vídeo → imagen de stock (con paneo/Ken Burns)
+        # → generación gratuita (local_sd en la flota) → Pollo → placeholder.
+        # El orden legacy ponía la IA antes que el stock, lo que convertía
+        # cientos de escenas en imágenes de Stable Diffusion (minutos cada una).
+        if self._stock_before_ai_active():
+            tiers = _prioritize_stock_before_ai(tiers)
+
         for tier in tiers:
             if tier == "stock_video":
                 # Exhaustive search across all video providers
@@ -2818,6 +2838,23 @@ class MediaFetcher:
         )
 
     # ── P04.1: isolated joint video evaluation (long-form opt-in) ──
+
+    def _stock_before_ai_active(self) -> bool:
+        """P04.2: imagen de stock (con paneo) antes que la IA, solo long-form.
+
+        Se activa con el snapshot visual de long-form (``longform_visual_optin``)
+        y se puede desactivar con ``longform_visual_stock_before_ai=false``.
+        """
+        snapshot = getattr(self, "_visual_snapshot", None)
+        if not getattr(snapshot, "enabled", False):
+            return False
+        strategy = getattr(self, "_media_strategy", None) or {}
+        if isinstance(strategy, dict):
+            val = strategy.get("longform_visual_stock_before_ai", True)
+            if isinstance(val, str):
+                return val.strip().lower() not in ("0", "false", "no", "off", "")
+            return bool(val)
+        return True
 
     def _joint_video_route_active(self) -> bool:
         """True only for an explicitly enabled long-form job."""

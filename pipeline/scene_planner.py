@@ -55,6 +55,20 @@ _TIPO_TO_PHASE = {
 }
 
 
+def _as_number(value: Any) -> float | None:
+    """Return a real number or ``None`` (ignores mocks/None/empty strings)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
 class ScenePlanner:
     """Computes per-scene durations respecting hard/soft limits and phase targets."""
 
@@ -120,6 +134,13 @@ class ScenePlanner:
         """
         mtype = self._normalize_media(media_type)
         prefix = "VIDEO" if mtype == "video" else "IMAGE"
+        # Escenas cortas de long-form: si el canal define LONGFORM_* mandan
+        # sobre los límites generales (solo el long-form usa este planner).
+        lf_min = _as_number(_cget(self._cfg, f"LONGFORM_{prefix}_SCENE_DURATION_MIN", None))
+        lf_max = _as_number(_cget(self._cfg, f"LONGFORM_{prefix}_SCENE_DURATION_MAX", None))
+        if lf_min is not None and lf_max is not None:
+            if lf_min > 0 and lf_max >= lf_min:
+                return lf_min, lf_max
         legacy_min = float(_cget(self._cfg, "SCENE_DURATION_MIN", self._legacy_min))
         legacy_max = float(_cget(self._cfg, "SCENE_DURATION_MAX", self._legacy_max))
         hard_min = float(_cget(self._cfg, f"{prefix}_SCENE_DURATION_MIN", legacy_min))
