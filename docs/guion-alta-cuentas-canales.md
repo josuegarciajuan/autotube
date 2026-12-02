@@ -18,6 +18,50 @@
 - **Nunca** abrir dos navegadores a la vez en el nodo: el turno de Chromium es
   único (`/opt/autotube-egress/_shared/chromium.lock`).
 
+## ⛔ Estado (2 dic 2026): alta PARADA — la IP del nodo no sirve para crear cuentas
+
+Primer intento real con `cuenta-A` desde el Chromium de `egress-canal6`: **la
+cuenta NO se creó**. Google exige verificación por teléfono y rechaza el número;
+la única alternativa que ofrece es escanear un QR con un móvil con cuenta Google.
+No se escaneó (vincularía la cuenta nueva con las cuentas del operador).
+
+**Causa raíz: la IP de salida es de datacenter (OVH, Roubaix, Francia).**
+
+Evidencias recogidas en el intento:
+
+1. El campo "Dirección de correo o número de teléfono" **no tiene selector de
+   país**: Google deduce el país por la IP. Al teclear los 9 dígitos nacionales
+   los interpretó como número **francés** y guardó `06 85 79 64 41`
+   (`+33 685796441`, con el 0 de tronco francés). El SMS se envió a un número
+   francés inexistente: nunca llega.
+2. Al anteponer `34`, `+34` o `0034` el propio campo responde
+   **"No se puede utilizar este número de teléfono para la verificación"**: la
+   cuenta se está creando con país Francia (por IP) y el número español no
+   encaja.
+3. Sin teléfono, el enlace "¿No tienes una dirección de correo o un número de
+   teléfono?" deja continuar, pero el flujo termina pidiendo el **QR**.
+4. El alta ofrece además la variante "usar una dirección de correo existente";
+   si se elige, Google envía un correo de confirmación a una dirección que puede
+   no existir. **Nunca usar un correo que no controlemos como identificador ni
+   como recuperación.**
+
+**Conclusión operativa:** no repetir el alta desde el nodo. Un alta creada desde
+una IP de datacenter no solo falla en el registro: si se consiguiera, el canal
+quedaría marcado y las subidas desde esa IP son el escenario que ya produjo los
+strikes de agosto de 2026.
+
+**Requisito nuevo (bloqueante):** el alta debe salir por **IP residencial
+española**. Camino previsto: túnel SOCKS del nodo a `oficina`
+(`93.176.170.12`, residencial) y Chromium del contenedor con
+`--proxy-server=socks5://<host>:1080`, de modo que el perfil y el contenedor
+sigan en el nodo pero Google vea la IP española. `oficina` no tiene
+`openssh-server` instalado (solo Tailscale SSH, que no permite túneles): hay que
+instalarlo antes de retomar.
+
+Pendiente de decidir al retomar: si la **operación** del canal (subidas) también
+debe salir por IP residencial. Es lo recomendable por confianza de YouTube;
+implica que el equipo de salida esté encendido o un proxy residencial estable.
+
 ## 0. Antes de tocar nada (una vez por sesión)
 
 1. Abrir el túnel SSH al nodo (en tu máquina):
@@ -28,15 +72,23 @@
 2. Conectar el visor VNC a `localhost:XXXX` (5956 = canal6, 5957 = canal7,
    5958 = canal8, 5959 = canal9) con la contraseña VNC del gateway.
 3. En el escritorio del contenedor, abrir el navegador con el lanzador oficial
-   (si no está abierto ya):
+   (si no está abierto ya) en español y, si se usa proxy residencial, con
+   `EGRESS_PROXY_SERVER`:
    ```sh
    docker exec -u 1000 -e DISPLAY=:10 -e HOME=/data/home \
+     -e LANG=es_ES.UTF-8 -e LANGUAGE=es \
      -e GOOGLE_ACCOUNT=cuenta-A -e SLUG=canal6 \
+     -e EGRESS_PROXY_SERVER=socks5://172.17.0.1:1080 \
      egress-canal6 nohup sh /app/deploy/egress-node/navegador.sh \
-     https://accounts.google.com/ >/tmp/chrome.log 2>&1 &
+     --lang=es-ES --accept-lang=es-ES,es --start-maximized \
+     "https://accounts.google.com/signup?gl=ES&hl=es" >/tmp/chrome.log 2>&1 &
    ```
-4. **Comprobar la IP de salida**: en el navegador abrir `https://api.ipify.org`.
-   Debe devolver **151.80.142.93**. Si devuelve otra cosa, PARAR.
+   Sin `--lang`/`--accept-lang` la interfaz de Google sale en inglés aunque el
+   escritorio esté en español.
+4. **Comprobar la IP de salida antes de escribir ningún dato**: abrir
+   `https://api.ipify.org`. Debe devolver una **IP residencial española**
+   (con proxy: `93.176.170.12`). Si devuelve `151.80.142.93` (OVH Francia,
+   datacenter) **PARAR**: el alta fallará en la verificación por teléfono.
 
 ## 1. Crear la cuenta Google (por cuenta, una sola vez)
 
@@ -137,3 +189,13 @@ el agente. El token queda **solo** en el nodo (`/data/tokens/<slug>.pickle`).
    y repetir el paso. No improvisar con datos falsos ni cambiar de IP.
 6. El `client_secret`, el token y el perfil **solo** viven en el nodo, dentro de
    `/opt/autotube-egress/<slug>/`.
+7. **Comprobar la IP antes de escribir nada.** Un alta hecha desde IP de
+   datacenter se rechaza o queda marcada. Verificar en `api.ipify.org` que la
+   salida es residencial española; si no, parar.
+8. **El teléfono se intenta una sola vez al día.** Tras 2-3 rechazos Google
+   bloquea el número entre 24 y 72 h; insistir solo alarga el bloqueo.
+9. **Nunca escanear el QR del alta con el móvil del operador.** El QR se
+   completa con un móvil con sesión de Google y eso vincula la cuenta nueva con
+   las existentes, que es justo lo que este proyecto evita.
+10. **Nunca usar un correo que no controlemos** como identificador de la cuenta
+    ni como correo de recuperación.
