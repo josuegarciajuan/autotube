@@ -230,6 +230,34 @@ def _minutes_between(a: datetime, b: datetime) -> float:
     return abs((a - b).total_seconds()) / 60.0
 
 
+def _rank_rotating_selection(
+    ordered: Sequence[Franja],
+    k: int,
+    day: date,
+) -> list[Franja] | None:
+    """Elige ``k`` franjas conservando siempre la de mejor rank y rotando el resto.
+
+    Modelo de producto (dic 2026): el contenido del día usa las franjas de
+    mejor rank; como puede haber más franjas (4-5 shorts, 3-4 longs) que
+    publicaciones por día, las franjas sobrantes rotan por días para que todas
+    se aprovechen sin cambiar la mejor. ``day.toordinal()`` es el desfase.
+    """
+    if k <= 0:
+        return []
+    if k >= len(ordered):
+        return list(ordered)
+    chosen = [ordered[0]]
+    rest = list(ordered[1:])
+    need = k - 1
+    if need <= 0:
+        return chosen
+    if need > len(rest):
+        return None
+    start = day.toordinal() % len(rest)
+    picks = [rest[(start + i) % len(rest)] for i in range(need)]
+    return sorted(chosen + picks, key=lambda f: (f.rank, f.hour * 60 + f.minute))
+
+
 def _choose_franjas(
     available: Sequence[Franja],
     k: int,
@@ -239,12 +267,27 @@ def _choose_franjas(
     soft_busy: bool,
     busy_spacing_minutes: int = 0,
 ) -> list[Franja]:
-    """Elige ``k`` franjas maximizando separación (y evitando ``busy``)."""
+    """Elige ``k`` franjas priorizando rank y, si hay empate, separación."""
     if k <= 0:
         return []
     ordered = sorted(available, key=lambda f: (f.rank, f.hour * 60 + f.minute))
     if k >= len(ordered):
         return ordered
+
+    # ── Selección rank-first con rotación diaria ──
+    # El plan usa siempre la mejor franja; las demás rotan por días. Solo se
+    # descarta si choca con el espaciado global (busy) y hay alternativa mejor.
+    rotated = _rank_rotating_selection(ordered, k, day)
+    if rotated is not None:
+        if not soft_busy or not busy:
+            return rotated
+        rotated_times = [_combine(day, f, tz) for f in rotated]
+        rotated_conflicts = sum(
+            1 for t in rotated_times for b in busy
+            if _minutes_between(t, b) < max(0, int(busy_spacing_minutes))
+        )
+        if rotated_conflicts == 0:
+            return rotated
 
     def _score(combo: Sequence[Franja]) -> tuple:
         times = [_combine(day, f, tz) for f in combo]
