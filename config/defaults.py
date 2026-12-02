@@ -1051,6 +1051,10 @@ PROSODY_PROFILES = {
     "cierre":     {"rate": "-6%", "pitch": "-2Hz",  "volume": "+0%", "pause_after_ms": 500, "pause_before_ms": 0},
 }
 
+# Versión de PROSODY_PROFILES. Subirla fuerza a reemplazar una copia
+# antigua guardada en la DB (perfiles lentos y sin pause_before_ms).
+PROSODY_PROFILES_VERSION = 2
+
 # Cómo combinar el rate/pitch del canal con el delta del tono (N7).
 # "add"  → se SUMAN (recomendado: una revelación acelera la voz base del canal)
 # "replace" → el tono sustituye el valor del canal (comportamiento anterior)

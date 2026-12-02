@@ -1688,7 +1688,9 @@ class ThumbnailMaker:
         # ── Dark gradient overlay ───────────────────────────────
         overlay = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
         draw_overlay = ImageDraw.Draw(overlay)
-        gradient_opacity = min(comp["gradient_opacity"], self.max_gradient_opacity)
+        # Tope duro 110 (dic 2026): la config puede arrastrar 130 y el
+        # gradiente aplastaba la mitad inferior de la miniatura.
+        gradient_opacity = min(comp["gradient_opacity"], self.max_gradient_opacity, 110)
         gradient_start = comp["gradient_start_pct"]
         if comp.get("gradient_inverted"):
             # Dark band at the TOP (text sits at the top).

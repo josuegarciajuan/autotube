@@ -243,6 +243,15 @@ def _merge_policy_dict(defaults: object, db_value: object, python_value: object)
     return merged
 
 
+def safe_channel_profiles(py_mod: object) -> dict:
+    """PROSODY_PROFILES definidos explícitamente en el módulo del canal."""
+    try:
+        value = getattr(py_mod, "PROSODY_PROFILES", None)
+    except Exception:  # pragma: no cover - defensivo
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _merge_configs(
     py_mod: object,
     db_config: dict | None,
@@ -368,6 +377,37 @@ def _merge_configs(
                 if isinstance(sub_val, tuple) and isinstance(merged_sub, list):
                     merged[key][sub_key] = tuple(merged_sub)
 
+    # ── PROSODY_PROFILES versionadas (dic 2026) ────────────────────
+    # Si la copia de la DB es anterior a la versión actual (perfiles lentos y
+    # sin pause_before_ms), mandan los defaults hasta que el panel guarde una
+    # versión nueva. Así la prosodia corregida llega a producción sin tocar
+    # la base de datos a mano y las ediciones posteriores del panel siguen
+    # teniendo prioridad.
+    try:
+        from config import defaults as _defaults_mod
+        _cur_version = int(getattr(_defaults_mod, "PROSODY_PROFILES_VERSION", 0) or 0)
+        # OJO: hay que mirar la versión de la DB, no la de ``merged`` — los
+        # defaults ya aportan la versión actual y enmascararían la copia vieja.
+        _db_version = None
+        for _k, _v in (db_config or {}).items():
+            if str(_k).upper() == "PROSODY_PROFILES_VERSION":
+                _db_version = _v
+                break
+        try:
+            _db_version = int(_db_version) if _db_version is not None else 0
+        except (TypeError, ValueError):
+            _db_version = 0
+        if _cur_version and _db_version < _cur_version:
+            _fresh = dict(getattr(_defaults_mod, "PROSODY_PROFILES", {}) or {})
+            _channel_profiles = safe_channel_profiles(py_mod)
+            if _channel_profiles:
+                _fresh = _merge_policy_dict(None, _fresh, _channel_profiles)
+            if _fresh:
+                merged["PROSODY_PROFILES"] = _fresh
+                merged["PROSODY_PROFILES_VERSION"] = _cur_version
+    except Exception:  # pragma: no cover - defensivo, nunca bloquea la config
+        pass
+
     return SimpleNamespace(**merged)
 
 
@@ -429,6 +469,20 @@ def sync_config_to_db(slug: str, merge_mode: bool = False) -> dict | None:
         return None
 
     safe: dict[str, object] = {}
+    # Claves que viven en defaults.py (no en el módulo del canal). Sin esto,
+    # una copia antigua en la DB de PROSODY_PROFILES nunca se actualizaba: el
+    # merge superficial conservaba los perfiles viejos (lentos y sin
+    # pause_before_ms) y la prosodia nueva no llegaba a producción.
+    try:
+        from config import defaults as _defaults_mod
+        _pp = getattr(_defaults_mod, "PROSODY_PROFILES", None)
+        if isinstance(_pp, dict):
+            safe["PROSODY_PROFILES"] = dict(_pp)
+        _ppv = getattr(_defaults_mod, "PROSODY_PROFILES_VERSION", None)
+        if _ppv is not None:
+            safe["PROSODY_PROFILES_VERSION"] = _ppv
+    except Exception:  # pragma: no cover - defensivo
+        pass
     for name, value in vars(py_mod).items():
         if name.startswith("_"):
             continue
@@ -473,7 +527,10 @@ def sync_config_to_db(slug: str, merge_mode: bool = False) -> dict | None:
                     merged[key] = value
             # Policy mappings are merged recursively: Python wins on keys it
             # defines, while DB-only nested settings remain available.
-            for policy_key in ("MEDIA_STRATEGY", "CROSS_PLATFORM"):
+            # PROSODY_PROFILES también: la copia de la DB puede arrastrar
+            # perfiles antiguos (lentos y sin pause_before_ms) y, al ser una
+            # clave ya existente, el merge superficial los conservaba.
+            for policy_key in ("MEDIA_STRATEGY", "CROSS_PLATFORM", "PROSODY_PROFILES"):
                 if policy_key in safe:
                     merged[policy_key] = _merge_policy_dict(
                         None, existing_db.get(policy_key), safe[policy_key]
@@ -491,7 +548,7 @@ def sync_config_to_db(slug: str, merge_mode: bool = False) -> dict | None:
                         "alternate_pattern", "alternate_offset"):
                 if key in existing_db and key not in safe:
                     safe[key] = existing_db[key]
-            for policy_key in ("MEDIA_STRATEGY", "CROSS_PLATFORM"):
+            for policy_key in ("MEDIA_STRATEGY", "CROSS_PLATFORM", "PROSODY_PROFILES"):
                 if policy_key in safe and policy_key in existing_db:
                     safe[policy_key] = _merge_policy_dict(
                         None, existing_db[policy_key], safe[policy_key]
