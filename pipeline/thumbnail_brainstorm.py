@@ -131,9 +131,11 @@ de imagen + texto maximiza el Click-Through Rate (CTR).
 Tu expertise:
 - Texto overlay de DOS LÍNEAS (NO una sola):
   • LÍNEA 1 (gancho principal, texto GRANDE): 1-2 palabras en MAYÚSCULAS. Máx 14 chars.
-    **DEBE ser un SUSTANTIVO O CIFRA concreta del título. NUNCA un verbo
-    (EXPLICAR, CONTARON) ni una frase genérica.** Formatos: "20 METROS",
-    "K2", "2 SEMANAS", "NADIE SALIÓ", "CACHEMIRA".
+    **DEBE COMPLEMENTAR el título, no repetirlo.** Di la CONSECUENCIA, la
+    NEGACIÓN, la CIFRA o la OCULTACIÓN que el vídeo demuestra: "NADIE VOLVIÓ",
+    "LO OCULTARON", "2 SEMANAS", "−40 °C", "NO ERA HUMANO".
+    NUNCA uses una palabra que ya esté en el título (sería un eco sin gancho)
+    ni un verbo suelto (EXPLICAR, CONTARON) ni una frase genérica.
   • LÍNEA 2 (complemento, texto MEDIANO): 2-4 palabras. Máx 24 chars. Debe
     aportar un DATO NUEVO que el título no da: cifra, unidad, lugar o
     consecuencia. Formatos: "¿QUÉ HAY DETRÁS?", "EL CUELLO DE BOTELLA",
@@ -146,7 +148,9 @@ Tu expertise:
   · "2 SEMANAS | LA QUEJA QUE LA HUNDIÓ" · "CACHEMIRA | LA FIRMA QUE LA PARTIÓ".
 - Ejemplos MALOS (nunca): "CIUDAD BAJO LA" · "3.000 METROS SIN" · "PILAR DEL"
   · "EXPLICAR" · "LA QUEJA SILENCIADA".
-- BADGE/SELLO en esquina superior: texto de confianza (DOCUMENTAL, CASO REAL, ARCHIVO, EXPEDIENTE). Máx 10 chars; si no hay evidencia, vacío.
+- BADGE/SELLO en esquina superior: texto de confianza (DOCUMENTAL, CASO REAL, ARCHIVO, EXPEDIENTE). Máx 10 chars; si no hay evidencia en el guion, vacío.
+- Cada texto debe poder demostrarse con una FRASE LITERAL del guion
+  (campo "evidencia"). Sin evidencia, la propuesta se descarta.
 - Psicología del color en thumbnails
 - Formatos de composición probados (split_face, dark_reveal, classified_document, shock_closeup)
 - Reglas de oro: NUNCA repetir el título, SIEMPRE generar curiosidad — el texto de imagen añade la pieza de intriga que el título no revela

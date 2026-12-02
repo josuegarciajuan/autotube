@@ -1,3 +1,59 @@
+## 2026-12-02 — Calidad de vídeo y packaging: narración, escenas, thumbnails y títulos
+
+Diagnóstico (3 mesas de expertos + datos de 30 guiones, 60 miniaturas y CTR real)
+y arreglos. Spec: `specs/calidad-narracion-escenas-packaging.md`.
+
+**Causa raíz compartida.** El etiquetado del guion (`_enrich_block_fields_batch`)
+pedía 5 bloques devolviendo el TEXTO completo con `max_tokens=2048`: la respuesta
+se truncaba, el número de bloques no cuadraba y el lote entero se descartaba. Eso
+(a) dejaba `tono` vacío en el 38 % de los bloques (voz plana) y (b) ponía el
+TÍTULO del vídeo como `search_query_en` en 40-95 % de las escenas (assets sin
+relación con lo narrado).
+
+- **Etiquetado compacto** (`pipeline/script_generator.py`): lotes de 3, sin
+  devolver texto, emparejado por `idx`, respuestas parciales aceptadas y reintento
+  por bloque, `max_tokens=4096`. Fallback determinista por bloque (tipo/tono por
+  posición, query en inglés desde el contexto temático): **nunca el título**.
+  Flags: `ENRICH_COMPACT_BATCH` (True), `ENRICH_BLOCK_RETRIES` (1).
+- **Reglas de retención posicionales** (`prompts/base_prompts.py`): el playbook
+  completo sólo se inyecta al arranque; cada lote recibe la regla de su tramo
+  (0-30 s, 30 s-2 min, núcleo, giro, resolución) y la prohibición de reabrir el
+  gancho. Capítulos por presupuesto de palabras (no `completed_blocks//3`), así
+  que ya no se re-narra el desenlace. Reglas que aplanaban relajadas (hecho
+  concreto en 2 de cada 3 bloques, recreación marcada una vez, una pregunta por
+  micro-gancho, bloques de 60-200 palabras y frases alternas).
+- **Lint editorial** (`pipeline/narration_style_lint.py`): detecta muletillas
+  ("en los próximos minutos vas a descubrir" se repetía ~10 veces/guion,
+  "recapitulemos", "se especula"…) y 4-gramas repetidos, y reescribe sólo los
+  bloques señalados sin tocar cifras ni nombres. Flags:
+  `SCRIPT_STYLE_LINT_ENABLED`, `SCRIPT_STYLE_LINT_MAX_CALLS`.
+- **Prosodia** (`config/voice_resolver.py`, `config/defaults.py`): el delta del
+  tono se SUMA a la velocidad del canal (antes la sustituía), acotado a
+  [-20 %, +15 %]; perfiles recentrados (pitch hasta ±10 Hz) y `pause_before_ms`
+  (revelación 800 ms) como silencio real, sin afectar timestamps ni gate ASR.
+  `PROSODY_RATE_MODE`, `PROSODY_RATE_MIN_PCT/MAX_PCT`, `PROSODY_PITCH_MIN_HZ/MAX_HZ`.
+- **Escenas**: veto de queries en español o iguales al título
+  (`longform_visual/fragment_queries.py`); escenas de 3-6 s vía claves nuevas
+  `LONGFORM_{IMAGE,VIDEO}_SCENE_DURATION_{MIN,MAX}` (2-7 s, sólo long-form);
+  imagen de stock con paneo ANTES de la IA (`P04.2`, flag
+  `longform_visual_stock_before_ai`). Pipeline visual activado en canal2-5 (`longform_visual_optin`); la
+  evaluación conjunta de vídeo (P04.1) queda OFF: exige `P04_VIDEO_JOINT_EVAL=1`
+  más job id en el entorno, por diseño fail-closed.
+- **Títulos**: `pipeline/title_guard.py` (punto único de validación de título
+  completo) aplicado en `db.update_video` y en la subida; se rechazan títulos
+  cortados a mitad de frase en vez de recortarlos por caracteres.
+  `title_engine` permite 1-2 MAYÚSCULAS y los sufijos (REAL)/(CASO REAL)/
+  (DOCUMENTAL) cuando el caso es real documentado (`TITLE_ALLOW_REAL_SUFFIX`).
+- **Miniaturas**: `brighten_style_profile()` sanea los perfiles guardados en la
+  DB (saturación ≥1.10, viñeta ≤0.15, brillo ≥1.08, sufijo de imagen sin
+  «moody/desaturated» + sufijo brillante); post-proceso con auto-niveles, curva
+  S suave, levantado de sombras y gradiente sólo detrás del texto; QC con luma
+  objetivo 100-125 (`too_dark` por debajo de 85 o 35 % del área bajo luma 50);
+  tipografía Anton (OFL, `assets/fonts/`); L1 ya no se fuerza a una palabra del
+  título (≤1 palabra de contenido compartida) y se permiten las power words con
+  evidencia (NADIE, SECRETO, OCULTO, REAL, PROHIBIDO…).
+- Tests: `tests/test_calidad_narracion_escenas_packaging.py` (22 casos).
+
 ## 2026-10-26 — Reprogramación autoritativa asíncrona, recuperable y acotada
 
 - `POST /api/planning/full-replan/authoritative` devuelve **202** con `run_id`;

@@ -37,8 +37,16 @@ from pipeline.title_tokens import (
 logger = logging.getLogger(__name__)
 
 # ── Clickbait suffix detection (mirrors metadata_generator._SPAM_TITLE_SUFFIXES) ──
+def _is_documented_case(config, text: str) -> bool:
+    """True cuando el canal permite sufijos de caso real documentado."""
+    value = getattr(config, "TITLE_ALLOW_REAL_SUFFIX", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
 _CLICKBAIT_SUFFIX_RE = re.compile(
-    r"\(\s*(?:real|caso real|revelaci[oó]n|impactante|archivos cia|expediente)\s*\)",
+    r"\(\s*(?:real|caso real|documental|revelaci[oó]n|impactante|archivos cia|expediente)\s*\)",
     re.IGNORECASE,
 )
 
@@ -468,12 +476,22 @@ def score_title(title: str, script: dict, config, keyword_plan=None) -> tuple[in
         penalties["dangling_tail"] = -4
     if "|" in text or "[" in text or "]" in text:
         penalties["injected_suffix"] = -4
-    if len(uppercase_words(text)) > 1:
+    # Dic 2026: el gancho en mayúsculas es un recurso de CTR («NADIE salió
+    # con vida»). Se permiten hasta DOS palabras en mayúsculas.
+    if len(uppercase_words(text)) > 2:
         penalties["excessive_caps"] = -2
     if is_all_caps(text):
         penalties["all_caps"] = -5
-    if _CLICKBAIT_SUFFIX_RE.search(text):
-        penalties["clickbait_suffix"] = -3
+    suffix_match = _CLICKBAIT_SUFFIX_RE.search(text)
+    if suffix_match:
+        suffix = suffix_match.group(0).lower()
+        # (REAL)/(CASO REAL)/(DOCUMENTAL) se permiten cuando el caso es real
+        # documentado: son el patrón de los títulos con mejor CTR histórico.
+        allowed = "(real)" in suffix or "caso real" in suffix or "documental" in suffix
+        if allowed and _is_documented_case(config, text):
+            pass
+        else:
+            penalties["clickbait_suffix"] = -3
     # Language guard: avoid English titles on Spanish channels.
     try:
         from pipeline.title_language import is_title_language_ok
@@ -582,14 +600,18 @@ REGLAS OBLIGATORIAS:
   completa; NUNCA recortes una frase a la mitad ni dejes un conector o un
   verbo sin complemento al final. El gancho debe quedar en los primeros 40.
 - Capitalización: {_CAPS_INSTRUCTIONS.get(policy, _CAPS_INSTRUCTIONS["sentence"])}
-- Sin emojis. Sin sufijos tipo (REAL), (IMPACTANTE), (REVELACIÓN).
+- Sin emojis. PROHIBIDOS los sufijos vacíos (IMPACTANTE), (REVELACIÓN), (SHOCK).
+  PERMITIDOS si el vídeo documenta un caso real: (REAL), (CASO REAL), (DOCUMENTAL).
 - Prohibido terminar en preposición, artículo, conector o verbo transitivo sin objeto.
 - Prohibido usar '|' o '[' ']'.
-- Máximo UNA palabra en MAYÚSCULAS por título.
+- Permito hasta DOS palabras en MAYÚSCULAS para el gancho (p. ej. NADIE, REAL).
 - Un número/cifra/nombre propio al frente cuando exista.
-- Oculta la RESPUESTA, no el TEMA. ~80% premisa + 20% incógnita.
+- Oculta la RESPUESTA, no el TEMA. ~70% hecho concreto (nombre, lugar, cifra, año)
+  + 30% incógnita que el vídeo resuelve.
 - Una sola idea por título. Sin promesas que el vídeo no cumpla.
-- Gancho fuerte sin clickbait: tensión, contradicción o consecuencia real; nada de superlativos vacíos.
+- Curiosidad honesta: tensión, contradicción o consecuencia real. Power words
+  permitidas: nadie, secreto, oculto, prohibido, verdad, desapareció, sin rastro.
+  Prohibido: maldito, increíble, imposible, milagro, cura, superlativos sin dato.
 
 Responde SOLO con JSON: {{"candidates": ["título 1", "título 2", ...]}}"""
 

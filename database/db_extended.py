@@ -4670,11 +4670,58 @@ class ExtendedDatabase(Database):
                 "update_video(%s) ignored non-updatable columns: %s",
                 video_id, sorted(ignored),
             )
+        # ── Choke point de título (P1, dic 2026) ──────────────────
+        # Los títulos cortados a media frase («…las civilizaciones que
+        # borraron») se colaban por ~8 escritores distintos de titulo_final.
+        # Aquí se rechaza el valor inválido y se conserva el anterior.
+        if "titulo_final" in fields:
+            idx = fields.index("titulo_final")
+            candidate = values[idx]
+            guarded = self._guard_title(video_id, candidate)
+            if guarded is None:
+                fields.pop(idx)
+                values.pop(idx)
+                if not fields:
+                    logger.error(
+                        "update_video(%s): titulo_final rechazado y sin otros cambios",
+                        video_id,
+                    )
+                    return False
+            else:
+                values[idx] = guarded
+
         values.append(video_id)
         with self._connect() as conn:
             conn.execute(f"UPDATE videos SET {', '.join(fields)} WHERE id = ?", values)
             conn.commit()
         return True
+
+    def _guard_title(self, video_id: int, candidate):
+        """Devuelve un título publicable o None si no hay ninguno válido."""
+        try:
+            from pipeline.title_guard import guard_title_or_keep
+        except Exception:  # pragma: no cover - import defensivo
+            return candidate
+        current = None
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT titulo_final FROM videos WHERE id = ?", (video_id,)
+                ).fetchone()
+            if row:
+                current = row["titulo_final"] if not isinstance(row, tuple) else row[0]
+        except Exception:  # pragma: no cover - defensivo
+            current = None
+        if candidate == current:
+            return candidate
+        try:
+            kept = guard_title_or_keep(candidate, current, label=f"update_video({video_id})")
+        except Exception as exc:  # pragma: no cover - fail-open
+            logger.warning("title_guard falló para el vídeo %s: %s", video_id, exc)
+            return candidate
+        if kept is None:
+            return None
+        return kept
 
     def claim_upload_video(self, video_id: int, claimant: str) -> bool:
         """Atomically reserve an awaiting-upload video for one dispatcher."""

@@ -240,6 +240,15 @@ PROD_VIDEO_DURATION_MAX = 9
 #            current narrative phase defines no specific target.
 IMAGE_SCENE_DURATION_MIN = 5.0        # HARD minimum
 IMAGE_SCENE_DURATION_MAX = 7.0        # SOFT maximum
+
+# ── Escenas cortas de long-form (dic 2026) ───────────────────────────
+# La narración se subdivide en unidades de 1-2 frases y cada unidad es una
+# escena visual de 3-6 s (suelo 2 s, máximo flexible 7 s). Más escenas =
+# más variación visual y mejor correspondencia escena↔frase. Solo long-form.
+LONGFORM_IMAGE_SCENE_DURATION_MIN = 2.0
+LONGFORM_IMAGE_SCENE_DURATION_MAX = 7.0
+LONGFORM_VIDEO_SCENE_DURATION_MIN = 2.0
+LONGFORM_VIDEO_SCENE_DURATION_MAX = 7.0
 VIDEO_SCENE_DURATION_MIN = 4.0        # HARD minimum
 VIDEO_SCENE_DURATION_MAX = 6.0        # SOFT maximum
 IMAGE_SCENE_DEFAULT_TARGET = 5.5
@@ -934,11 +943,17 @@ THUMBNAIL_REQUIRE_TEXT = True
 # El feed muestra la miniatura a ~100 px de alto. Estos límites evitan los
 # defectos que destruían CTR: texto mutilado, sombras aplastadas, texto sobre
 # el sujeto y badges ilegibles.
-THUMBNAIL_MAX_DARK_RATIO = 0.55       # fallo si además la luma media es <55
-THUMBNAIL_MAX_GRADIENT_OPACITY = 130  # el gradiente ya no aplasta la imagen
-THUMBNAIL_MAX_VIGNETTE = 0.45
+THUMBNAIL_MAX_DARK_RATIO = 0.35       # fracción de píxeles < luma 50 tolerada
+THUMBNAIL_MAX_GRADIENT_OPACITY = 110  # el gradiente ya no aplasta la imagen
+THUMBNAIL_MAX_VIGNETTE = 0.15
 THUMBNAIL_CONTRAST_BOOST_MAX = 1.25   # sin el ×1.3 oculto del pipeline
-THUMBNAIL_SATURATION_MAX = 1.15
+THUMBNAIL_SATURATION_MAX = 1.35
+# ── Brillo objetivo (dic 2026) ──────────────────────────────────────
+# Medido: mediana de luma 63/255 en las últimas 60 miniaturas, sano 100-125.
+THUMBNAIL_TARGET_LUMA_MIN = 100
+THUMBNAIL_TARGET_LUMA_MAX = 125
+THUMBNAIL_MIN_LUMA = 85               # por debajo se re-procesa más brillante
+THUMBNAIL_MIN_SATURATION = 1.10       # suelo de color de miniatura
 THUMBNAIL_SALIENT_CROP = True         # recorte 16:9 centrado en el sujeto
 THUMBNAIL_TEXT_PANEL_MODE = "auto"    # auto | always | never
 THUMBNAIL_TEXT_PANEL_OPACITY = 120
@@ -1016,19 +1031,38 @@ TONO_CATALOG = [
 # Perfil de prosodia por tono. Heredable y sobrescribible por canal.
 #   rate/pitch/volume: strings estilo edge-tts ("-18%", "+3Hz", "+2%")
 #   pause_after_ms: silencio insertado tras el segmento (expresividad)
+#   pause_before_ms: silencio ANTES del segmento (golpe dramático)
+#
+# Recentrado (dic 2026): los 11 perfiles anteriores frenaban casi siempre
+# (8 de 11 con rate negativo, hasta -18%) y movían el pitch ±1-4 Hz, así que
+# la narración salía lenta y plana. Ahora la media de rate ronda 0, el rango
+# de pitch llega a ±10 Hz y las revelaciones llevan pausa previa.
 PROSODY_PROFILES = {
-    "neutro":     {"rate": "+0%",  "pitch": "+0Hz", "volume": "+0%", "pause_after_ms": 250},
-    "suspense":   {"rate": "-18%", "pitch": "-3Hz", "volume": "+0%", "pause_after_ms": 600},
-    "misterio":   {"rate": "-14%", "pitch": "-2Hz", "volume": "+0%", "pause_after_ms": 500},
-    "tension":    {"rate": "-10%", "pitch": "-1Hz", "volume": "+2%", "pause_after_ms": 300},
-    "revelacion": {"rate": "+8%",  "pitch": "+2Hz", "volume": "+3%", "pause_after_ms": 250},
-    "asombro":    {"rate": "+4%",  "pitch": "+4Hz", "volume": "+2%", "pause_after_ms": 350},
-    "tristeza":   {"rate": "-16%", "pitch": "-4Hz", "volume": "-2%", "pause_after_ms": 700},
-    "esperanza":  {"rate": "-4%",  "pitch": "+1Hz", "volume": "+0%", "pause_after_ms": 400},
-    "reflexion":  {"rate": "-12%", "pitch": "-1Hz", "volume": "+0%", "pause_after_ms": 600},
-    "enfasis":    {"rate": "-6%",  "pitch": "+1Hz", "volume": "+4%", "pause_after_ms": 300},
-    "cierre":     {"rate": "-8%",  "pitch": "+0Hz", "volume": "+0%", "pause_after_ms": 500},
+    "neutro":     {"rate": "+0%", "pitch": "+0Hz",  "volume": "+0%", "pause_after_ms": 250, "pause_before_ms": 0},
+    "suspense":   {"rate": "-8%", "pitch": "-6Hz",  "volume": "+0%", "pause_after_ms": 600, "pause_before_ms": 300},
+    "misterio":   {"rate": "-5%", "pitch": "-4Hz",  "volume": "+0%", "pause_after_ms": 500, "pause_before_ms": 200},
+    "tension":    {"rate": "+6%", "pitch": "+2Hz",  "volume": "+3%", "pause_after_ms": 300, "pause_before_ms": 0},
+    "revelacion": {"rate": "-4%", "pitch": "+8Hz",  "volume": "+6%", "pause_after_ms": 350, "pause_before_ms": 800},
+    "asombro":    {"rate": "+5%", "pitch": "+10Hz", "volume": "+4%", "pause_after_ms": 350, "pause_before_ms": 200},
+    "tristeza":   {"rate": "-10%", "pitch": "-8Hz", "volume": "-2%", "pause_after_ms": 700, "pause_before_ms": 150},
+    "esperanza":  {"rate": "+2%", "pitch": "+3Hz",  "volume": "+0%", "pause_after_ms": 400, "pause_before_ms": 0},
+    "reflexion":  {"rate": "-6%", "pitch": "-3Hz",  "volume": "+0%", "pause_after_ms": 600, "pause_before_ms": 250},
+    "enfasis":    {"rate": "-8%", "pitch": "+5Hz",  "volume": "+6%", "pause_after_ms": 300, "pause_before_ms": 350},
+    "cierre":     {"rate": "-6%", "pitch": "-2Hz",  "volume": "+0%", "pause_after_ms": 500, "pause_before_ms": 0},
 }
+
+# Cómo combinar el rate/pitch del canal con el delta del tono (N7).
+# "add"  → se SUMAN (recomendado: una revelación acelera la voz base del canal)
+# "replace" → el tono sustituye el valor del canal (comportamiento anterior)
+PROSODY_RATE_MODE = "add"
+# Límites del rate efectivo tras combinar (evita voces arrastradas o atropelladas).
+PROSODY_RATE_MIN_PCT = -20
+PROSODY_RATE_MAX_PCT = 15
+# Límites del pitch efectivo (por encima de ±15 Hz suena robótico).
+PROSODY_PITCH_MIN_HZ = -15
+PROSODY_PITCH_MAX_HZ = 15
+# Pausa entre bloques: varía con el tono en vez de ser fija.
+TONO_BLOCK_PAUSE_ENABLED = True
 
 # ═══════════════════════════════════════════════════════════════════
 # DYNAMIC VIDEOS PER DAY (auto-adjust by recovery planner)

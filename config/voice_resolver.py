@@ -283,13 +283,68 @@ def resolve_prosody(
 
     resolved_tono = normalize_tono(config, tono=tono, emocion=emocion, tipo=tipo, texto=texto)
     profile = profiles.get(resolved_tono, {}) or {}
+
+    mode = str(_get(config, "PROSODY_RATE_MODE", "add") or "add").strip().lower()
+    if mode == "add":
+        # El delta del tono se SUMA a la voz del canal en vez de sustituirla:
+        # antes, con canal5 a -12% y un perfil de tono de +8%, la revelación
+        # se narraba un 20% MÁS RÁPIDA que la base... o se perdía del todo.
+        rate = _combine_prosody(
+            base_rate, profile.get("rate", "+0%"), "%",
+            _get(config, "PROSODY_RATE_MIN_PCT", -20),
+            _get(config, "PROSODY_RATE_MAX_PCT", 15),
+        )
+        pitch = _combine_prosody(
+            base_pitch, profile.get("pitch", "+0Hz"), "Hz",
+            _get(config, "PROSODY_PITCH_MIN_HZ", -15),
+            _get(config, "PROSODY_PITCH_MAX_HZ", 15),
+        )
+        volume = _combine_prosody(base_volume, profile.get("volume", "+0%"), "%", -50, 50)
+    else:
+        rate = profile.get("rate", base_rate)
+        pitch = profile.get("pitch", base_pitch)
+        volume = profile.get("volume", base_volume)
+
     return {
         "tono": resolved_tono,
-        "rate": profile.get("rate", base_rate),
-        "pitch": profile.get("pitch", base_pitch),
-        "volume": profile.get("volume", base_volume),
+        "rate": rate,
+        "pitch": pitch,
+        "volume": volume,
         "pause_after_ms": int(profile.get("pause_after_ms", 0) or 0),
+        # Golpe dramático: silencio ANTES del segmento (p.ej. revelación).
+        "pause_before_ms": int(profile.get("pause_before_ms", 0) or 0),
     }
+
+
+_NUM_UNIT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*(%|Hz)?")
+
+
+def _parse_prosody_value(value: Any, unit: str) -> float:
+    """Parse "-12%" / "+8%" / "+6Hz" into a number in ``unit``."""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    match = _NUM_UNIT_RE.match(str(value).strip())
+    return float(match.group(1)) if match else 0.0
+
+
+def _combine_prosody(
+    base: Any, delta: Any, unit: str, low: Any, high: Any,
+) -> str:
+    """Sum the channel's base value and the tone delta, clamped."""
+    try:
+        total = _parse_prosody_value(base, unit) + _parse_prosody_value(delta, unit)
+        total = max(float(low), min(float(high), total))
+    except (TypeError, ValueError):  # pragma: no cover - defensivo
+        return base if base is not None else (f"+0{unit}")
+    sign = "+" if total >= 0 else ""
+    if unit == "%":
+        return f"{sign}{round(total)}{unit}"
+    # Hz: sin decimales si es entero
+    val = round(total, 1)
+    val = int(val) if float(val).is_integer() else val
+    return f"{sign}{val}{unit}" if total >= 0 else f"{val}{unit}"
 
 
 def _normalized_words(text: str) -> list[str]:
@@ -384,6 +439,7 @@ def split_block_segments(
                 "pitch": pros["pitch"],
                 "volume": pros["volume"],
                 "pause_after_ms": pros["pause_after_ms"],
+                "pause_before_ms": pros.get("pause_before_ms", 0),
             })
 
     if max_segments and max_segments > 0 and len(merged) > max_segments:

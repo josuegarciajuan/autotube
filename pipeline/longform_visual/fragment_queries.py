@@ -184,6 +184,8 @@ class FragmentQueryStats:
     invalid_queries: int = 0
     inherited_fallbacks: int = 0
     deterministic_fallbacks: int = 0
+    # Herencias descartadas por ser el título del vídeo o una query en español
+    invalid_inherited: int = 0
     usage: Any = "unknown"
     errors_detail: list[str] = field(default_factory=list)
 
@@ -230,6 +232,8 @@ class _FragmentInput:
     block_text: str = ""
     previous_text: str = ""
     next_text: str = ""
+    # Título del vídeo: nunca puede ser la query visual de una escena.
+    video_title: str = ""
 
 
 class _BatchResponseError(ValueError):
@@ -374,6 +378,13 @@ def _build_fragment_inputs(
 ) -> list[_FragmentInput]:
     lookup = _context_lookup(narrative_context)
     query_lookup = _context_query_lookup(narrative_context)
+    video_title = ""
+    if isinstance(narrative_context, Mapping):
+        video_title = _as_text(
+            narrative_context.get("title")
+            or narrative_context.get("video_title")
+            or narrative_context.get("titulo")
+        )
     locals_: list[str] = []
     parents: list[str] = []
     inputs: list[_FragmentInput] = []
@@ -393,6 +404,7 @@ def _build_fragment_inputs(
                     _scene_inherited_query(scene)
                     or query_lookup.get(parent, "")
                 ),
+                video_title=video_title,
             )
         )
 
@@ -716,6 +728,45 @@ def _clean_inherited(query: str) -> str:
     return text.strip()
 
 
+_ES_QUERY_STOPWORDS = frozenset("""
+    el la los las un una unos unas de del al y o pero que en con por para se su
+    sus le les lo como mas muy sin sobre entre cuando donde porque aunque tras
+    desde hasta este esta estos estas ese esa esos esas no ni ya tambien solo
+    mas
+""".split())
+
+
+def _looks_spanish(text: str) -> bool:
+    """True when the query looks Spanish (useless for EN stock providers)."""
+    words = re.findall(r"[a-záéíóúñü]+", str(text or "").lower())
+    if not words:
+        return True
+    hits = sum(1 for w in words if w in _ES_QUERY_STOPWORDS)
+    accent = any(ch in "áéíóúñ¿¡" for ch in str(text or "").lower())
+    return accent or (len(words) >= 3 and hits / len(words) >= 0.34)
+
+
+def _is_title_like(query: str, video_title: str) -> bool:
+    """True when the query is the video title (or very close to it).
+
+    El etiquetado fallido ponía el TÍTULO del vídeo como ``search_query_en``;
+    todas las escenas heredaban esa consulta y acababan con assets que no
+    tenían nada que ver con lo narrado (40-95 % de las escenas medidas).
+    """
+    q = str(query or "").strip().lower()
+    t = str(video_title or "").strip().lower()
+    if not q:
+        return True
+    if t and q == t:
+        return True
+    if t:
+        qw = set(re.findall(r"\w+", q))
+        tw = set(re.findall(r"\w+", t))
+        if tw and len(qw & tw) / len(tw) >= 0.6:
+            return True
+    return False
+
+
 def _deterministic_query(
     item: _FragmentInput,
     theme_context: Any,
@@ -773,6 +824,12 @@ def _fallback_query(
     stats.fallbacks += 1
 
     inherited = _clean_inherited(item.inherited_query)
+    if inherited and _looks_spanish(inherited):
+        stats.invalid_inherited += 1
+        inherited = ""
+    if inherited and _is_title_like(inherited, item.video_title):
+        stats.invalid_inherited += 1
+        inherited = ""
     if inherited:
         fitted = fit_query(inherited, max_chars)
         if fitted:

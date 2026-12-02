@@ -1008,6 +1008,22 @@ class YouTubeUploader:
         content_type: str = "long",
         manual_override: bool = False,
     ) -> dict:
+        # ── Última defensa del título (P1, dic 2026) ──────────────
+        # Nunca se sube un título cortado a mitad de frase: si el candidato no
+        # es publicable se rechaza en vez de publicarlo.
+        try:
+            from pipeline.title_guard import finalize_title
+            guarded = finalize_title(title, label="youtube_upload.upload")
+            if guarded is None:
+                logger.error("Título no publicable y sin alternativa: %r", title)
+                raise ValueError(f"título no publicable: {title!r}")
+            if guarded != title:
+                logger.warning("Título corregido antes de subir: %r → %r", title, guarded)
+                title = guarded
+        except ValueError:
+            raise
+        except Exception as exc:  # pragma: no cover - fail-open
+            logger.warning("title_guard no disponible en la subida: %s", exc)
         """Upload video to YouTube.
 
         - Resumable upload with 256KB chunks
@@ -1511,6 +1527,15 @@ class YouTubeUploader:
         clean = " ".join(str(title or "").split())[:100]
         if not clean:
             raise ValueError("title cannot be empty")
+        # P1: un título cortado a mitad de frase no se publica ni se actualiza.
+        try:
+            from pipeline.title_guard import is_publishable_title
+            if not is_publishable_title(clean):
+                raise ValueError(f"título no publicable: {clean!r}")
+        except ValueError:
+            raise
+        except Exception:  # pragma: no cover - fail-open
+            pass
         client = self._egress_client()
         if client is not None:
             res = client.api_call("set_title", {"kwargs": {

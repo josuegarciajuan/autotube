@@ -25,7 +25,7 @@ class TestGenerateV2:
         calls = [0]
         original = sg._generate_blocks_batch
 
-        def mock_batch(item, prev, guidance, source, outline=None, batch_num=0):
+        def mock_batch(item, prev, guidance, source, outline=None, batch_num=0, **kw):
             idx = calls[0]
             calls[0] += 1
             if idx < len(batch_results):
@@ -156,7 +156,7 @@ class TestV2WithOutline:
     def _mock_batches(self, sg, batch_results, palabras_objetivo=500):
         """Mock _generate_blocks_batch and _enrich_blocks."""
         calls = [0]
-        def mock_batch(item, prev, guidance, source, outline=None, batch_num=0):
+        def mock_batch(item, prev, guidance, source, outline=None, batch_num=0, **kw):
             idx = calls[0]
             calls[0] += 1
             if idx < len(batch_results):

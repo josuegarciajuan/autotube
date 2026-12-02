@@ -56,10 +56,20 @@ VIDEO_DURATION_DISCREPANCY_MIN = 3
 
 # Scene pacing — MIN is hard (never violated), MAX is soft (exceeded only
 # to respect MIN; logged as a soft exception by the scene planner).
+
 IMAGE_SCENE_DURATION_MIN = 6.0
 IMAGE_SCENE_DURATION_MAX = 8.0
 VIDEO_SCENE_DURATION_MIN = 4.0
 VIDEO_SCENE_DURATION_MAX = 7.0
+
+# Escenas cortas de long-form (dic 2026): la segmentación semántica
+# usa estas claves para dejar escenas de 3-6 s (máx. 7 s, suelo 2 s).
+# Son claves nuevas (la DB las recibe al arrancar) y solo afectan
+# al long-form: los shorts tienen su propia segmentación.
+LONGFORM_IMAGE_SCENE_DURATION_MIN = 2.0
+LONGFORM_IMAGE_SCENE_DURATION_MAX = 7.0
+LONGFORM_VIDEO_SCENE_DURATION_MIN = 2.0
+LONGFORM_VIDEO_SCENE_DURATION_MAX = 7.0
 
 CANAL_TONE = (
     "Preciso, clinico y profundamente humano. Narrativa documental que "
@@ -278,6 +288,13 @@ MEDIA_STRATEGY = {
     "ken_burns_zoom_min": 4, "ken_burns_zoom_max": 10,
     "crossfade_min": 0.3, "crossfade_max": 0.7,
     "ai_image_fallback": True, "ai_max_per_video": 5,
+    # ── Pipeline visual de long-form (dic 2026, plan e576b0f8) ────────
+    # Segmentación semántica por frase, query visual LLM por subescena,
+    # evaluación conjunta de vídeo entre proveedores, imagen de stock con
+    # paneo antes que la IA y cadena estricta hasta Pollo AI.
+    # Kill-switch por canal: poner longform_visual_optin=False y reiniciar.
+    "longform_visual_optin": True,
+    "longform_visual_stock_before_ai": True,
 }
 
 # Intro / Outro

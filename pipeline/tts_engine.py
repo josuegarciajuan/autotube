@@ -464,6 +464,17 @@ class TTSEngine:
                 if not clean_text:
                     continue
 
+                # Golpe dramático: silencio ANTES del segmento (revelaciones).
+                # Es silencio real, no texto, así que los timestamps y el gate
+                # ASR siguen midiendo exactamente la narración.
+                pre_pause_ms = int(seg.get("pause_before_ms", 0) or 0)
+                if pre_pause_ms > 0 and temp_segments:
+                    temp_segments.append(
+                        AudioSegment.silent(duration=pre_pause_ms,
+                                            frame_rate=temp_segments[-1].frame_rate)
+                    )
+                    cumulative_offset_ms = round(cumulative_offset_ms + pre_pause_ms, 1)
+
                 logger.info(
                     "    seg %d/%d tono=%s rate=%s pitch=%s pause=%dms text=%d chars",
                     si + 1, len(segments), seg.get("tono"), rate, pitch,

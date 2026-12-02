@@ -130,11 +130,19 @@ def test_rubric_penalizes_excessive_and_all_caps():
 
 
 def test_rubric_penalizes_injected_suffix_and_clickbait():
+    """Dic 2026: (REAL)/(CASO REAL)/(DOCUMENTAL) se permiten si el caso es
+    real documentado (patrón de los títulos con mejor CTR histórico); los
+    sufijos vacíos siguen penalizados."""
     cfg = _cfg()
     _score, breakdown = score_title(
-        "El caso de 1987 en Madrid (REAL)", {}, cfg
+        "El caso de 1987 en Madrid (REVELACIÓN)", {}, cfg
     )
     assert "clickbait_suffix" in breakdown["penalties"]
+
+    _ok_score, ok_breakdown = score_title(
+        "El caso de 1987 en Madrid (REAL)", {}, cfg
+    )
+    assert "clickbait_suffix" not in ok_breakdown["penalties"]
 
     _score2, breakdown2 = score_title(
         "El caso de 1987 en Madrid | cierre", {}, cfg

@@ -45,17 +45,33 @@ def test_split_overlay_text_two_lines():
     assert split_overlay_text("SOLO UNA LINEA") == ("SOLO UNA LINEA", "")
 
 
-def test_build_spec_anchors_l1_to_title_term():
+def test_build_spec_l1_complements_title_instead_of_repeating_it():
+    """Dic 2026: L1 ya NO se fuerza a una palabra del título.
+
+    Antes L1 debía compartir un término con el título y acababa siendo un eco
+    ("BOSQUE", "ENIGMA", "ÁFRICA"). Ahora un gancho que no repite el título se
+    respeta tal cual, y sólo se descarta cuando es un calco exacto.
+    """
+    title = "La expedición Franklin desapareció en el hielo"
     spec = build_overlay_spec(
-        title="La expedición Franklin desapareció en el hielo",
+        title=title,
         cfg=_cfg(),
-        raw_l1="ALGO RARO",      # shares no term with the title
+        raw_l1="ALGO RARO",      # no comparte términos: es un gancho propio
         raw_l2="nadie volvió a verlos",
     )
-    terms = set(title_terms("La expedición Franklin desapareció en el hielo"))
-    assert set(title_terms(spec.l1)) & terms
+    terms = set(title_terms(title))
+    assert spec.l1 == "ALGO RARO"
+    assert not (set(title_terms(spec.l1)) & terms)
     assert len(spec.l1) <= 14
     assert spec.l1 == spec.l1.upper()
+
+    # Un eco del título (una sola palabra que ya está en él) no se usa como
+    # gancho: se descarta y, si no hay nada mejor, se conserva el L2 con dato.
+    echo = build_overlay_spec(
+        title="La ciudad secreta del bosque", cfg=_cfg(),
+        raw_l1="BOSQUE", raw_l2="1700 AÑOS",
+    )
+    assert echo.l1 == "" and echo.l2 == "1700 AÑOS"
 
 
 def test_build_spec_l2_does_not_repeat_title_or_l1():

@@ -43,11 +43,23 @@ _WEAK_SALIENT = frozenset(normalize(w) for w in (
     "caso", "casos", "historia", "historias", "video", "videos",
 ))
 
+# Vetos DUROS: palabras que no aportan y/o prometen lo que el vídeo no
+# puede pagar. Siguen prohibidas siempre.
 _DEFAULT_CLICHES = (
-    "oculto", "oculta", "real", "prohibido", "impactante", "increible",
-    "increíble", "secreto", "secreta", "nadie", "exclusivo", "inedito",
-    "inédito", "shock", "impensable", "caso real", "archivo", "expediente",
+    "impactante", "increible", "increíble", "maldito", "maldita",
+    "imposible", "shock", "exclusivo", "exclusiva", "inedito", "inédito",
+    "impensable", "milagro", "cura", "curado", "curada",
 )
+
+# Power words PERMITIDAS (decisión del usuario, dic 2026): son las que
+# produjeron los mejores CTR históricos («La posada donde NADIE salía con
+# vida (REAL)» = 10,7 %). Solo valen si el guion las respalda; el brief exige
+# `evidencia` literal y el título/sufijo se valida contra el caso real.
+POWER_WORDS = frozenset(normalize(w) for w in (
+    "nadie", "secreto", "secreta", "oculto", "oculta", "ocultaron", "real",
+    "prohibido", "prohibida", "verdad", "desaparecio", "desapareció",
+    "sin rastro", "nunca", "ultimo", "último", "archivo", "expediente",
+))
 
 _DEFAULT_BUDGETS = {"l1": 14, "l2": 24, "badge": 14}
 
@@ -137,6 +149,7 @@ _VAGUE_L2_TOKENS = frozenset(normalize(w) for w in (
     "misterioso", "misteriosa", "inexplicable", "inexplicables", "nadie",
     "shock", "impensable", "exclusivo", "exclusiva", "verdad", "terrible",
     "aterrador", "aterradora", "sorprendente", "alucinante",
+    "caso", "casos", "archivo", "archivos", "expediente", "expedientes",
 ))
 
 # Consequence/measure markers that make an L2 line worth painting.
@@ -287,24 +300,32 @@ def build_overlay_spec(
     budgets = overlay_budgets(cfg)
     l1 = _truncate_words(" ".join(str(raw_l1 or "").replace("|", " ").split()), budgets["l1"])
     l2 = _truncate_words(" ".join(str(raw_l2 or "").replace("|", " ").split()), budgets["l2"])
+    l1_original = l1  # candidato de respaldo: la miniatura nunca queda sin texto
 
     terms = title_terms(title)
+    title_set = set(terms)
     l1_tokens = set(_tokens(l1))
-    if terms and not (l1_tokens & set(terms)):
-        # L1 no ancla al título. Sustitución en cascada (Fase 2):
-        # 1) palabras del subject_noun que SÍ aparecen en el título (ancla
-        #    al tema, no al brief genérico);
-        # 2) el término saliente de calidad (nunca "QUIÉN"/"HMS");
-        # 3) conservar el L1 original — mejor el gancho del LLM que basura.
-        anchor = ""
-        sn_words = [w for w in str(subject_noun or "").split()
-                    if normalize(w) in set(terms)]
-        if sn_words:
-            anchor = " ".join(sn_words[:2])
-        if not anchor:
-            anchor = _salient_title_term(title, terms)
-        if anchor:
-            l1 = _truncate_words(anchor.upper(), budgets["l1"])
+
+    # ── Regla invertida (dic 2026) ──────────────────────────────────
+    # Antes L1 DEBÍA compartir una palabra con el título, así que acababa
+    # siendo un eco del título («BOSQUE», «ENIGMA», «ÁFRICA», «HISTORIA»):
+    # cero brecha de curiosidad. Ahora L1 debe COMPLEMENTARLO. Se rechaza
+    # solo cuando es un calco (todo su contenido está en el título) o cuando
+    # es una única palabra que ya está en el título.
+    if l1:
+        content_l1 = [t for t in _tokens(l1) if t not in _STOPWORDS]
+        if content_l1:
+            shared = [t for t in content_l1 if t in title_set]
+            has_data = any(ch.isdigit() for ch in l1)
+            is_echo = (
+                not has_data and len(shared) == len(content_l1)       # todo repetido
+            ) or (
+                not has_data and len(content_l1) == 1 and bool(shared)  # una palabra del título
+            )
+            if is_echo:
+                # Sin gancho propio: se descarta para que el writer use L2 o el
+                # brief del LLM aporte la consecuencia real.
+                l1 = ""
 
     # L2 debe añadir información. Fase 2: la decisión es SOBRE LA FRASE
     # COMPLETA — nunca poda token a token (dejaba restos gramaticales tipo
@@ -328,6 +349,11 @@ def build_overlay_spec(
             # adds no number, unit, place or consequence. Painting it only
             # steals space from the subject, so L1 carries the hook alone.
             l2 = ""
+
+    if not l1 and not l2 and l1_original:
+        # Sin gancho complementario ni dato nuevo: antes que una miniatura
+        # muda se conserva el L1 truncado (siempre es una frase completa).
+        l1 = l1_original
 
     if not emphasis:
         joined = _tokens(f"{l1} {l2}")

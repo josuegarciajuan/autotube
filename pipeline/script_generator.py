@@ -1449,10 +1449,67 @@ class ScriptGenerator:
             logger.warning("_generate_outline failed: %s", exc)
             return None
 
+    def _lint_and_repair_blocks(self, bloques: list[dict]) -> list[dict]:
+        """Detecta muletillas/n-gramas repetidos y reescribe solo esos bloques."""
+        try:
+            from pipeline import narration_style_lint as lint
+        except Exception:  # pragma: no cover - defensivo
+            return bloques
+        enabled = getattr(self.canal_config, "SCRIPT_STYLE_LINT_ENABLED", True)
+        if isinstance(enabled, str):
+            enabled = enabled.strip().lower() not in ("0", "false", "no", "off", "")
+        if not enabled:
+            return bloques
+        try:
+            report = lint.lint_script(bloques)
+        except Exception as exc:  # pragma: no cover - defensivo
+            logger.warning("lint de estilo falló (se continúa): %s", exc)
+            return bloques
+
+        if report["cliches"] or report["ngrams"]:
+            logger.info(
+                "lint: %d muletillas, %d n-gramas repetidos, %d bloques señalados",
+                len(report["cliches"]), len(report["ngrams"]),
+                len(report["blocks_flagged"]),
+            )
+
+        try:
+            max_calls = int(getattr(self.canal_config, "SCRIPT_STYLE_LINT_MAX_CALLS", 6))
+        except (TypeError, ValueError):
+            max_calls = 6
+        if max_calls <= 0 or not report["blocks_flagged"]:
+            return bloques
+
+        def _llm_call(messages, temperature):
+            return self._call_with_failover(
+                phase="style_repair",
+                thinking=False,
+                model=LLM_MODEL_SCRIPT,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=900,
+                response_format={"type": "json_object"},
+            )
+
+        try:
+            fixed, repair = lint.repair_blocks(
+                bloques, _llm_call, max_calls=max_calls,
+            )
+        except Exception as exc:  # pragma: no cover - defensivo
+            logger.warning("reparación de estilo falló (se continúa): %s", exc)
+            return bloques
+        if repair.get("attempted"):
+            logger.info(
+                "lint: reescritos %d bloques (%d conservados por seguridad)",
+                repair.get("rewritten", 0), repair.get("kept_original", 0),
+            )
+        return fixed
+
     def _generate_blocks_batch(
         self, content_item: dict, previous_blocks: list = None,
         word_guidance: int = 250, source_text: str = None,
         outline: dict = None, batch_num: int = 0,
+        words_written: int = 0, word_target: int = 0,
     ) -> list[dict]:
         """Generate 2-4 narrative blocks with the lightweight content prompt.
 
@@ -1472,6 +1529,8 @@ class ScriptGenerator:
             outline=outline,
             batch_num=batch_num,
             retention_directive=self.retention_directive,
+            words_written=words_written,
+            word_target=word_target,
         )
 
         user_prompt = f"Fuente: {content_title}\n\nContinúa la narración documental."
@@ -1652,7 +1711,158 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
     # Phase 1: iterative block field enrichment
     # ────────────────────────────────────────────────────────────
 
-    ENRICH_BATCH_SIZE = 5  # blocks per batch — keeps each call small
+    ENRICH_BATCH_SIZE = 3  # blocks per batch — keeps each call small (compact mode)
+
+    # ── Etiquetado compacto (N1) ────────────────────────────────
+    # El etiquetado pedía 5 bloques DEVOLVIENDO el texto completo (y los
+    # segmentos) con max_tokens=2048: la respuesta se truncaba, el número de
+    # bloques no cuadraba y el lote entero se descartaba. Consecuencias
+    # medidas: tono vacío en el 38 % de los bloques (voz plana) y
+    # ``search_query_en`` = TÍTULO del vídeo en 40-95 % de las escenas
+    # (escenas sin relación con lo narrado). El modo compacto pide solo los
+    # metadatos, empareja por ``idx``, acepta respuestas parciales y reintenta
+    # únicamente los bloques que falten. Fallback determinista por bloque que
+    # NUNCA usa el título como query.
+    _TIPO_PHASE_FALLBACK = {
+        "hook": "gancho", "desarrollo": "desarrollo",
+        "climax": "climax", "reflexion": "consecuencias", "cierre": "cierre",
+    }
+
+    _ENRICH_COMPACT_FIELDS = (
+        "tipo", "phase_id", "emocion", "tono",
+        "search_query_en", "escena_descripcion",
+        "media_tipo", "media_duracion",
+    )
+
+    def _enrich_compact(self) -> bool:
+        """True cuando el etiquetado compacto está activo (por defecto)."""
+        flag = getattr(self.canal_config, "ENRICH_COMPACT_BATCH", None)
+        if flag is None:
+            return True
+        if isinstance(flag, str):
+            return flag.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(flag)
+
+    def _enrich_single_retry(self) -> int:
+        """Reintentos por bloque individual en el etiquetado compacto."""
+        try:
+            return max(0, int(getattr(self.canal_config, "ENRICH_BLOCK_RETRIES", 1)))
+        except (TypeError, ValueError):
+            return 1
+
+    # Muletillas/conectores que nunca deben cerrar una query ni un texto.
+    _ES_STOPWORDS = frozenset("""
+        de del la el los las un una unos unas y o pero que en con por para al a
+        se su sus le les lo como más muy sin sobre entre cuando donde porque
+        aunque mientras tras desde hasta este esta estos estas ese esa esos
+        esas no ni ya también solo aún así entonces además
+    """.split())
+
+    @classmethod
+    def _spanish_content_words(cls, text: str, limit: int = 6) -> list[str]:
+        """Sustantivos/palabras de contenido en español (heurística barata)."""
+        words = cls._normalized_words(text)
+        out: list[str] = []
+        for w in words:
+            if len(w) < 4 or w in cls._ES_STOPWORDS:
+                continue
+            if w not in out:
+                out.append(w)
+            if len(out) >= limit:
+                break
+        return out
+
+    def _deterministic_block_fields(
+        self, text: str, position: float, total: int, content_item: dict,
+    ) -> dict:
+        """Fallback determinista por bloque (nunca usa el título como query).
+
+        Se usa cuando el LLM falla incluso en el reintento por bloque. El
+        objetivo no es acertar el tono exacto, sino no degradar el vídeo:
+        tipo/tono plausibles por posición y una query en inglés construida
+        desde el contexto temático (no desde el título en español).
+        """
+        low = str(text or "").lower()
+        # ── tipo por posición en el vídeo ─────────────────────
+        if total <= 1 or position < 0.08:
+            tipo = "hook"
+        elif position > 0.92:
+            tipo = "cierre"
+        elif position >= 0.62:
+            tipo = "climax"
+        else:
+            tipo = "desarrollo"
+
+        # ── tono por señales léxicas ──────────────────────────
+        if any(k in low for k in ("nunca", "jamás", "desaparec", "muerte", "murió", "misterio", "enigma")):
+            tono, emocion = "misterio", "misterio"
+        elif any(k in low for k in ("descubri", "revela", "hallazgo", "resultó", "sin embargo")):
+            tono, emocion = "revelacion", "asombro"
+        elif any(k in low for k in ("?¿", "¿")) or "?" in low:
+            tono, emocion = "suspense", "tensión"
+        elif any(k in low for k in ("perdió", "tragedia", "víctima", "sufri", "dolor")):
+            tono, emocion = "tristeza", "tristeza"
+        else:
+            tono, emocion = "neutro", "neutral"
+        if tipo in ("hook", "climax", "cierre") and tono == "neutro":
+            tono = "suspense" if tipo == "hook" else "revelacion"
+            emocion = "expectativa" if tipo == "hook" else "asombro"
+
+        # ── query en inglés desde el contexto temático ────────
+        tc = self._theme_context
+        parts: list[str] = []
+        if tc:
+            if tc.primary_subject and tc.primary_subject.isascii():
+                parts.append(tc.primary_subject)
+            for kw in (tc.theme_keywords_en or [])[:2]:
+                if isinstance(kw, str) and kw.strip() and kw.isascii():
+                    parts.append(kw.strip())
+            if tc.era_decade and tc.era_decade.isascii() and "atemporal" not in tc.era_decade:
+                parts.append(tc.era_decade)
+            elif tc.era and tc.era.isascii() and tc.era != "atemporal":
+                parts.append(tc.era)
+            if tc.mood and tc.mood.isascii():
+                parts.append(f"{tc.mood} mood")
+        query = " ".join(dict.fromkeys(p for p in parts if p)).strip()
+        if not query:
+            # Último recurso: descriptor genérico de documental histórico
+            # (mejor que el título en español; el enriquecimiento visual
+            # por subescena de P03 lo sustituirá cuando esté activo).
+            query = "archival documentary footage historical atmosphere"
+
+        tipo_q = "video" if tipo in ("hook", "climax") else "imagen"
+        return {
+            "tipo": tipo,
+            "phase_id": None,  # se resuelve en _norm_phase
+            "emocion": emocion,
+            "tono": tono,
+            "segmentos": [],
+            "search_query_en": query,
+            "escena_descripcion": (str(text or "").strip()[:120] or "escena documental"),
+            "media_tipo": tipo_q,
+            "media_duracion": 5.0,
+            "query_source": "deterministic",
+        }
+
+    @staticmethod
+    def _is_title_like_query(query: str, content_item: dict) -> bool:
+        """True si la query es (o repite) el título del vídeo."""
+        q = (query or "").strip().lower()
+        if not q:
+            return True
+        title = (content_item or {}).get("title") or ""
+        t = title.strip().lower()
+        if not t:
+            return False
+        if q == t:
+            return True
+        # Query en español y muy parecida al título → inservible para stock EN.
+        import re
+        q_words = set(re.findall(r"\w+", q))
+        t_words = set(re.findall(r"\w+", t))
+        if t_words and len(q_words & t_words) / len(t_words) >= 0.6:
+            return True
+        return not query.isascii()
 
     def _enrich_block_fields_iterative(
         self, bloques: list[dict], content_item: dict,
@@ -1693,21 +1903,19 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
                 enriched.extend(enriched_batch)
                 previous_tipo = enriched_batch[-1].get("tipo", "desarrollo")
             else:
-                # Fallback: keep raw blocks with default fields
+                # Nunca degradar a "bloques crudos con el título como query":
+                # fallback determinista por bloque (tipo/tono por posición y
+                # query desde el contexto temático).
                 logger.warning(
-                    "Enrich fields batch %d returned empty — using raw blocks", batch_num,
+                    "Enrich fields batch %d returned empty — deterministic per-block fallback",
+                    batch_num,
                 )
-                for b in batch:
-                    b_with_defaults = dict(b)
-                    b_with_defaults.setdefault("tipo", "desarrollo")
-                    b_with_defaults.setdefault("emocion", "neutral")
-                    b_with_defaults.setdefault("tono", "")
-                    b_with_defaults.setdefault("segmentos", [])
-                    b_with_defaults.setdefault("search_query_en", content_item.get("title", ""))
-                    b_with_defaults.setdefault("escena_descripcion", b.get("texto", "")[:80])
-                    b_with_defaults.setdefault("media_tipo", "imagen")
-                    b_with_defaults.setdefault("media_duracion", 6.0)
-                    enriched.append(b_with_defaults)
+                for offset, b in enumerate(batch):
+                    pos = (batch_start + offset) / max(1, total)
+                    fields = self._deterministic_block_fields(
+                        b.get("texto", ""), pos, total, content_item,
+                    )
+                    enriched.append(self._merge_block_fields(b, fields, content_item))
 
         logger.info(
             "Enrich fields done: %d/%d blocks enriched", len(enriched), total,
@@ -1746,6 +1954,7 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
     def _enrich_block_fields_batch(
         self, batch: list[dict], previous_tipo: str,
         batch_num: int, num_batches: int, content_item: dict,
+        _no_retry: bool = False,
     ) -> list[dict]:
         """Enrich one batch of blocks with per-block metadata fields.
 
@@ -1813,6 +2022,20 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
             theme_block = "\n".join(theme_lines)
 
         phase_block = self._build_phase_block()
+        compact = self._enrich_compact()
+        if compact:
+            segmentos_hint = (
+                "  NO devuelvas el campo 'texto' ni 'segmentos': solo los metadatos,\n"
+                "  y referencia cada bloque por su 'idx' (0, 1, 2…).\n"
+            )
+        else:
+            segmentos_hint = (
+                "- segmentos: (OPCIONAL, solo si el bloque mezcla varios tonos) lista de objetos\n"
+                "  [{\"texto\": \"<frase textual del bloque>\", \"tono\": \"<tono canónico>\"}, ...]\n"
+                "  Reglas: 2-4 segmentos máximo; los 'texto' concatenados deben reproducir el bloque\n"
+                "  original; úsalo sobre todo cuando el bloque empieza en suspense y termina en\n"
+                "  revelación (o viceversa). Si el bloque tiene un único tono, OMITE 'segmentos'.\n"
+            )
 
         system_prompt = (
             "Eres un asistente editorial. Tu tarea es enriquecer bloques narrativos "
@@ -1838,12 +2061,8 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
             "  * Un dato impactante → 'asombro'.\n"
             "  * Una pérdida o tragedia → 'tristeza' (más lento y grave).\n"
             "  * Una conclusión serena → 'reflexion'.\n"
-            "- segmentos: (OPCIONAL, solo si el bloque mezcla varios tonos) lista de objetos\n"
-            "  [{\"texto\": \"<frase textual del bloque>\", \"tono\": \"<tono canónico>\"}, ...]\n"
-            "  Reglas: 2-4 segmentos máximo; los 'texto' concatenados deben reproducir el bloque\n"
-            "  original; úsalo sobre todo cuando el bloque empieza en suspense y termina en\n"
-            "  revelación (o viceversa). Si el bloque tiene un único tono, OMITE 'segmentos'.\n"
-            "- search_query_en: frase de búsqueda en INGLÉS para encontrar "
+            + segmentos_hint
+            + "- search_query_en: frase de búsqueda en INGLÉS para encontrar "
             "video/imagen en bancos de stock (Pexels, Pixabay, Unsplash).\n"
             "  REGLAS OBLIGATORIAS:\n"
             "  * FUSIÓN NARRATIVA + TEMÁTICA (DOS PARTES, AMBAS OBLIGATORIAS):\n"
@@ -1905,17 +2124,33 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
             "- media_duracion: duración en segundos (imagen=4-6, video=4-7)"
         )
 
-        user_prompt = (
-            f"Tema: {content_item.get('title', 'Documental')}\n"
-            f"Lote {batch_num}/{num_batches} ({len(batch)} bloques):\n\n"
-            f"{blocks_text}\n\n"
-            f"Devuelve los {len(batch)} bloques enriquecidos en este formato:\n"
-            '{"bloques": [{"texto": "...", "tipo": "...", "phase_id": "...", '
-            '"emocion": "...", "tono": "...", "segmentos": [{"texto": "...", "tono": "..."}], '
-            '"search_query_en": "...", "escena_descripcion": "...", '
-            '"media_tipo": "...", "media_duracion": N}]}\n'
-            'Nota: "segmentos" es opcional; omítelo si el bloque tiene un único tono.'
-        )
+        if compact:
+            user_prompt = (
+                f"Tema: {content_item.get('title', 'Documental')}\n"
+                f"Lote {batch_num}/{num_batches} ({len(batch)} bloques):\n\n"
+                f"{blocks_text}\n\n"
+                "Devuelve SOLO los metadatos de cada bloque, identificándolo por su idx:\n"
+                '{"bloques": [{"idx": 0, "tipo": "...", "phase_id": "...", '
+                '"emocion": "...", "tono": "...", "search_query_en": "...", '
+                '"escena_descripcion": "...", "media_tipo": "...", "media_duracion": N}]}\n'
+                "NO devuelvas el campo 'texto' ni 'segmentos'. "
+                "Los idx empiezan en 0 y deben cubrir todos los bloques del lote."
+            )
+        else:
+            user_prompt = (
+                f"Tema: {content_item.get('title', 'Documental')}\n"
+                f"Lote {batch_num}/{num_batches} ({len(batch)} bloques):\n\n"
+                f"{blocks_text}\n\n"
+                f"Devuelve los {len(batch)} bloques enriquecidos en este formato:\n"
+                '{"bloques": [{"texto": "...", "tipo": "...", "phase_id": "...", '
+                '"emocion": "...", "tono": "...", "segmentos": [{"texto": "...", "tono": "..."}], '
+                '"search_query_en": "...", "escena_descripcion": "...", '
+                '"media_tipo": "...", "media_duracion": N}]}\n'
+                'Nota: "segmentos" es opcional; omítelo si el bloque tiene un único tono.'
+            )
+
+        # En modo compacto cada bloque ocupa ~150-250 tokens de salida.
+        max_tokens = 4096 if compact else 2048
 
         try:
             data = self._call_with_failover(
@@ -1927,9 +2162,15 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.5,
-                max_tokens=2048,
+                max_tokens=max_tokens,
                 response_format={"type": "json_object"},
             )
+
+            if compact:
+                return self._parse_compact_enrichment(
+                    data, batch, previous_tipo, batch_num, num_batches,
+                    content_item, allow_retry=not _no_retry,
+                )
 
             enriched_batch = data.get("bloques", [])
 
@@ -1943,16 +2184,12 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
 
             # Validate: each enriched block must preserve the original text
             phase_ids = {p["id"] for p in self._phase_taxonomy()}
-            _TIPO_PHASE_FALLBACK = {
-                "hook": "gancho", "desarrollo": "desarrollo",
-                "climax": "climax", "reflexion": "consecuencias", "cierre": "cierre",
-            }
 
             def _norm_phase(block: dict) -> str | None:
                 pid = block.get("phase_id")
                 if pid in phase_ids:
                     return pid
-                mapped = _TIPO_PHASE_FALLBACK.get(str(block.get("tipo", "")).lower())
+                mapped = self._TIPO_PHASE_FALLBACK.get(str(block.get("tipo", "")).lower())
                 if mapped in phase_ids:
                     return mapped
                 return next(iter(phase_ids), None)
@@ -1999,6 +2236,148 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
         except Exception as exc:
             logger.warning("Enrich batch %d LLM call failed: %s", batch_num, exc)
             return []
+
+    # ── Etiquetado compacto: parseo tolerante y merjed por bloque ──────
+
+    def _norm_phase_id(self, tipo: str, phase_id) -> str | None:
+        """Map an LLM phase_id onto the channel taxonomy (fallback by tipo)."""
+        phase_ids = {p["id"] for p in self._phase_taxonomy()}
+        if not phase_ids:
+            return None
+        if phase_id in phase_ids:
+            return phase_id
+        mapped = self._TIPO_PHASE_FALLBACK.get(str(tipo or "").lower())
+        if mapped in phase_ids:
+            return mapped
+        return next(iter(phase_ids), None)
+
+    def _merge_block_fields(
+        self, block: dict, fields: dict, content_item: dict,
+        index: int = 0, total: int = 1,
+    ) -> dict:
+        """Combine a raw block with LLM/deterministic metadata (never the title)."""
+        out = dict(block)
+        fields = fields or {}
+        tipo = str(fields.get("tipo") or "").strip().lower() or "desarrollo"
+        out["tipo"] = tipo
+        out["phase_id"] = self._norm_phase_id(tipo, fields.get("phase_id"))
+        out["emocion"] = str(fields.get("emocion") or "").strip() or "neutral"
+        out["tono"] = str(fields.get("tono") or "").strip()
+        segmentos = fields.get("segmentos")
+        out["segmentos"] = self._sanitize_segmentos(out.get("texto", ""), segmentos) \
+            if segmentos else []
+
+        query = str(fields.get("search_query_en") or "").strip()
+        if self._is_title_like_query(query, content_item):
+            # El título del vídeo (o una query en español) no sirve para stock:
+            # se sustituye por el fallback determinista desde el tema.
+            pos = index / max(1, total)
+            determ = self._deterministic_block_fields(
+                out.get("texto", ""), pos, total, content_item,
+            )
+            query = determ["search_query_en"]
+            out["query_source"] = "deterministic"
+            logger.debug(
+                "Block %d: query heredada del título descartada → '%s'", index + 1, query,
+            )
+        else:
+            out["query_source"] = fields.get("query_source", "llm")
+        out["search_query_en"] = query
+
+        out["escena_descripcion"] = (
+            str(fields.get("escena_descripcion") or "").strip()
+            or str(out.get("texto", ""))[:120]
+            or "escena documental"
+        )
+        media_tipo = str(fields.get("media_tipo") or "").strip().lower()
+        out["media_tipo"] = media_tipo if media_tipo in ("video", "imagen") else "imagen"
+        try:
+            out["media_duracion"] = float(fields.get("media_duracion") or 5.0)
+        except (TypeError, ValueError):
+            out["media_duracion"] = 5.0
+        return out
+
+    def _retry_single_block_fields(
+        self, block: dict, index: int, total: int, content_item: dict,
+    ) -> dict:
+        """Retry the LLM for ONE block; deterministic fallback if it fails again."""
+        for attempt in range(max(1, self._enrich_single_retry())):
+            try:
+                one = self._enrich_block_fields_batch(
+                    [block], "desarrollo", 1, 1, content_item, _no_retry=True,
+                )
+            except TypeError:
+                # Compatibilidad con wrappers que no aceptan el kwarg
+                one = self._enrich_block_fields_batch(
+                    [block], "desarrollo", 1, 1, content_item,
+                )
+            except Exception as exc:  # pragma: no cover - defensivo
+                logger.warning("Enrich retry bloque %d falló: %s", index + 1, exc)
+                one = None
+            if one:
+                merged = dict(one[0])
+                merged.pop("texto", None)
+                return merged
+            logger.warning(
+                "Enrich retry %d/%d para el bloque %d sin metadatos",
+                attempt + 1, self._enrich_single_retry(), index + 1,
+            )
+        pos = index / max(1, total)
+        return self._deterministic_block_fields(block.get("texto", ""), pos, total, content_item)
+
+    def _parse_compact_enrichment(
+        self, data, batch: list[dict], previous_tipo: str,
+        batch_num: int, num_batches: int, content_item: dict,
+        allow_retry: bool = True,
+    ) -> list[dict]:
+        """Pair compact metadata with blocks by ``idx``, tolerating partials."""
+        raw = data.get("bloques") if isinstance(data, dict) else None
+        if isinstance(raw, dict):  # {"bloques": {"0": {...}}}
+            raw = [dict(v, idx=k) if isinstance(v, dict) else None
+                   for k, v in raw.items()]
+        if not isinstance(raw, list):
+            raw = []
+
+        by_idx: dict[int, dict] = {}
+        for pos, item in enumerate(raw):
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("idx"))
+            except (TypeError, ValueError):
+                idx = pos
+            if 0 <= idx < len(batch) and idx not in by_idx:
+                by_idx[idx] = item
+
+        if not by_idx:
+            logger.warning(
+                "Enrich batch %d: respuesta sin bloques utilizables (%d recibidos) — "
+                "se reintentará por bloque", batch_num, len(raw),
+            )
+            return []
+
+        result: list[dict] = []
+        recovered = 0
+        for i, block in enumerate(batch):
+            fields = by_idx.get(i)
+            if fields is None:
+                recovered += 1
+                fields = (
+                    self._retry_single_block_fields(block, i, len(batch), content_item)
+                    if allow_retry else
+                    self._deterministic_block_fields(
+                        block.get("texto", ""), i / max(1, len(batch)),
+                        len(batch), content_item,
+                    )
+                )
+            result.append(self._merge_block_fields(block, fields, content_item, i, len(batch)))
+
+        if len(by_idx) < len(batch):
+            logger.info(
+                "Enrich batch %d: %d/%d bloques del LLM, %d recuperados (reintento/fallback)",
+                batch_num, len(by_idx), len(batch), recovered,
+            )
+        return result
 
     @staticmethod
     def _normalized_words(text: str) -> list[str]:
@@ -2361,6 +2740,7 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
                 new_bloques = self._generate_blocks_batch(
                     content_item, context, word_guidance, source_text,
                     outline=outline, batch_num=batch_num,
+                    words_written=total_words, word_target=palabras_objetivo,
                 )
             except Exception as exc:
                 logger.warning("generate_v2: batch %d LLM call failed: %s", batch_num + 1, exc)
@@ -2425,6 +2805,11 @@ Responde JSON: {{"bloques": [{{"texto": "..."}}]}}{source}{context}"""
                 "generate_v2: dedup removed %d/%d near-duplicate blocks",
                 removed, initial_blocks,
             )
+
+        # ── Lint editorial (N5): muletillas de plantilla y n-gramas ──
+        # El playbook se inyectaba entero en cada lote y el modelo repetía
+        # "En los próximos minutos vas a descubrir" ~10 veces por guion.
+        all_bloques = self._lint_and_repair_blocks(all_bloques)
 
         logger.info(
             "generate_v2: content done — %d blocks, %d words",
