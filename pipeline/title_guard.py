@@ -1,0 +1,153 @@
+"""Punto único de validación del título final (P1, dic 2026).
+
+Regresión medida: en producción había títulos guardados/subidos cortados a
+media frase («África antes de la esclavitud: las civilizaciones que borraron»,
+«…la verdad oculta tras tus», «…en solo?», «…que la NASA?»). Había ~8
+escritores distintos de ``titulo_final`` (refresco de frescura, recuperación
+de título, programador de subidas, promoción, ciclo de vida…) y ninguno
+validaba el resultado.
+
+Este módulo ofrece :func:`finalize_title`, que acepta un título sólo si es una
+frase completa y publicable, y devuelve una alternativa válida en caso
+contrario. Se aplica en dos capas:
+
+1. ``database/db_extended.update_video`` — al escribir ``titulo_final``.
+2. ``pipeline/youtube_uploader`` — última defensa antes de publicar.
+
+Nunca recorta por caracteres: un título que no cabe se rechaza y se usa el
+anterior válido o un fallback completo.
+"""
+from __future__ import annotations
+
+import logging
+import re
+
+from pipeline.title_tokens import (
+    CONNECTOR_TAIL_WORDS,
+    is_complete_title,
+    normalize,
+)
+
+logger = logging.getLogger(__name__)
+
+MIN_TITLE_CHARS = 10   # un título más corto que esto no es publicable
+MAX_TITLE_CHARS = 100
+
+# Terminaciones que delatan un corte a mitad de cláusula.
+_DANGLING_TAILS = frozenset({
+    "que", "tras", "tu", "tus", "su", "sus", "el", "la", "los", "las",
+    "un", "una", "de", "del", "al", "en", "con", "por", "para", "y", "o",
+    "pero", "como", "solo", "sin", "sobre", "entre", "hasta", "desde",
+})
+
+_PUNCT_TAIL = (",", ";", ":", "-", "—", "–", "…", "(", "[", "«", '"', "'")
+
+
+def _normalized_tail(title: str) -> str:
+    words = re.findall(r"[\wáéíóúñüÁÉÍÓÚÑÜ]+", title)
+    return normalize(words[-1]) if words else ""
+
+
+_RELATIVE_VERB_TAIL = re.compile(
+    r"\b(?:que|quien|quienes|cual|cuales)\s+"
+    r"(?:[a-záéíóúñü]+\s+){0,3}"
+    r"[a-záéíóúñü]+(?:aron|eron|ieron|aban|ían|aba|ado|ido|ando|iendo|arán|erán|irán|ría|rían)$",
+    re.IGNORECASE,
+)
+
+
+def _ends_in_relative_clause(title: str) -> bool:
+    """True when the title ends in «… que <verbo conjugado>» sin complemento.
+
+    Es la firma del corte por caracteres: «las civilizaciones que borraron»,
+    «los incidentes que te dejarán». Una frase así no se puede publicar.
+    """
+    core = str(title or "").rstrip(" .!?»\"'").strip()
+    return bool(_RELATIVE_VERB_TAIL.search(core))
+
+
+def title_problem(title: str, *, max_chars: int = MAX_TITLE_CHARS) -> str | None:
+    """Return a short reason when the title is not publishable, else None."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text:
+        return "empty"
+    if len(text) < MIN_TITLE_CHARS:
+        return "too_short"
+    if len(text) > max_chars:
+        return "too_long"
+    if text.endswith(_PUNCT_TAIL) or text.endswith(".."):
+        return "dangling_punctuation"
+    tail = _normalized_tail(text)
+    if tail in CONNECTOR_TAIL_WORDS or tail in _DANGLING_TAILS:
+        return "dangling_connector"
+    if text.count("¿") != text.count("?"):
+        return "unbalanced_question"
+    if text.count("(") != text.count(")") or text.count("«") != text.count("»"):
+        return "unbalanced_brackets"
+    if text.count('"') % 2 != 0:
+        return "unbalanced_quotes"
+    try:
+        complete, reason = is_complete_title(text)
+        if not complete:
+            return f"incomplete_title:{reason}"
+    except Exception:  # pragma: no cover - defensivo
+        pass
+    if _ends_in_relative_clause(text):
+        return "dangling_relative_clause"
+    # Secciones pegadas tipo "| LA REINA QUE SE VOLVIÓ" sin cierre
+    if "|" in text:
+        last_segment = text.rsplit("|", 1)[-1].strip()
+        if last_segment and (
+            _normalized_tail(last_segment) in _DANGLING_TAILS
+            or last_segment.endswith(_PUNCT_TAIL)
+        ):
+            return "dangling_section"
+    return None
+
+
+def is_publishable_title(title: str, *, max_chars: int = MAX_TITLE_CHARS) -> bool:
+    return title_problem(title, max_chars=max_chars) is None
+
+
+def finalize_title(
+    title: str,
+    *,
+    fallback: str | None = None,
+    previous: str | None = None,
+    max_chars: int = MAX_TITLE_CHARS,
+    label: str = "title_guard",
+) -> str | None:
+    """Return a publishable title, or ``None`` when nothing valid is available.
+
+    Order: the candidate itself → ``fallback`` → ``previous``. Nothing is
+    truncated by characters: an invalid candidate is rejected, never patched,
+    so a half sentence can't slip into the upload.
+    """
+    for candidate in (title, fallback, previous):
+        if not candidate:
+            continue
+        problem = title_problem(candidate, max_chars=max_chars)
+        if problem is None:
+            return str(candidate).strip()
+        logger.warning(
+            "%s: título rechazado (%s): %r", label, problem, str(candidate)[:120],
+        )
+    return None
+
+
+def guard_title_or_keep(
+    candidate: str,
+    current: str | None = None,
+    *,
+    max_chars: int = MAX_TITLE_CHARS,
+    label: str = "title_guard",
+) -> str | None:
+    """Keep ``current`` when ``candidate`` is not publishable."""
+    chosen = finalize_title(candidate, previous=current, max_chars=max_chars, label=label)
+    if chosen is None and candidate and current != candidate:
+        logger.error(
+            "%s: ni el nuevo ni el actual son válidos; se mantiene el actual (%r)",
+            label, (current or "")[:120],
+        )
+        return current
+    return chosen

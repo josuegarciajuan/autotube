@@ -9,6 +9,7 @@ Supports two modes:
 import hashlib
 import json
 import logging
+import os
 import random
 import time
 from pathlib import Path
@@ -39,7 +40,16 @@ logger = logging.getLogger(__name__)
 # ── Font registry ──────────────────────────────────────────────
 # Maps short font-family names to a priority-ordered list of
 # absolute TTF paths.  The first file found on disk wins.
+_ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+
 _FONT_REGISTRY: dict[str, list[str]] = {
+    # Anton (SIL OFL, assets/fonts/OFL.txt): tipografía condensada de alto
+    # impacto, la más usada en miniaturas con CTR alto. Si el fichero no
+    # está, cae a DejaVuSans-Bold automáticamente.
+    "impact_condensed": [
+        os.path.join(_ASSETS_DIR, "fonts", "Anton-Regular.ttf"),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ],
     "DejaVuSans-Bold": [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ],
@@ -166,6 +176,12 @@ class ThumbnailMaker:
 
         # ── Per-channel thumbnail customisation (v2.1) ──────────
         self.font_family = getattr(config, "THUMBNAIL_FONT_FAMILY", "DejaVuSans-Bold")
+        # Tipografía de impacto (dic 2026): las miniaturas de referencia usan
+        # una condensada gruesa (Anton). Si el canal no ha elegido otra, la
+        # serif/sans por defecto se sustituye cuando la fuente está instalada.
+        if getattr(config, "THUMBNAIL_FONT_IMPACT_OVERRIDE", True) and \
+                str(self.font_family) in ("DejaVuSans-Bold", "", "None"):
+            self.font_family = "impact_condensed"
         # Style-driven typography: ancient_mystery → serif, distress_signal →
         # condensed. Config-driven (not slug-hardcoded) so a new channel of the
         # same visual profile inherits the right voice automatically.
@@ -225,7 +241,7 @@ class ThumbnailMaker:
         self.max_gradient_opacity = int(
             getattr(config, "THUMBNAIL_MAX_GRADIENT_OPACITY", 130)
         )
-        self.max_vignette = float(getattr(config, "THUMBNAIL_MAX_VIGNETTE", 0.45))
+        self.max_vignette = float(getattr(config, "THUMBNAIL_MAX_VIGNETTE", 0.15))
         self.contrast_boost_max = float(
             getattr(config, "THUMBNAIL_CONTRAST_BOOST_MAX", 1.25)
         )
@@ -1064,7 +1080,9 @@ class ThumbnailMaker:
         keywords: list[str],
     ) -> dict:
         """Get cached style profile or create via LLM."""
-        from pipeline.thumbnail_style_engine import get_channel_style, STYLE_DEFAULTS
+        from pipeline.thumbnail_style_engine import (
+            get_channel_style, STYLE_DEFAULTS, brighten_style_profile,
+        )
 
         # Check for per-channel style override
         visual_style = getattr(self._channel_cfg, "THUMBNAIL_VISUAL_STYLE", "auto")
@@ -1073,22 +1091,23 @@ class ThumbnailMaker:
             manual = getattr(self._channel_cfg, "THUMBNAIL_MANUAL_STYLE", None)
             if manual and manual.get("visual_style") == visual_style:
                 logger.info("Using per-channel manual style: %s (%s)", slug, visual_style)
-                return dict(manual)
+                from pipeline.thumbnail_style_engine import brighten_style_profile
+                return brighten_style_profile(dict(manual))
             # Fallback to STYLE_DEFAULTS for this category
             defaults = STYLE_DEFAULTS.get(visual_style, STYLE_DEFAULTS.get("dark_cinematic", {}))
             if defaults:
                 logger.info("Using STYLE_DEFAULTS for %s (channel %s)", visual_style, slug)
                 style = dict(defaults)
                 style["visual_style"] = visual_style
-                return style
+                return brighten_style_profile(style)
 
-        return get_channel_style(
+        return brighten_style_profile(get_channel_style(
             channel_name=channel_name,
             description=description,
             theme=theme,
             keywords=keywords,
             channel_slug=slug,
-        )
+        ))
 
     # ── F2: Brainstorming helpers ─────────────────────────────
 
@@ -1635,21 +1654,35 @@ class ThumbnailMaker:
         saturation = min(
             float(effects.get("saturation", 0.9)), self.saturation_max
         )
+        # ── Niveles: estirar el histograma antes de contrastar ────────
+        # El post-proceso sólo restaba luz (viñeta + degradado) y el único
+        # aporte era ×1.08 de brillo: las miniaturas salían a luma 63/255.
+        img = self._auto_levels(img)
+
         enhancer = ImageEnhance.Contrast(img)
         img = enhancer.enhance(contrast_boost)
+        # Curva en S suave: separa luces y sombras sin quemar el sujeto.
+        img = self._soft_s_curve(img)
+
+        # Saturación con SUELO: los estilos pedían 0.75-0.85 y la imagen
+        # salía gris. El suelo de 1.10 garantiza color de miniatura.
+        saturation = max(saturation, 1.10)
         enhancer = ImageEnhance.Color(img)
-        img = enhancer.enhance(saturation)
+        img = enhancer.enhance(min(saturation, 1.35))
         enhancer = ImageEnhance.Sharpness(img)
         img = enhancer.enhance(min(float(effects.get("sharpness", 1.4)), 1.6))
 
+        # ── Levantar sombras (gamma sobre la luma baja) ───────────────
+        img = self._lift_shadows(img)
+
         # ── Brightness boost (per-style overrideable, gentle global default) ──
-        brightness_boost = float(effects.get("brightness_boost", 1.08))
+        brightness_boost = max(float(effects.get("brightness_boost", 1.08)), 1.08)
         enhancer = ImageEnhance.Brightness(img)
         img = enhancer.enhance(brightness_boost)
 
         # ── Focus vignette (capped so the subject keeps mid-tones) ───────
         img = self._apply_focus_vignette(
-            img, strength=min(comp["vignette_strength"], self.max_vignette)
+            img, strength=min(comp["vignette_strength"], self.max_vignette, 0.15)
         )
 
         # ── Dark gradient overlay ───────────────────────────────
@@ -1666,12 +1699,12 @@ class ThumbnailMaker:
                 draw_overlay.line([(0, y), (self.width, y)], fill=(0, 0, 0, alpha))
         else:
             start_y = int(self.height * gradient_start)
-            for y in range(start_y, self.height):
-                alpha = int(gradient_opacity * (y - start_y) / (self.height - start_y))
-                draw_overlay.line([(0, y), (self.width, y)], fill=(0, 0, 0, alpha))
-            # Subtle top gradient (always applied, halved)
-            for y in range(0, int(self.height * 0.08)):
-                alpha = int(30 * (1 - y / (self.height * 0.08)))
+            # Oscurecer SOLO la franja del texto (+15 % de margen) en lugar del
+            # 50-65 % inferior: antes la mitad de la miniatura se iba a negro.
+            band_start = max(start_y, int(self.height * 0.55))
+            span = max(1, self.height - band_start)
+            for y in range(band_start, self.height):
+                alpha = int(gradient_opacity * (0.45 + 0.55 * (y - band_start) / span))
                 draw_overlay.line([(0, y), (self.width, y)], fill=(0, 0, 0, alpha))
         img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
         draw = ImageDraw.Draw(img)
@@ -2315,6 +2348,46 @@ class ThumbnailMaker:
         draw.text((tx, ty), text.upper(), font=badge_font, fill=(255, 255, 240))
 
     # ── Focus vignette (radial darkening → eye drawn to centre) ──
+
+    @staticmethod
+    def _auto_levels(img, low_pct: float = 0.5, high_pct: float = 99.5):
+        """Estira el histograma a los percentiles 0.5/99.5 (P3)."""
+        try:
+            from PIL import ImageOps
+            return ImageOps.autocontrast(img, cutoff=(low_pct, high_pct))
+        except Exception:  # pragma: no cover - defensivo
+            return img
+
+    @staticmethod
+    def _soft_s_curve(img, strength: int = 12):
+        """Curva en S suave sobre el canal de luma (+strength % de contraste medio)."""
+        s_val = max(0, min(40, int(strength))) / 100.0
+        if s_val <= 0:
+            return img
+        lut = []
+        for i in range(256):
+            x = i / 255.0
+            if x < 0.5:
+                y = x * (1.0 - s_val)
+            else:
+                y = 1.0 - (1.0 - x) * (1.0 - s_val)
+            lut.append(max(0, min(255, int(round(y * 255)))))
+        return img.point(lut * len(img.getbands()))
+
+    @staticmethod
+    def _lift_shadows(img, gamma: float = 0.85, threshold: int = 60):
+        """Levanta las sombras bajas sin tocar las luces (P3)."""
+        lut = []
+        for i in range(256):
+            if i >= threshold:
+                lut.append(i)
+                continue
+            val = int(round(255.0 * ((i / 255.0) ** gamma)))
+            lut.append(max(i, min(threshold, val)))
+        try:
+            return img.point(lut * len(img.getbands()))
+        except Exception:  # pragma: no cover - defensivo
+            return img
 
     def _apply_focus_vignette(self, img: Image.Image, strength: float = 1.0) -> Image.Image:
         """Apply a soft radial vignette that darkens edges, brightening the centre.

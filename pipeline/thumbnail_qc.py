@@ -30,8 +30,11 @@ FEED_HEIGHT_PX = 100.0
 MIN_L1_FEED_PX = 15.0
 MIN_L2_FEED_PX = 11.0
 MIN_BADGE_FEED_PX = 4.0
-MAX_DARK_RATIO = 0.55
+MAX_DARK_RATIO = 0.35
 MAX_BRIGHT_RATIO = 0.10
+MIN_LUMA_TOO_DARK = 85   # por debajo de esta luma media la miniatura es 'too_dark'
+TARGET_LUMA_MIN = 100    # rango objetivo (sólo informativo en los metrics)
+TARGET_LUMA_MAX = 125
 MIN_TEXT_CONTRAST = 4.5
 MAX_TEXT_SUBJECT_OVERLAP = 0.10
 MAX_ACCENT_COLORS = 2
@@ -217,6 +220,7 @@ def run_qc(
         "mean_luma": round(mean_luma, 1),
         "dark_ratio": round(dark_ratio, 3),
         "bright_ratio": round(bright_ratio, 3),
+        "luma_target": [TARGET_LUMA_MIN, TARGET_LUMA_MAX],
     })
 
     if require_text and not (str(l1 or "").strip() or str(l2 or "").strip()):
@@ -228,10 +232,10 @@ def run_qc(
             result.issues.append(f"text_dangling_{name}")
             result.score -= _L1_WEIGHT if name == "l1" else _L2_WEIGHT
 
-    # Moody documentary art is fine when a bright focal point survives: the
-    # 8.72% CTR benchmark is 49% dark. Flag only when the frame is both mostly
-    # black AND has no bright subject (mean luma very low).
-    if dark_ratio > MAX_DARK_RATIO and mean_luma < 55:
+    # Las miniaturas oscuras obtenían 100 de nota: el umbral exigía
+    # dark_ratio>0.55 Y luma<55. Ahora se evalúa la LUMA MEDIA (objetivo
+    # 100-125) y basta con que más del 35 % del área esté bajo luma 50.
+    if dark_ratio > MAX_DARK_RATIO or mean_luma < MIN_LUMA_TOO_DARK:
         result.issues.append("too_dark")
         result.score -= _DARK_WEIGHT
     if bright_ratio > MAX_BRIGHT_RATIO:

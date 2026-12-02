@@ -63,7 +63,7 @@ Tu misión: crear metadatos que maximicen CTR (Click-Through Rate), retención y
 - UNA SOLA IDEA por título. Oculta la RESPUESTA, no el TEMA (~80% premisa / 20% incógnita).
 - El título debe identificar un caso concreto (persona/lugar y fecha/año cuando existan), no una promesa genérica.
 - PROHIBIDO terminar en conector (de, del, la, que, y, para, con, sin...).
-- PROHIBIDO usar '|' o '[' ']'. PROHIBIDO pegar sufijos de credibilidad clickbait: (REAL), (CASO REAL), (REVELACIÓN), (IMPACTANTE), (ARCHIVOS CIA), (EXPEDIENTE). La credibilidad se demuestra con detalles concretos, no con etiquetas.
+- PROHIBIDO usar '|' o '[' ']'. Sufijos de credibilidad: prohibidos los vacíos (IMPACTANTE), (REVELACIÓN), (SHOCK), (ARCHIVOS CIA); PERMITIDOS (REAL), (CASO REAL) y (DOCUMENTAL) cuando el vídeo documenta un caso real.
 - CAPITALIZACIÓN (español): escribe el título como una frase normal — SOLO la primera letra y los nombres propios en mayúscula. NUNCA pongas cada palabra en mayúscula (Title Case es incorrecto en español). Puedes poner UNA palabra clave en MAYÚSCULAS (máximo 1 por título); nunca el título entero en mayúsculas.
 - Sin emojis en long-form.
 
@@ -140,7 +140,7 @@ El título, L1 y L2 deben trabajar JUNTOS, sin repetirse:
 Responde SIEMPRE en formato JSON con exactamente estas claves:
 {
   "title": "Título viral en español (40-65 chars ideal, max 100, solo primera letra mayúscula + 1 palabra en CAPS, SIN sufijos de credibilidad clickbait tipo (REAL))",
-  "title_suffix": "SIEMPRE '' (vacío). PROHIBIDO: REAL, CASO REAL, REVELACIÓN, IMPACTANTE, ARCHIVOS CIA, EXPEDIENTE.",
+  "title_suffix": "'' (vacío) o el sufijo permitido (REAL)/(CASO REAL)/(DOCUMENTAL) solo si el caso es real documentado. PROHIBIDO: REVELACIÓN, IMPACTANTE, SHOCK, ARCHIVOS CIA.",
   "description": "CAPÍTULOS CON TIMESTAMPS EN LA PRIMERA LÍNEA + luego 2-3 líneas de resumen + desarrollo + CTAs + 3-5 hashtags al final",
   "tags": ["tag1", "tag2", "tag3", "tag4", "tag5"],
   "thumbnail_text": "LÍNEA1 sustantivo/cifra MAX 14 CHARS | línea2 dato nuevo MAX 24 chars (separadas por |; si L2 no aporta, solo L1)",
@@ -561,7 +561,7 @@ ESCENAS DEL VIDEO:
 {scenes_text}
 
 INSTRUCCIONES:
-1. Genera 1 ÚNICO título viral optimizado (40-65 chars): keyword al inicio, patrón de alto CTR, power words, curiosidad extrema. IMPOSIBLE de ignorar al hacer scroll. PROHIBIDO añadir sufijos de credibilidad clickbait como (REAL), (CASO REAL), (IMPACTANTE), (REVELACIÓN), (ARCHIVOS CIA), (EXPEDIENTE).
+1. Genera 1 ÚNICO título viral optimizado (40-65 chars): 70 % hecho concreto (nombre, lugar, cifra, año) + 30 % incógnita que el vídeo resuelve. Power words permitidas: nadie, secreto, oculto, prohibido, verdad, desapareció. IMPOSIBLE de ignorar al hacer scroll, pero NUNCA prometiendo lo que el guion no contiene. Sufijos (REAL)/(CASO REAL)/(DOCUMENTAL) SOLO si el caso es real y documentado; prohibidos (IMPACTANTE), (REVELACIÓN), (SHOCK).
 2. Deja "title_suffix" SIEMPRE vacío (""). No uses sufijos de credibilidad clickbait.
 3. Crea una descripción SEO. **LOS CAPÍTULOS CON TIMESTAMPS DEBEN SER LA PRIMERA LÍNEA**, sin introducción previa ni resumen delante. YouTube indexa los timestamps como Key Moments. Después de los capítulos, añade un hook irresistible en las primeras 125 chars (sin contar timestamps), desarrollo y hashtags al final.
 4. Genera 5-10 tags optimizados (keyword exacta primero, variantes después).
