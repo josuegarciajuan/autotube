@@ -505,6 +505,13 @@ class KokoroTTSEngine:
                     seg.get("rate"),
                     default=self._speed_for_tipo(tipo),
                 )
+                # Golpe dramático: silencio ANTES del segmento. Kokoro solo
+                # varía la velocidad, así que la pausa es aquí la principal
+                # fuente de expresividad.
+                pre_pause_ms = int(seg.get("pause_before_ms", 0) or 0)
+                if pre_pause_ms > 0 and all_audio:
+                    _append_silence(pre_pause_ms / 1000.0, f"tpre_{i:04d}_{si:02d}")
+                    cumulative_offset_ms += pre_pause_ms
                 logger.info(
                     "    seg %d/%d tono=%s speed=%.2f pause=%dms text=%d chars",
                     si + 1, len(segments), seg.get("tono"), speed,

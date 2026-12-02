@@ -342,10 +342,66 @@ RECUERDA: NADA de metaforas vacias. Solo hechos, datos, y estructura narrativa c
 # CONTENT-ONLY PROMPT (sequential block generation)
 # ═══════════════════════════════════════════════════════════════════
 
+def _positional_retention_block(pos: float, words_written: int = 0) -> str:
+    """Reglas de retención del TRAMO concreto en el que está el guion.
+
+    Antes se inyectaba el playbook completo en cada lote: el modelo no sabía
+    en qué punto del vídeo estaba y reabría el gancho en cada capítulo
+    ("En los próximos minutos vas a descubrir" ~10 veces por guion). Ahora
+    cada lote recibe solo lo que toca en su tramo.
+    """
+    minutos = words_written / 150.0  # ~150 palabras/minuto narradas
+
+    if pos < 0.06:
+        return (
+            "TRAMO 1 — ARRANQUE (0-30 s).\n"
+            "- Arranca IN MEDIAS RES: una escena sensorial concreta (hora, lugar, objeto),\n"
+            "  sin contexto previo ni fechas largas.\n"
+            "- El dato anómalo va en las dos primeras frases.\n"
+            "- Enuncia la PREGUNTA CENTRAL del vídeo de forma explícita (frase 3-5) y promete\n"
+            "  resolverla. Es la ÚNICA vez que puedes anunciar lo que viene.\n"
+        )
+    if pos < 0.18:
+        return (
+            f"TRAMO 2 — CONTEXTO Y APUESTAS (~min {minutos:.0f}).\n"
+            "- Presenta a la persona/protagonista (nombre o rol) y qué está en juego.\n"
+            "- Abre el BUCLE 1 (una pregunta secundaria que se cerrará más adelante).\n"
+            "- NADA de anunciar el vídeo: el espectador ya está dentro.\n"
+        )
+    if pos < 0.60:
+        return (
+            f"TRAMO 3 — NÚCLEO (~min {minutos:.0f}).\n"
+            "- Cada bloque: escena concreta → dato → complicación → micro-gancho.\n"
+            "- Micro-gancho cada 150-220 palabras y SIEMPRE de un tipo distinto al anterior:\n"
+            "  dato anómalo, contradicción entre fuentes, cuenta atrás, objeto concreto,\n"
+            "  cita literal, cambio de punto de vista, pequeño giro.\n"
+            "- Alterna frases de 4-8 palabras con frases de 18-28.\n"
+            "- Reformula la pregunta central UNA sola vez en la mitad del vídeo, con otras\n"
+            "  palabras (sin 'recapitulemos' ni 'en los próximos minutos').\n"
+        )
+    if pos < 0.80:
+        return (
+            f"TRAMO 4 — GIRO (~min {minutos:.0f}).\n"
+            "- Introduce el dato que REENCUADRA lo ya contado (contradicción entre fuentes,\n"
+            "  detalle que no encaja, versión oficial que no cuadra).\n"
+            "- Aquí va la mayor tensión: frase corta aislada antes de la revelación.\n"
+            "- Cierra el BUCLE 2. NO reabras el gancho ni anuncies lo que viene.\n"
+        )
+    return (
+        f"TRAMO 5 — RESOLUCIÓN (~min {minutos:.0f}).\n"
+        "- Paga la PREGUNTA CENTRAL y cierra el BUCLE 3. Nada de contenido nuevo de relleno.\n"
+        "- Si la fuente no da respuesta, dilo: qué se sabe, qué no y qué hipótesis hay\n"
+        "  (ordenadas), marcando cada una como hipótesis.\n"
+        "- Cierra con una imagen concreta. PROHIBIDO recapitular lo ya contado.\n"
+        "- Este es el último tramo: no dejes cabos abiertos nuevos.\n"
+    )
+
+
 def build_content_only_prompt(config, previous_blocks: list = None,
                                word_guidance: int = 300, source_text: str = None,
                                outline: dict = None, batch_num: int = 0,
-                               retention_directive: str | None = None) -> str:
+                               retention_directive: str | None = None,
+                               words_written: int = 0, word_target: int = 0) -> str:
     """Lightweight prompt for sequential block-by-block content generation.
 
     Strips ALL structural requirements so the LLM focuses exclusively
@@ -360,6 +416,29 @@ def build_content_only_prompt(config, previous_blocks: list = None,
     n_last = 12 if is_marathon else 6
     n_first = 6 if is_marathon else 3
 
+    # ── Posición en el vídeo (N2/N3) ──────────────────────────────
+    # Se usa el presupuesto de PALABRAS, no el número de bloques: el lote
+    # «continúa» con anteriores omitía dónde estaba el modelo y cada lote
+    # se escribía como si fuese el inicio del vídeo.
+    written = int(words_written or 0)
+    if not written and previous_blocks:
+        written = sum(len(b.get("texto", "").split())
+                      for b in previous_blocks if isinstance(b, dict))
+    target = int(word_target or 0)
+    pos = min(1.0, written / target) if target > 0 else 0.0
+
+    # Playbook completo SOLO al arranque; después, la regla de su tramo.
+    if pos < 0.06:
+        playbook = _retention_playbook_text(config)
+    else:
+        playbook = (
+            "REGLAS DE RETENCIÓN DE ESTE TRAMO (no repitas las de tramos anteriores):\n"
+            + _positional_retention_block(pos, written)
+        )
+
+    # Capítulos por presupuesto de palabras (evita re-narrar el desenlace)
+    chapter_pos = pos
+
     # Outline context injection
     outline_context = ""
     if outline and outline.get("chapters"):
@@ -370,8 +449,13 @@ def build_content_only_prompt(config, previous_blocks: list = None,
         # Marathon: more blocks per chapter (5 vs 3) + fact-coverage check.
         # The LLM only advances to the next chapter when it has actually
         # used the current chapter's key facts in its recent blocks.
-        blocks_per_chapter = 5 if is_marathon else 3
-        chapter_idx = min(len(chapters) - 1, max(0, completed_blocks // blocks_per_chapter))
+        # Avance por PRESUPUESTO DE PALABRAS (N3): antes el índice se quedaba
+        # fijo en el último capítulo y el modelo RE-NARRABA el desenlace.
+        if target > 0:
+            chapter_idx = min(len(chapters) - 1, max(0, int(chapter_pos * len(chapters))))
+        else:
+            blocks_per_chapter = 5 if is_marathon else 3
+            chapter_idx = min(len(chapters) - 1, max(0, completed_blocks // blocks_per_chapter))
 
         # Fact-coverage check: if recent blocks don't contain keywords from
         # the current chapter's facts, stay on the current chapter.
@@ -400,6 +484,13 @@ def build_content_only_prompt(config, previous_blocks: list = None,
         facts_text = "\n".join(f"  - {f}" for f in current_chapter.get("hechos_concretos", [])[:3])
         next_chapter = chapters[chapter_idx + 1].get("titulo", "(final)") if chapter_idx + 1 < len(chapters) else "(final)"
 
+        closing_hint = ""
+        if chapter_idx == len(chapters) - 1 and pos >= 0.85:
+            closing_hint = (
+                "\nESTE ES EL CAPITULO FINAL Y EL TRAMO FINAL: paga la promesa, cierra "
+                "los hilos y NO repitas ni reformules el desenlace."
+            )
+
         outline_context = f"""
 --- CONTEXTO DEL CAPITULO ---
 Escribiendo CAPITULO {chapter_idx + 1}/{len(chapters)}: "{current_chapter.get('titulo', '?')}"
@@ -413,7 +504,7 @@ REGLAS DE CONTENIDO (OBLIGATORIO):
 - Incluye AL MENOS 2 de los hechos concretos listados arriba.
 - NADA de metaforas vacias ni lenguaje poetico sin datos.
 - Cada bloque debe CONTAR algo real, no 'hablar por hablar'.
-- Conecta este capitulo con el siguiente."""
+- Conecta este capitulo con el siguiente.{closing_hint}"""
 
     context_text = ""
     if previous_blocks:
@@ -465,7 +556,6 @@ REGLAS DE CONTENIDO (OBLIGATORIO):
     if source_text:
         source_context = f"\nCONTENIDO FUENTE (usalo como base):\n{source_text[:2000]}\n"
 
-    playbook = _retention_playbook_text(config)
     directive_block = _retention_directive_text(retention_directive)
 
     base_style = str(getattr(config, "CANAL_NARRATIVE_STYLE", "documental"))
@@ -490,12 +580,13 @@ REGLAS ESTRICTAS:
 3. Cada bloque debe ser un parrafo completo y sustancial.
 4. Incluye detalles sensoriales, descripciones vividas y contexto.
 5. NO uses relleno ni repeticiones. PROHIBIDO repetir los mismos ejemplos.
-6. CRITICO: Cada bloque debe CONTENER al menos un hecho concreto (numero, fecha, nombre, lugar, cita).
-7. ENGANCHE INICIAL: Los primeros bloques deben ser ALTAMENTE intrigantes. NUNCA empieces con frases como "En este video vamos a..." o "Hoy hablaremos de...".
-8. GANCHO CON PROMESA CONCRETA: los primeros bloques deben anunciar una promesa ESPECIFICA (un caso, un dato, un enigma verificable o una pregunta cuya respuesta se resuelve en el guion). PROHIBIDO el gancho generico tipo "En este video...", "Hoy hablaremos de...", "Vamos a descubrir..." sin concretar QUE se resuelve. El guion DEBE resolver esa promesa antes del cierre.
-9. PROGRESION REAL: cada bloque APORTA informacion NUEVA. PROHIBIDO reformular el bloque anterior con sinonimos, repetir el mismo ejemplo y encadenar preguntas retoricas seguidas ("Pero que paso? Y por que? Quien lo hizo?"). Si no hay contenido nuevo, termina antes.
-10. HONESTIDAD EPISTEMICA: separa explicitamente HECHO DOCUMENTADO, HIPOTESIS y RECREACION. Usa marcadores ("se sabe que...", "los registros indican...", "se especula que...", "podria haber...", "segun..."). PROHIBIDO presentar una hipotesis como hecho ni afirmar en absoluto sin respaldo ("siempre", "nunca", "sin duda", "esta demostrado") cuando la fuente no lo confirma.
-11. ACCION VISUALIZABLE: cuando el fragmento describe una accion, conservala de forma visualizable (quien hace que, donde y como), sin convertirla en abstraccion ni en metafora vacia.{source_context}{context_text}{outline_context}
+6. CRITICO: al menos 2 de cada 3 bloques deben CONTENER un hecho concreto (numero, fecha, nombre, lugar, cita). Los bloques de escena pueden ser sensoriales si la accion esta documentada.
+7. ENGANCHE INICIAL: el primer bloque debe ser ALTAMENTE intrigante (arranque in medias res). En el RESTO del guion PROHIBIDO reabrir el gancho, repetir la promesa o anunciar lo que viene ("en los proximos minutos vas a descubrir", "quedate hasta el final", "recapitulemos"). Esas formulas se usan como MAXIMO una vez en todo el guion.
+8. GANCHO CON PROMESA CONCRETA (solo en el arranque): anuncia una promesa ESPECIFICA (un caso, un dato, un enigma verificable o una pregunta cuya respuesta se resuelve en el guion). PROHIBIDO el gancho generico tipo "En este video...", "Hoy hablaremos de...". El guion DEBE resolver esa promesa antes del cierre.
+9. PROGRESION REAL: cada bloque APORTA informacion NUEVA. PROHIBIDO reformular el bloque anterior con sinonimos o repetir el mismo ejemplo. Puedes usar UNA pregunta abierta por micro-gancho (nunca dos seguidas ni una rafaga de preguntas retoricas). Si no hay contenido nuevo, termina antes.
+10. HONESTIDAD EPISTEMICA: marca la recreacion UNA vez por escena ("asi lo reconstruyen los investigadores") y ROTA los marcadores de duda ("segun el informe de...", "nadie lo ha confirmado", "la version oficial dice..."). PROHIBIDO abusar de "se especula" y "los registros indican" como apertura de frase, y PROHIBIDO presentar una hipotesis como hecho. Nunca inventes nombres: si la fuente no lo da, usa el rol ("la enfermera de guardia").
+11. ACCION VISUALIZABLE: cuando el fragmento describe una accion, conservala de forma visualizable (quien hace que, donde y como), sin convertirla en abstraccion ni en metafora vacia.
+12. RITMO: alterna frases de 4-8 palabras con frases de 18-28. Antes de una revelacion, una frase corta sola. Los bloques pueden medir entre 60 y 200 palabras (varia la longitud; no todos iguales).{source_context}{context_text}{outline_context}
 
 {playbook}{directive_block}
 Genera entre 2 y 4 bloques narrativos (~{word_guidance} palabras total).
