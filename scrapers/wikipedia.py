@@ -55,7 +55,8 @@ class WikipediaScraper(BaseScraper):
         self.category_limit = category_limit
 
     def scrape(self, mode: str = "summary", config=None, limit: int = None,
-               deep_category_limit: int = 15) -> list[dict]:
+               deep_category_limit: int = 15,
+               max_seconds: float | None = None) -> list[dict]:
         """Scrape Wikipedia articles from random and category sources.
 
         Args:
@@ -79,6 +80,7 @@ class WikipediaScraper(BaseScraper):
                 config=config, 
                 category_limit=limit or 15,
                 deep_category_limit=deep_category_limit,
+                max_seconds=max_seconds,
             )
 
         # ── Normal (summary) mode ──
@@ -104,15 +106,36 @@ class WikipediaScraper(BaseScraper):
         return results
 
     def _scrape_deep(self, config=None, category_limit: int = 15,
-                     deep_category_limit: int = 15) -> list[dict]:
+                     deep_category_limit: int = 15,
+                     max_seconds: float | None = None,
+                     max_rate_limit: float = 2.0) -> list[dict]:
         """Deep scrape: fetch full HTML pages from Wikipedia categories.
 
         Yields rich, long-form content (~2000-8000 chars per article) suitable
         for marathon video scripts. Fetches many more articles than normal mode.
 
+        Args:
+            category_limit: artículos por categoría.
+            deep_category_limit: máximo de categorías.
+            max_seconds: presupuesto de reloj del scrape profundo (None = sin
+                límite). Al agotarse se devuelve lo obtenido y el maratón sigue
+                con el fallback (nunca se queda 2 h al 14%).
+            max_rate_limit: intervalo máximo entre peticiones durante el deep
+                (el default del base son 8 s → cientos de peticiones = horas).
+
         Returns:
             List of article dicts with full text.
         """
+        import time as _time
+
+        deadline = (_time.monotonic() + float(max_seconds)) if max_seconds else None
+        prev_rate = self.rate_limit
+        try:
+            self.rate_limit = min(float(prev_rate or 0) or 1e9,
+                                  max(0.5, float(max_rate_limit)))
+        except Exception:
+            pass
+
         results: list[dict] = []
         seen_urls: set[str] = set()
 
@@ -124,28 +147,39 @@ class WikipediaScraper(BaseScraper):
         self.logger.info("Deep scrape: %d categories, %d articles each",
                          len(cats_to_fetch), category_limit)
 
-        for category in cats_to_fetch:
-            try:
-                titles = self._get_category_members(category)
-                self.logger.debug("Category '%s': %d titles", category, len(titles))
+        try:
+            for category in cats_to_fetch:
+                if deadline is not None and _time.monotonic() >= deadline:
+                    self.logger.warning(
+                        "Deep scrape: presupuesto de %.0fs agotado tras %d artículos "
+                        "— se usa lo obtenido", max_seconds, len(results))
+                    break
+                try:
+                    titles = self._get_category_members(category)
+                    self.logger.debug("Category '%s': %d titles", category, len(titles))
 
-                fetched = 0
-                for title in titles[:category_limit]:
-                    article = self._fetch_page_full(title)
-                    if article and article["url"] not in seen_urls:
-                        seen_urls.add(article["url"])
-                        results.append(article)
-                        fetched += 1
+                    fetched = 0
+                    for title in titles[:category_limit]:
+                        if deadline is not None and _time.monotonic() >= deadline:
+                            self.logger.warning(
+                                "Deep scrape: presupuesto agotado dentro de '%s'", category)
+                            break
+                        article = self._fetch_page_full(title)
+                        if article and article["url"] not in seen_urls:
+                            seen_urls.add(article["url"])
+                            results.append(article)
+                            fetched += 1
 
-                self.logger.debug("Category '%s': fetched %d deep articles", category, fetched)
-            except Exception as exc:
-                self.logger.warning("Deep scrape: category '%s' failed: %s", category, exc)
+                    self.logger.debug("Category '%s': fetched %d deep articles", category, fetched)
+                except Exception as exc:
+                    self.logger.warning("Deep scrape: category '%s' failed: %s", category, exc)
 
-            # Jitter between categories to avoid Wikipedia rate-limiting (HTTP 429)
-            if len(cats_to_fetch) > 1:
-                import time as _time
-                import random as _random
-                _time.sleep(_random.uniform(1.0, 3.0))
+                # Jitter entre categorías para evitar HTTP 429
+                if len(cats_to_fetch) > 1:
+                    import random as _random
+                    _time.sleep(_random.uniform(0.5, 1.5))
+        finally:
+            self.rate_limit = prev_rate
 
         self.logger.info("Deep scrape: %d total articles (%d chars avg)",
                          len(results),
