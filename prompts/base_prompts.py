@@ -580,13 +580,13 @@ REGLAS ESTRICTAS:
 3. Cada bloque debe ser un parrafo completo y sustancial.
 4. Incluye detalles sensoriales, descripciones vividas y contexto.
 5. NO uses relleno ni repeticiones. PROHIBIDO repetir los mismos ejemplos.
-6. CRITICO: al menos 2 de cada 3 bloques deben CONTENER un hecho concreto (numero, fecha, nombre, lugar, cita). Los bloques de escena pueden ser sensoriales si la accion esta documentada.
-7. ENGANCHE INICIAL: el primer bloque debe ser ALTAMENTE intrigante (arranque in medias res). En el RESTO del guion PROHIBIDO reabrir el gancho, repetir la promesa o anunciar lo que viene ("en los proximos minutos vas a descubrir", "quedate hasta el final", "recapitulemos"). Esas formulas se usan como MAXIMO una vez en todo el guion.
-8. GANCHO CON PROMESA CONCRETA (solo en el arranque): anuncia una promesa ESPECIFICA (un caso, un dato, un enigma verificable o una pregunta cuya respuesta se resuelve en el guion). PROHIBIDO el gancho generico tipo "En este video...", "Hoy hablaremos de...". El guion DEBE resolver esa promesa antes del cierre.
-9. PROGRESION REAL: cada bloque APORTA informacion NUEVA. PROHIBIDO reformular el bloque anterior con sinonimos o repetir el mismo ejemplo. Puedes usar UNA pregunta abierta por micro-gancho (nunca dos seguidas ni una rafaga de preguntas retoricas). Si no hay contenido nuevo, termina antes.
-10. HONESTIDAD EPISTEMICA: marca la recreacion UNA vez por escena ("asi lo reconstruyen los investigadores") y ROTA los marcadores de duda ("segun el informe de...", "nadie lo ha confirmado", "la version oficial dice..."). PROHIBIDO abusar de "se especula" y "los registros indican" como apertura de frase, y PROHIBIDO presentar una hipotesis como hecho. Nunca inventes nombres: si la fuente no lo da, usa el rol ("la enfermera de guardia").
-11. ACCION VISUALIZABLE: cuando el fragmento describe una accion, conservala de forma visualizable (quien hace que, donde y como), sin convertirla en abstraccion ni en metafora vacia.
-12. RITMO: alterna frases de 4-8 palabras con frases de 18-28. Antes de una revelacion, una frase corta sola. Los bloques pueden medir entre 60 y 200 palabras (varia la longitud; no todos iguales).{source_context}{context_text}{outline_context}
+6. Al menos 2 de cada 3 bloques CONTIENEN un hecho concreto (numero, fecha, nombre, lugar, cita); los de escena pueden ser sensoriales si la accion esta documentada.
+7. GANCHO SOLO AL ARRANQUE. En el resto PROHIBIDO reabrir la promesa o anunciar lo que viene ("en los proximos minutos vas a descubrir", "quedate hasta el final", "recapitulemos"): maximo UNA vez en todo el guion.
+8. El arranque promete algo ESPECIFICO (caso, dato, enigma verificable) que el guion resuelve antes del cierre. PROHIBIDO "En este video...".
+9. PROGRESION: cada bloque aporta informacion NUEVA; prohibido reformular o repetir ejemplos. UNA pregunta abierta por micro-gancho, nunca dos seguidas. Si no hay contenido nuevo, termina.
+10. HONESTIDAD: marca la recreacion UNA vez por escena ("asi lo reconstruyen los investigadores") y rota los marcadores de duda. PROHIBIDO abusar de "se especula"/"los registros indican" y presentar hipotesis como hecho. Nunca inventes nombres: usa el rol.
+11. ACCION VISUALIZABLE: conserva quien hace que, donde y como; sin metaforas vacias.
+12. RITMO: alterna frases de 4-8 palabras con frases de 18-28; antes de una revelacion, frase corta sola. Bloques de 60-200 palabras, de longitud variada.{source_context}{context_text}{outline_context}
 
 {playbook}{directive_block}
 Genera entre 2 y 4 bloques narrativos (~{word_guidance} palabras total).
