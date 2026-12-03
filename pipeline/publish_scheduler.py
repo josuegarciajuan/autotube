@@ -1434,32 +1434,24 @@ def _published_normal_counts_by_local_day(db, channel_id: int,
 
 
 def _channel_peak_hours(db, channel_id: int, cfg: dict, peak_hour: int) -> list[int]:
-    """Franjas pico del canal en orden de rank (para repartir N/día en N franjas).
+    """Horas-franja del canal en orden de rank (para repartir N/día).
 
     Prioridad:
-      1. data-driven ``optimal_publish_slots`` (content_type='long'), ordenadas
-         por slot_rank → [rank1_hour, rank2_hour, rank3_hour].
-      2. Fallback: heurística ``get_channel_peak_info`` → [peak] + secondary_peaks.
-
-    Devuelve horas LOCALES (Europe/Madrid por defecto). Se usa en el repack
-    para distribuir hasta ``max_per_day`` publicaciones del MISMO día en
-    franjas distintas (rank1, rank2, ...) en lugar de apilarlas en un único
-    pico que, al avanzar ``cursor + gap_hours``, cruzaba la medianoche y
-    dejaba solo 1 publicación visible por día.
+      1. data-driven ``optimal_publish_slots`` (content_type='long'), por rank.
+      2. Fallback: heurística ``get_channel_peak_info``.
     """
     hours: list[int] = []
+    from_optimal = False
     try:
         slots = db.get_optimal_slots(channel_id, "long")
         if slots:
             ranked = sorted(slots, key=lambda s: int(s.get("slot_rank") or 99))
-            # OJO: `or -1` descartaba target_hour=0 (medianoche), una franja
-            # válida. canal2 rank1=0 quedaba fuera y solo conservaba franjas con
-            # 4h de gap → el repack no lograba 2/día (bug sep 2026).
             hours = [
                 int(s["target_hour"]) if s.get("target_hour") is not None else -1
                 for s in ranked
             ]
             hours = [h for h in hours if 0 <= h <= 23]
+            from_optimal = bool(hours)
     except Exception:
         hours = []
     if not hours:
@@ -1472,12 +1464,31 @@ def _channel_peak_hours(db, channel_id: int, cfg: dict, peak_hour: int) -> list[
                     hours.append(int(sh))
         except Exception:
             hours = [peak_hour]
-    # Asegurar que el pico principal esté primero (consistencia con max_per_day=1)
-    if peak_hour in hours:
+    # Solo en fallback el pico de nicho va primero. Si hay franjas óptimas, el
+    # rank manda (rank1 = mejor hora real de publicación).
+    if not from_optimal and peak_hour in hours:
         hours = [peak_hour] + [h for h in hours if h != peak_hour]
     if not hours:
         hours = [peak_hour]
-    return hours[:3]
+    return hours[:4]
+
+
+def _channel_peak_minutes(db, channel_id: int) -> dict[int, int]:
+    """Minuto de cada franja long (``{hour: minute}``) desde optimal slots."""
+    out: dict[int, int] = {}
+    try:
+        slots = db.get_optimal_slots(channel_id, "long") or []
+    except Exception:
+        return out
+    for s in slots:
+        try:
+            h = int(s.get("target_hour") or 0)
+            m = int(s.get("target_minute") or 0)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            out.setdefault(h, m)
+    return out
 
 
 def _exclude_truncated_awaiting(db, rows, slug: str):
@@ -1692,6 +1703,12 @@ def repack_channel_publish_times(
 
     # ── v-fix 2longs: franjas rank del canal para repartir N/día en N franjas ──
     peak_hours = _channel_peak_hours(db, channel_id, cfg, peak_hour)
+    # Minutos exactos de cada franja (optimal slots). Antes se usaba HH:00 y los
+    # targets quedaban a 7-40 min de la franja óptima.
+    peak_minutes = _channel_peak_minutes(db, channel_id)
+    peak_times: list[tuple[int, int]] = [
+        (int(h), int(peak_minutes.get(int(h), 0))) for h in peak_hours
+    ]
 
     # ── Tope diario real (longform_publish_cap) ──
     # Se resuelve ANTES de ordenar franjas y de calcular el horizonte: la tasa
@@ -1723,7 +1740,7 @@ def repack_channel_publish_times(
     # orden por rank (pico principal primero) el cursor arrancaba en 19:00 y el
     # repack solo lograba 1/día, apilando el resto en el safety bound.
     if max_per_day >= 2:
-        peak_hours = sorted(peak_hours)
+        peak_times = sorted(peak_times)
 
     # ── 3. Walk ──
     now_utc = _dt.now(_tz.utc)
@@ -1751,8 +1768,8 @@ def repack_channel_publish_times(
     # se arranca en la primera del día siguiente.
     local_floor = floor.astimezone(tz)
     _today_candidates = sorted(
-        local_floor.replace(hour=h, minute=0, second=0, microsecond=0)
-        for h in peak_hours
+        local_floor.replace(hour=h, minute=m, second=0, microsecond=0)
+        for h, m in peak_times
     )
     _next_today = next((c for c in _today_candidates if c >= local_floor), None)
     if _next_today is not None:
@@ -1791,17 +1808,18 @@ def repack_channel_publish_times(
         for _ in range(8):
             occ = set(day_slots_used.get(cand_local.date(), []))
             found = None
-            for h in peak_hours:
-                if h in occ:
+            for h, m in peak_times:
+                if (h, m) in occ:
                     continue
-                c = cand_local.replace(hour=h, minute=0, second=0, microsecond=0)
+                c = cand_local.replace(hour=h, minute=m, second=0, microsecond=0)
                 if c >= base_local and c >= now_utc.astimezone(tz):
                     found = c
                     break
             if found is not None:
                 return found.astimezone(_tz.utc)
             cand_local = cand_local.replace(
-                hour=peak_hours[0], minute=0, second=0, microsecond=0,
+                hour=peak_times[0][0], minute=peak_times[0][1],
+                second=0, microsecond=0,
             ) + _td(days=1)
         return cand_local.astimezone(_tz.utc)
 
@@ -1844,7 +1862,8 @@ def repack_channel_publish_times(
             and guard < 14
         ):
             cursor_local_now = cursor_local_now.replace(
-                hour=peak_hours[0], minute=0, second=0, microsecond=0,
+                hour=peak_times[0][0], minute=peak_times[0][1],
+                second=0, microsecond=0,
             ) + _td(days=1)
             guard += 1
 
@@ -1920,7 +1939,13 @@ def repack_channel_publish_times(
             prioritize_ok = True
             if prioritize_awaiting and status in ("awaiting_upload", "ready"):
                 prioritize_ok = old_dt <= slot + _td(minutes=1)
-            if min_public_ok and gap_ok and unique_ok and day_cap_ok and prioritize_ok:
+            # La publicación debe caer EN una franja óptima (hora+minuto). Un
+            # target heredado a HH:00 (heurística antigua) NO se preserva: se
+            # reprograma a la franja vigente.
+            _old_local = old_dt.astimezone(tz)
+            on_franja = (_old_local.hour, _old_local.minute) in set(peak_times)
+            if (min_public_ok and gap_ok and unique_ok and day_cap_ok
+                    and prioritize_ok and on_franja):
                 slot = old_dt
                 preserved = True
 
@@ -2010,7 +2035,9 @@ def repack_channel_publish_times(
         slot_local = slot.astimezone(tz)
         if counts_toward_cap:
             day_used[slot_local.date()] = day_used.get(slot_local.date(), 0) + 1
-        day_slots_used.setdefault(slot_local.date(), []).append(slot_local.hour)
+        day_slots_used.setdefault(slot_local.date(), []).append(
+            (slot_local.hour, slot_local.minute)
+        )
         # ── v-fix 2longs: avanzar cursor sin cruzar la medianoche ──
         # Si el día local aún tiene hueco de normales (< max_per_day), el
         # siguiente slot usa la siguiente franja rank del MISMO día (day_slots_used
@@ -2019,7 +2046,8 @@ def repack_channel_publish_times(
         if counts_toward_cap and day_used.get(slot_local.date(), 0) >= _cap_for_day(slot_local.date()):
             cursor_utc = (
                 slot_local.replace(
-                    hour=peak_hours[0], minute=0, second=0, microsecond=0,
+                    hour=peak_times[0][0], minute=peak_times[0][1],
+                    second=0, microsecond=0,
                 ) + _td(days=1)
             ).astimezone(_tz.utc)
         else:
@@ -2028,9 +2056,10 @@ def repack_channel_publish_times(
             cursor_utc = slot_local.astimezone(_tz.utc)
 
     logger.info(
-        "[%s] repack: %d vídeo(s) planificados (gap=%dh, pico=%02d:00 %s, máx %d/día, "
+        "[%s] repack: %d vídeo(s) planificados (gap=%dh, pico=%02d:%02d %s, máx %d/día, "
         "%d preservados)",
-        slug, len(plan), gap_hours, peak_hour, tz_str, max_per_day,
+        slug, len(plan), gap_hours, peak_times[0][0], peak_times[0][1], tz_str,
+        max_per_day,
         sum(1 for p in plan if p.get("preserved")),
     )
     return plan
