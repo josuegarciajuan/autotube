@@ -1999,7 +1999,13 @@ def repack_channel_publish_times(
         if status in ("awaiting_upload", "ready"):
             earliest_public = now_utc + _td(minutes=warmup + 60)
             if slot < earliest_public:
-                slot = earliest_public
+                # No dejar el target en un instante arbitrario: engancharlo a
+                # la siguiente franja libre >= earliest_public.
+                try:
+                    _snapped = _snap_next_free_rank(earliest_public.astimezone(tz))
+                    slot = _snapped if _snapped >= earliest_public else earliest_public
+                except Exception:
+                    slot = earliest_public
                 preserved = False
             desired_up = slot - _td(minutes=warmup + 60)
             # Nunca antes de la ventana máxima de calentamiento ni en el pasado.
