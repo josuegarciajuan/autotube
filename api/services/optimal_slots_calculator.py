@@ -62,6 +62,17 @@ NUM_PEAKS_SHORT = 5
 MIN_PEAK_SPACING_HOURS = 3
 EXCLUSION_ZONE = 1.0  # ±1h around each selected peak excluded (caben 4-5 picos)
 
+_MINUTE_CHOICES = (7, 13, 22, 37, 43, 52)
+
+
+def _stable_minute(seed: int, hour: int) -> int:
+    """Minuto humano pero DETERMINISTA por canal+hora (no random).
+
+    Antes era ``random.choice``: las franjas cambiaban de minuto en cada
+    cálculo diario y forzaban replans/movimientos de slots sin motivo.
+    """
+    return _MINUTE_CHOICES[(int(seed) + int(hour) * 7) % len(_MINUTE_CHOICES)]
+
 # ── Replan threshold ──────────────────────────────────────────────
 SLOT_CHANGE_THRESHOLD_HOURS = 1  # Trigger replan only if slot shifts >1h
 
@@ -290,9 +301,11 @@ class OptimalSlotsCalculator:
 
         # 4. Find top peaks for each (v12: per-channel long peaks, global short peaks)
         long_slots = self._find_top_peaks(long_scores, timezone, country_split, "long",
-                                           num_peaks=long_num_peaks)
+                                           num_peaks=long_num_peaks,
+                                           seed=channel_id * 2)
         short_slots = self._find_top_peaks(short_scores, timezone, country_split, "short",
-                                            num_peaks=short_num_peaks)
+                                            num_peaks=short_num_peaks,
+                                            seed=channel_id * 2 + 1)
 
         # 5. Check if slots changed from previous
         old_long = self._db.get_optimal_slots(channel_id, "long")
@@ -659,7 +672,7 @@ class OptimalSlotsCalculator:
 
     def _find_top_peaks(self, scores: list[float], timezone: str,
                          country_split: dict, content_type: str,
-                         num_peaks: int = 3) -> list[dict]:
+                         num_peaks: int = 3, seed: int = 0) -> list[dict]:
         """Find top N non-adjacent peaks from 24-hour score vector.
 
         Excludes ±1.5h zone around each selected peak. If LATAM audience is significant
@@ -713,7 +726,7 @@ class OptimalSlotsCalculator:
             slots.append({
                 "rank": rank,
                 "hour": best_h,
-                "minute": random.choice([7, 13, 22, 37, 43, 52]),  # human-like minute
+                "minute": _stable_minute(seed, best_h),  # human-like, determinista
                 "score": round(best_score, 4),
                 "confidence": round(confidence, 2),
                 "audience_focus": focus,
@@ -734,7 +747,7 @@ class OptimalSlotsCalculator:
             slots.append({
                 "rank": len(slots) + 1,
                 "hour": h,
-                "minute": random.choice([7, 13, 22, 37, 43, 52]),
+                "minute": _stable_minute(seed, h),
                 "score": round(adjusted[h], 4),
                 "confidence": 0.1,
                 "audience_focus": "blend",
@@ -759,11 +772,21 @@ class OptimalSlotsCalculator:
             return True
         if len(old_slots) != len(new_slots):
             return True
-        old_hours = sorted([s.get("target_hour", s.get("hour", 0)) for s in old_slots])
-        new_hours = sorted([s["hour"] for s in new_slots])
-        for oh, nh in zip(old_hours, new_hours):
-            diff = min(abs(oh - nh), 24 - abs(oh - nh))
-            if diff > SLOT_CHANGE_THRESHOLD_HOURS:
+
+        def _key(s: dict) -> tuple[int, int]:
+            h = s.get("target_hour", s.get("hour", 0))
+            m = s.get("target_minute", s.get("minute", 0))
+            try:
+                return int(h or 0), int(m or 0)
+            except (TypeError, ValueError):
+                return 0, 0
+
+        old_keys = sorted(_key(s) for s in old_slots)
+        new_keys = sorted(_key(s) for s in new_slots)
+        for (oh, om), (nh, nm) in zip(old_keys, new_keys):
+            diff = abs((oh * 60 + om) - (nh * 60 + nm))
+            diff = min(diff, 1440 - diff)
+            if diff > SLOT_CHANGE_THRESHOLD_HOURS * 60:
                 return True
         return False
 
@@ -1095,6 +1118,14 @@ class OptimalSlotsCalculator:
 
         logger.info("Shorts replan ch%d: %d slots regenerated across 7-day horizon",
                      channel_id, total_replanned)
+        # Re-temporizar el backlog ya renderizado (generated) a las franjas
+        # nuevas, sin cambiar el reparto por días. Si no, el backlog se queda
+        # en las franjas antiguas y "Optimizar franjas" no le afecta.
+        try:
+            from api.services.shorts_scheduler import realign_backlog_shorts_slots
+            realign_backlog_shorts_slots(self._db)
+        except Exception as exc:
+            logger.warning("Shorts realign after replan failed: %s", exc)
         return total_replanned
 
 

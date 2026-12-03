@@ -2614,6 +2614,209 @@ def _cancel_pending_native_for_day(db, channel_id: int, day_key: str) -> int:
         return 0
 
 
+def cleanup_stale_completed_shorts_slots(db) -> int:
+    """Cancela slots ``completed`` con target futuro de un short publicado OTRO día.
+
+    Si el short se publicó hoy, su slot completed sigue contando capacidad del
+    día (el cap anti-spam cuenta subidas). Solo son basura los registros cuyo
+    short ya se publicó en un día anterior y quedaron con target futuro.
+    """
+    try:
+        day_start, _day_end = madrid_day_range()
+    except Exception:
+        return 0
+    try:
+        import sqlite3
+        with db._connect() as conn:
+            cur = conn.execute(
+                """UPDATE shorts_planned_slots
+                      SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+                    WHERE status = 'completed' AND short_type = 'native'
+                      AND target_publish_at > datetime('now')
+                      AND short_id IN (
+                          SELECT id FROM shorts
+                           WHERE youtube_id IS NOT NULL AND youtube_id != ''
+                             AND published_at IS NOT NULL
+                             AND published_at < ?)""",
+                (day_start,),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+    except Exception as exc:
+        logger.warning("cleanup completed shorts slots failed: %s", exc)
+        return 0
+
+
+def realign_backlog_shorts_slots(db=None, now=None) -> dict:
+    """Re-temporiza el backlog ``generated`` a las franjas ACTUALES.
+
+    Mantiene el reparto por días ya hecho (3/canal/día) y solo reescribe la
+    hora/rank de cada slot para que caiga en la franja óptima vigente (5 shorts),
+    con la mejor franja siempre y el resto rotando por día. Se llama tras
+    "Optimizar franjas" para que el backlog ya renderizado no se quede en las
+    franjas antiguas.
+
+    Además cancela slots ``completed`` con target futuro cuyo short ya está
+    publicado (registros viejos que robaban capacidad del día).
+
+    Hoy, si ya pasaron franjas, el exceso se empuja al día siguiente libre.
+    """
+    if db is None:
+        from database.db_extended import ExtendedDatabase
+        db = ExtendedDatabase()
+
+    import sqlite3
+
+    now_utc = now or datetime.now(UTC)
+    result = {"realigned": 0, "cancelled_completed": 0, "channels": {}}
+
+    # ── 1. Limpiar completed con target futuro ya publicado ──────────
+    try:
+        with db._connect() as conn:
+            cur = conn.execute(
+                """UPDATE shorts_planned_slots
+                      SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+                    WHERE status = 'completed' AND short_type = 'native'
+                      AND target_publish_at > datetime('now')
+                      AND short_id IN (
+                          SELECT id FROM shorts
+                           WHERE youtube_id IS NOT NULL AND youtube_id != ''
+                             AND published_at IS NOT NULL)"""
+            )
+            conn.commit()
+            result["cancelled_completed"] = int(cur.rowcount or 0)
+    except Exception as exc:
+        logger.warning("realign shorts: cleanup completed failed: %s", exc)
+
+    # ── 2. Reunir slots generated desde hoy ──────────────────────────
+    try:
+        with db._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT sps.* FROM shorts_planned_slots sps
+                   LEFT JOIN shorts s ON s.id = sps.short_id
+                   WHERE sps.status = 'generated' AND sps.short_type = 'native'
+                     AND (s.id IS NULL OR s.status = 'generated')
+                     AND sps.date_key >= ?""",
+                (now_utc.date().isoformat(),),
+            ).fetchall()
+    except Exception as exc:
+        logger.warning("realign shorts: query failed: %s", exc)
+        return result
+
+    by_channel: dict[int, list[dict]] = {}
+    for row in rows:
+        by_channel.setdefault(int(row["channel_id"]), []).append(dict(row))
+    if not by_channel:
+        return result
+
+    for channel_id, slots in by_channel.items():
+        slug = slots[0].get("channel_slug") or ""
+        try:
+            franjas = _load_shorts_franjas(db, channel_id)
+        except Exception:
+            franjas = []
+        if not franjas:
+            continue
+        tz = _resolve_channel_tz(db, channel_id, slug)
+        today = now_utc.astimezone(tz).date()
+        cap = _native_daily_cap(db, channel_id)
+
+        by_day: dict[str, list[dict]] = {}
+        for slot in slots:
+            dk = str(slot.get("date_key") or "")[:10]
+            if dk:
+                by_day.setdefault(dk, []).append(slot)
+        for dk in by_day:
+            by_day[dk].sort(key=lambda s: int(s["id"]))
+
+        extra: list[dict] = []
+        realigned_ch = 0
+        for dk in sorted(by_day.keys()):
+            try:
+                day = date.fromisoformat(dk)
+            except ValueError:
+                continue
+            if day < today:
+                continue
+            day_slots = by_day[dk] + extra
+            extra = []
+            if not day_slots:
+                continue
+            midnight = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+            earliest = (
+                max(midnight, now_utc.astimezone(tz) + timedelta(minutes=5))
+                if day == today else midnight
+            )
+            available = [
+                f for f in franjas
+                if midnight.replace(hour=int(f.hour), minute=int(f.minute)) >= earliest
+            ]
+            if not available:
+                extra = day_slots
+                continue
+            k = min(len(day_slots), len(available), cap)
+            if k <= 0:
+                extra = day_slots
+                continue
+            try:
+                allocated = assign_franja_slots(
+                    franjas,
+                    [(day, k)],
+                    tz=tz,
+                    earliest=earliest,
+                    daily_cap=k,
+                    busy=[],
+                    soft_busy=False,
+                    soft_gap=False,
+                )
+            except Exception as exc:
+                logger.warning("[%s] realign allocate failed: %s", slug, exc)
+                allocated = []
+            if not allocated:
+                extra = day_slots
+                continue
+            for franja_slot, slot in zip(allocated, day_slots):
+                when_utc = franja_slot.when.astimezone(UTC)
+                when_str = when_utc.strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    with db._connect() as conn:
+                        conn.execute(
+                            """UPDATE shorts_planned_slots
+                                  SET scheduled_at = ?, target_upload_at = ?,
+                                      target_publish_at = ?, date_key = ?,
+                                      slot_rank = ?, franja_dup_index = ?,
+                                      updated_at = CURRENT_TIMESTAMP
+                                WHERE id = ? AND status = 'generated'""",
+                            (when_str, when_str, when_str,
+                             franja_slot.when.date().isoformat(),
+                             int(franja_slot.franja.rank),
+                             int(franja_slot.duplicate_index),
+                             int(slot["id"])),
+                        )
+                        conn.commit()
+                    realigned_ch += 1
+                except Exception as exc:
+                    logger.warning("[%s] realign update #%s failed: %s",
+                                   slug, slot.get("id"), exc)
+            extra = day_slots[len(allocated):]
+        if extra:
+            logger.warning(
+                "[%s] realign: %d slot(s) sin franja futura (se dejan como están)",
+                slug, len(extra),
+            )
+        if realigned_ch:
+            result["channels"][slug or str(channel_id)] = realigned_ch
+            result["realigned"] += realigned_ch
+            logger.info("[%s] Backlog shorts realineado a franjas actuales: %d slot(s)",
+                        slug or channel_id, realigned_ch)
+
+    if result["realigned"] or result["cancelled_completed"]:
+        logger.info("Shorts realign: %d slots re-temporizados, %d completed viejos cancelados",
+                    result["realigned"], result["cancelled_completed"])
+    return result
+
+
 def redistribute_backlog_shorts_slots(db=None, now=None, *,
                                       stale_after_min: int = 10,
                                       cancel_orphans: bool = True,
