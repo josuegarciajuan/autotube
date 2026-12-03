@@ -168,3 +168,79 @@ def test_choose_franjas_keeps_best_and_rotates(tmp_path):
     assert pick1[0].rank == 1
     # El resto rota por días para usar las 5 a lo largo de la semana.
     assert {f.rank for f in pick0} != {f.rank for f in pick1}
+
+
+def test_realign_backlog_uses_current_franjas_and_keeps_days(tmp_path):
+    from api.services import shorts_scheduler as ss
+
+    db = _db(tmp_path)
+    _franjas(db)
+    now = datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)
+    ids = []
+    for i in range(3):
+        sid = _short(db, "generated", 100 + i)
+        ids.append(_generated_slot(db, sid, "2026-10-20 09:00:00"))
+    for i in range(3):
+        sid = _short(db, "generated", 200 + i)
+        ids.append(_generated_slot(db, sid, "2026-10-21 09:03:00"))
+
+    res = ss.realign_backlog_shorts_slots(db, now=now)
+    assert res["realigned"] == 6
+
+    franja_minutes = {(1, 7), (11, 7), (17, 7), (8, 7), (20, 7)}
+    with db._connect() as conn:
+        rows = conn.execute(
+            "SELECT id, date_key, target_publish_at FROM shorts_planned_slots "
+            "WHERE id IN ({}) ORDER BY id".format(",".join("?" * len(ids))),
+            ids,
+        ).fetchall()
+    per_day = {}
+    for row in rows:
+        when = datetime.strptime(str(row["target_publish_at"])[:19],
+                                 "%Y-%m-%d %H:%M:%S")
+        assert (when.hour, when.minute) in franja_minutes, (when.hour, when.minute)
+        per_day[row["date_key"]] = per_day.get(row["date_key"], 0) + 1
+    assert per_day.get("2026-10-20") == 3
+    assert per_day.get("2026-10-21") == 3
+
+
+def test_realign_cancels_completed_future_published(tmp_path):
+    from api.services import shorts_scheduler as ss
+
+    db = _db(tmp_path)
+    _franjas(db)
+    with db._connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO shorts
+               (channel_id, type, status, title, file_path, youtube_id, published_at)
+               VALUES (1, 'native', 'published', 'x', 'output/x.mp4', 'yt1',
+                       '2026-10-19 10:00:00')"""
+        )
+        sid = cur.lastrowid
+        conn.execute(
+            """INSERT INTO shorts_planned_slots
+               (channel_id, date_key, scheduled_at, target_upload_at,
+                target_publish_at, short_type, status, short_id, slot_rank)
+               VALUES (1, '2099-01-01', '2099-01-01 09:00:00',
+                       '2099-01-01 09:00:00', '2099-01-01 23:00:00',
+                       'native', 'completed', ?, 1)""",
+            (sid,),
+        )
+        conn.commit()
+
+    res = ss.realign_backlog_shorts_slots(
+        db, now=datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc),
+    )
+    assert res["cancelled_completed"] == 1
+    with db._connect() as conn:
+        row = conn.execute(
+            "SELECT status FROM shorts_planned_slots WHERE short_id=?", (sid,)
+        ).fetchone()
+    assert row["status"] == "cancelled"
+
+
+def test_stable_minute_is_deterministic():
+    from api.services.optimal_slots_calculator import _stable_minute
+
+    assert _stable_minute(3, 12) == _stable_minute(3, 12)
+    assert 0 <= _stable_minute(3, 12) <= 59

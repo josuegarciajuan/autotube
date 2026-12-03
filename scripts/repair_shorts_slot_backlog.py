@@ -133,10 +133,27 @@ def run(db_path: str, apply: bool = False, stale_min: int = 10) -> dict:
         conn.close()
     out["orphan_slots_created"] = len(orphans)
 
+    # 1) Limpiar completed viejos y alinear a franjas actuales.
+    try:
+        from api.services.shorts_scheduler import realign_backlog_shorts_slots
+        out["realign_pre"] = realign_backlog_shorts_slots(db)
+    except Exception as exc:  # noqa: BLE001
+        out["realign_pre_error"] = str(exc)
+
+    # 2) Repartir por días/cap (rellena los huecos de hoy que dejaron los
+    #    completed cancelados).
     res = redistribute_backlog_shorts_slots(
         db, stale_after_min=stale_min, cancel_orphans=True, force=True,
     )
     out.update(res)
+
+    # 3) Re-alinear (idempotente) a las franjas vigentes.
+    try:
+        from api.services.shorts_scheduler import realign_backlog_shorts_slots
+        out["realign"] = realign_backlog_shorts_slots(db)
+    except Exception as exc:  # noqa: BLE001
+        out["realign_error"] = str(exc)
+
     out["applied"] = True
     out["mode"] = "apply"
     return out
