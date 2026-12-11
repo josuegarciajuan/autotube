@@ -360,7 +360,12 @@ NICHE_GUARD_MODE = "soft"
 NICHE_STRETCH_MIN_SCORE = 0.20
 NICHE_STRETCH_ALLOWANCE_PCT = 0.15
 NICHE_ADJACENT_TOPICS = ['desapariciones', 'rescates extremos', 'catastrofes naturales', 'exploracion espacial']
-NICHE_BLOCKED_TOPICS = []
+# I-02 (experimento growth-identidad-clusters): purga determinista de deriva
+# temática. Evidencia: títulos publicados en nov-dic 2026 de retos genéricos
+# ("¿Podrías sobrevivir...?") y de gaming, sin expedición real. TUNEBLE: lista
+# cerrada por canal; el veto exige token exacto en pipeline/niche_guard.py, así
+# que "gamer"/"gameplay" no bloquean "video".
+NICHE_BLOCKED_TOPICS = ["podrias", "gamer", "gameplay"]
 # F4: series de contenido.
 CONTENT_SERIES = [
     {"name": "Expediciones polares",

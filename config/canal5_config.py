@@ -358,7 +358,13 @@ NICHE_GUARD_MODE = "soft"
 NICHE_STRETCH_MIN_SCORE = 0.20
 NICHE_STRETCH_ALLOWANCE_PCT = 0.15
 NICHE_ADJACENT_TOPICS = ['casos clinicos', 'neurociencia', 'cirugia', 'psicologia medica', 'sindromes raros']
-NICHE_BLOCKED_TOPICS = []
+# I-02 (experimento growth-identidad-clusters): purga determinista de deriva
+# temática. Evidencia: títulos publicados en nov-dic 2026 de crimen, paranormal
+# y cementerios sin caso clínico de núcleo (I-10 del registro). TUNEBLE: lista
+# cerrada por canal; el veto exige token exacto en pipeline/niche_guard.py, así
+# que "fantasma" no bloquea "fantástico" y "puente" no bloquearía "puente
+# coronario" (por eso no se usa como veto).
+NICHE_BLOCKED_TOPICS = ["asesinato", "asesinatos", "crimen", "crimenes", "fantasma", "fantasmas", "paranormal", "cementerio"]
 # F4: series de contenido.
 CONTENT_SERIES = [
     {"name": "Síndromes extraordinarios",

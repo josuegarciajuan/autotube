@@ -606,7 +606,15 @@ NICHE_GUARD_MODE = "soft"
 NICHE_STRETCH_MIN_SCORE = 0.20
 NICHE_STRETCH_ALLOWANCE_PCT = 0.15
 NICHE_ADJACENT_TOPICS = ['enigmas', 'misterios sin resolver', 'parapsicologia', 'destino', 'casualidades historicas']
-NICHE_BLOCKED_TOPICS = []
+# I-02 (experimento growth-identidad-clusters): purga determinista de deriva
+# temática. Evidencia: títulos publicados en nov-dic 2026 fuera de identidad
+# (deporte, rescates y naufragios sin coincidencia central). TUNEBLE: lista
+# cerrada por canal; el veto exige token exacto en pipeline/niche_guard.py, así
+# que no recorta el nicho (los NICHE_ANCHORS sí casan por prefijo).
+# "liverpool" es el mínimo imprescindible: el título real "Estambul 2005: la
+# final que cambió el destino del Liverpool" pasaba como on-niche porque
+# "destino" es un ancla legítima de Sincronías.
+NICHE_BLOCKED_TOPICS = ["futbol", "baloncesto", "tenis", "rescate", "rescates", "naufragio", "liverpool"]
 # F4: series de contenido (coherencia de audiencia + ocupación de búsquedas).
 CONTENT_SERIES = [
     {"name": "Sincronías documentadas",
