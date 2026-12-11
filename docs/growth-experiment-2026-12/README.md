@@ -54,6 +54,7 @@ aditivos y por canal.
 | [02-registro-intervenciones.md](02-registro-intervenciones.md) | Bitácora: qué se cambió, por qué, con qué métrica y si es reversible | Referencia operativa |
 | [03-seguimiento.md](03-seguimiento.md) | Tablero mínimo, cadencia de informes y comandos | Guía (how-to) |
 | [04-informe-final.md](04-informe-final.md) | Plantilla del informe de cierre a día 60 | Plantilla |
+| [05-automatizacion.md](05-automatizacion.md) | Controlador autónomo: fases, días de bonus, gates, kill-switches y operación | Referencia operativa |
 
 ## Orden de lectura recomendado
 
