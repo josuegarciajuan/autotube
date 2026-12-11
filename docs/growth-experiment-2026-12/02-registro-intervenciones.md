@@ -5,9 +5,9 @@ sin fila previa, un cambio es una modificación sin medición y no se considera 
 del experimento.
 
 - **Última revisión:** 2026-12-11
-- **Estado del registro:** todas las filas son **planificadas**; el experimento no
-  ha comenzado (fecha de inicio sin sellar, ver
-  [00-ficha §2](00-ficha-experimento.md#2-ventana-y-sellado-de-fecha)).
+- **Estado del registro:** fase 1 **iniciada el 2026-12-11T10:19:38 UTC**
+  (fecha sellada en `system_state['growth_experiment_started_at']`). Las filas de
+  S1 están **aplicadas**; el resto sigue **planificada** hasta su semana.
 
 ## 1. Plantilla y convenciones
 
@@ -31,11 +31,11 @@ de evaluación (o enlaza a [03-seguimiento](03-seguimiento.md)).
 
 | ID | Fecha | Canal | Cambio | Motivo | Métrica de evaluación | Resultado esperado | Reversible | Estado |
 |---|---|---|---|---|---|---|---|---|
-| I-01 | S1 | conjunto | Instrumentación: extracción semanal de baseline y tablero por canal | Sin medición no hay experimento | Cobertura del tablero (campos completos / campos definidos) | 100 % de campos del tablero con dato | sí | planificada |
-| I-02 | S1 | conjunto | Límites editoriales activos: núcleo cerrado por canal y bloqueo de duplicados | Dispersión temática y canibalización | Afinidad temática (proporción de piezas de núcleo) | ≥ 70 % de piezas en núcleo | sí | planificada |
-| I-03 | S1 | conjunto | Cooldown semántico 45–60 días por canal | Ráfagas del mismo tema (p. ej. Anticitera) | Reutilización de tema antes de 45 d | 0 reutilizaciones | sí | planificada |
-| I-04 | S1 | conjunto | Registro de horas YPP por canal (carencia corregida) | Hoy solo hay un valor global vacío | Horas YPP registradas por canal | 4/4 canales con dato y fecha | sí | planificada |
-| I-05 | S1 | conjunto | Sin bonus. Semana de observación con reglas ya activas | El bonus exige gates con datos | — | Base medida sin interferencia | sí | planificada |
+| I-01 | 2026-12-11 | conjunto | Instrumentación: extracción semanal de baseline y tablero por canal | Sin medición no hay experimento | Cobertura del tablero (campos completos / campos definidos) | 100 % de campos del tablero con dato | sí | aplicada |
+| I-02 | 2026-12-11 | conjunto | Límites editoriales activos: núcleo cerrado por canal y bloqueo de duplicados | Dispersión temática y canibalización | Afinidad temática (proporción de piezas de núcleo) | ≥ 70 % de piezas en núcleo | sí | aplicada |
+| I-03 | 2026-12-11 | conjunto | Cooldown semántico 45–60 días por canal | Ráfagas del mismo tema (p. ej. Anticitera) | Reutilización de tema antes de 45 d | 0 reutilizaciones | sí | aplicada (más estricta) |
+| I-04 | S1 | conjunto | Registro de horas YPP por canal (carencia corregida) | Hoy solo hay un valor global vacío | Horas YPP registradas por canal | 4/4 canales con dato y fecha | sí | pendiente |
+| I-05 | 2026-12-11 | conjunto | Sin bonus. Semana de observación con reglas ya activas | El bonus exige gates con datos | — | Base medida sin interferencia | sí | aplicada |
 | I-06 | S2–S3 | canal2 | Largos nacidos del 10 % de shorts con mejor vistas+retención+subs | Largos con ~30 impresiones y 4 vistas de mediana | Mediana de impresiones por largo a 7 d | > suelo absoluto (se fija en S1) | sí | planificada |
 | I-07 | S2–S3 | canal3 | Packaging: título y miniatura como variable única | 116.196 impresiones y CTR 1,66 %: cuello de botella en clic | CTR ponderado de largos | +15 % relativo | sí | planificada |
 | I-08 | S2–S3 | canal4 | Casos reales específicos (persona + lugar + fecha + amenaza + consecuencia) | Minutos de largos −56 % y títulos genéricos | Minutos por largo a 7 d | Estabilizar y luego crecer | sí | planificada |
@@ -53,6 +53,19 @@ de evaluación (o enlaza a [03-seguimiento](03-seguimiento.md)).
 `S1` = semana 1 desde el inicio; `S2–S3` = semanas 2 y 3; `S4–S6` = semanas 4 a 6;
 `S7–S8` = semanas 7 y 8. Al sellar la fecha de inicio, cada `S` se sustituye por su
 rango de fechas real.
+
+### Resultados de S1 — 2026-12-11 (fase 1 aplicada)
+
+| ID | Qué se hizo exactamente | Verificación |
+|---|---|---|
+| I-01 | Baseline reproducible (`scripts/growth_experiment_baseline.py`, solo lectura) y fecha de inicio sellada (`python3 scripts/growth_experiment_start.py --apply`) | `system_state['growth_experiment_started_at'] = 2026-12-11T10:19:38` |
+| I-02 | `NICHE_BLOCKED_TOPICS` escrito en la config de cada canal **y** en el espejo `channels.config_json`; el veto ahora exige **token exacto** (el matching por prefijo bloqueaba `video` por `videojuego` y `fantástico` por `fantasma`) | Los 5 títulos de deriva observados dan `off_niche`; los 4 controles on-niche siguen pasando |
+| I-03 | Sin cambios de código: el registro `consumed_topics` (4.198 temas) ya aplica veto por similitud **sin ventana temporal**, más estricto que el cooldown de 45–60 días del diseño | Tema repetido → descartado en `phase_generate_script` |
+| I-04 | **No aplicada.** Sigue sin registro por canal de horas YPP confirmadas; requiere captura manual desde YouTube Studio | — |
+| I-05 | Sin bonus de volumen; la cadencia base (2 largos + 3 shorts por canal/día, +1 largo de rotación) queda intacta | Perfil de pacing sin cambios |
+
+Interruptor del experimento: `GROWTH_EXPERIMENT_ENABLED=1` en el drop-in
+`/etc/systemd/system/autotube-panel.service.d/30-growth-experiment.conf`.
 
 ## 3. Detalle de fases
 

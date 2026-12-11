@@ -4,8 +4,9 @@ Documentación operativa de un experimento de crecimiento de 60 días sobre cuat
 canales concretos. Este directorio es la fuente de verdad del experimento: ficha,
 baseline, bitácora de intervenciones, seguimiento e informe final.
 
-- **Estado:** diseñado, **no iniciado**. La fecha de inicio se sella al arrancar la
-  fase 1 (ver [00-ficha](00-ficha-experimento.md#2-ventana-y-sellado-de-fecha)).
+- **Estado:** **en curso desde 2026-12-11** (fase 1 activa). Alcance exclusivo
+  canal2–canal5; canales nuevos excluidos. Ver
+  [00-ficha §2](00-ficha-experimento.md#2-ventana-y-sellado-de-fecha).
 - **Última revisión:** 2026-12-11.
 - **Cadencia de revisión:** semanal mientras el experimento esté activo; mensual
   después, hasta que se archive.
