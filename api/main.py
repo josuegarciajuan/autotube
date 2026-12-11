@@ -697,6 +697,10 @@ async def lifespan(app: FastAPI):
     # ── Monitores de calidad (0 cuota): deriva de duración + regresión video ──
     quality_monitors_task = _supervised_loop("quality_monitors", _quality_monitors_loop)
 
+    # ── Higiene de memoria (dic 2026): malloc_trim + telemetría RSS/swap ──
+    # Sin esto el RSS del proceso uvicorn solo crece (fragmentación glibc).
+    memory_hygiene_task = _supervised_loop("memory_hygiene", _memory_hygiene_loop)
+
     # ── Red de seguridad del marcado IA (sep 2026) ──
     # Reintenta marcar subidas recientes sin marcar cada 30 min (0 cuota). Cubre
     # el caso en que el hilo daemon post-subida falló; si la sesión de YT Studio
@@ -1118,6 +1122,62 @@ async def _retention_feedback_loop():
         except Exception as exc:  # noqa: BLE001
             logger.exception("Retention feedback loop failed: %s", exc)
         await asyncio.sleep(86400)
+
+
+async def _memory_hygiene_loop():
+    """Devuelve al SO la memoria libre del heap y registra telemetría de RSS.
+
+    glibc mantiene arenas por hilo (hasta 64 MiB cada una) y nunca devuelve al
+    kernel las páginas liberadas: el RSS del proceso uvicorn sube hasta el mayor
+    pico transitorio (planning/shorts/stats) y se queda ahí. Con MALLOC_ARENA_MAX=2
+    (systemd) el número de arenas está acotado; este loop completa el ciclo con
+    malloc_trim(0) cada 10 min para devolver las páginas libres del tope de cada
+    arena. También deja huella (RSS/swap/cgroup) para detectar una regresión.
+
+    Solo telemetría + memoria: no toca la DB, los jobs ni el scheduler.
+    """
+    import asyncio, logging
+    logger = logging.getLogger("autotube.memory_hygiene")
+    await asyncio.sleep(180)  # dejar estabilizar el arranque antes de medir
+    while True:
+        try:
+            from api.services.lifecycle_monitor import touch_task_heartbeat as _tth
+            _tth("memory_hygiene")
+
+            def _trim_and_measure() -> dict:
+                import ctypes, gc
+                gc.collect()
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+                out = {"rss_mb": 0, "swap_mb": 0, "threads": 0, "cgroup_mb": 0}
+                try:
+                    with open("/proc/self/status") as fh:
+                        for line in fh:
+                            if line.startswith("VmRSS:"):
+                                out["rss_mb"] = int(line.split()[1]) // 1024
+                            elif line.startswith("VmSwap:"):
+                                out["swap_mb"] = int(line.split()[1]) // 1024
+                            elif line.startswith("Threads:"):
+                                out["threads"] = int(line.split()[1])
+                except Exception:
+                    pass
+                try:
+                    with open("/sys/fs/cgroup/system.slice/autotube-panel.service/memory.current") as fh:
+                        out["cgroup_mb"] = int(fh.read().strip()) // (1024 * 1024)
+                except Exception:
+                    pass
+                return out
+
+            m = await asyncio.to_thread(_trim_and_measure)
+            logger.info(
+                "Memory hygiene: rss=%d MiB swap=%d MiB threads=%d cgroup=%d MiB",
+                m["rss_mb"], m["swap_mb"], m["threads"], m["cgroup_mb"],
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Memory hygiene loop failed", exc_info=True)
+        await asyncio.sleep(600)
 
 
 async def _quality_monitors_loop():
