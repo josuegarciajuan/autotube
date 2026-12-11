@@ -432,7 +432,12 @@ NICHE_GUARD_MODE = "soft"
 NICHE_STRETCH_MIN_SCORE = 0.20
 NICHE_STRETCH_ALLOWANCE_PCT = 0.15
 NICHE_ADJACENT_TOPICS = ['mitologia', 'tecnologia antigua', 'conspiraciones historicas', 'origenes de la humanidad']
-NICHE_BLOCKED_TOPICS = []
+# I-02 (experimento growth-identidad-clusters): purga determinista de deriva
+# temática. Evidencia: títulos publicados en nov-dic 2026 sobre IA, cripto y
+# fútbol (tecnología moderna / actualidad, no arqueología). TUNEBLE: lista
+# cerrada por canal; el veto exige token exacto en pipeline/niche_guard.py
+# (los NICHE_ANCHORS sí siguen casando por prefijo).
+NICHE_BLOCKED_TOPICS = ["inteligencia artificial", "criptomoneda", "criptomonedas", "futbol"]
 # F4: series de contenido.
 CONTENT_SERIES = [
     {"name": "Misterios arqueológicos",

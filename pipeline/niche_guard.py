@@ -89,6 +89,38 @@ def _token_matches(anchor: str, token: str) -> bool:
     return False
 
 
+_WORD_BOUNDARY_CACHE: dict[str, re.Pattern] = {}
+
+
+def _blocked_hit(blocked: set[str], tokens: set[str], norm: str) -> bool:
+    """True si el texto contiene un término vetado como **token exacto**.
+
+    A diferencia de ``NICHE_ANCHORS`` / ``NICHE_ADJACENT_TOPICS`` (que usan
+    matching por prefijo, útil para flexiones), un veto debe ser exacto: el
+    prefijo producía falsos positivos (``videojuego`` bloqueaba ``video``,
+    ``fantasma`` bloqueaba ``fantástico``) y recortaba contenido legítimo del
+    nicho.
+
+    Se comprueba contra los tokens significativos del texto y, además, como
+    palabra completa sobre el texto normalizado, para cubrir términos vetados
+    de menos de 3 caracteres (que ``_significant`` descarta).
+    """
+    if not blocked:
+        return False
+    for term in blocked:
+        if not term:
+            continue
+        if term in tokens:
+            return True
+        pattern = _WORD_BOUNDARY_CACHE.get(term)
+        if pattern is None:
+            pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)")
+            _WORD_BOUNDARY_CACHE[term] = pattern
+        if pattern.search(norm or ""):
+            return True
+    return False
+
+
 def is_guard_enabled(cfg) -> bool:
     if not bool(getattr(cfg, "NICHE_GUARD_ENABLED", True)):
         return False
@@ -104,7 +136,7 @@ def niche_fit_score(text: str, cfg) -> float:
     if not tokens:
         return NEUTRAL_FIT
     blocked = _blocked_terms(cfg)
-    if blocked and any(_token_matches(b, t) for b in blocked for t in tokens):
+    if _blocked_hit(blocked, tokens, norm):
         return 0.0
     anchors = _anchors(cfg)
     anchor_hits = {
