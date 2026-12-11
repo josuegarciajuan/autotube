@@ -57,13 +57,19 @@ código.
 ## 2. Ventana y sellado de fecha
 
 - **Duración:** 60 días naturales desde el inicio.
-- **Fecha de inicio: pendiente de sellar.** No se ha registrado todavía; no debe
-  asumirse ninguna fecha en los informes.
-- **Cómo se sella (una sola vez, al arrancar la fase 1):** se registra el instante
-  UTC de arranque en `system_state['growth_experiment_started_at']` **o**, si se
-  prefiere no escribir en la BD, como primera fila de la bitácora con fecha y hora.
-  La elección entre ambas es una decisión de implementación (ver §13). Mientras no
-  exista ese registro, el experimento está «diseñado, no iniciado».
+- **Fecha de inicio: 2026-12-11T10:19:38 UTC (sellada).** Registrada en
+  `system_state['growth_experiment_started_at']` y en la bitácora
+  ([02](02-registro-intervenciones.md), I-01). Propósito: día 60 el 2027-02-08
+  (ventana inclusiva de 60 días); la fecha de cierre se revisa al redactar el
+  informe final.
+- **Cómo se sella y se comprueba:** `python3 scripts/growth_experiment_start.py`
+  (dry-run) y `--apply` para escribir. Es idempotente: si la clave ya existe no la
+  pisa, y no duplica la intervención I-01. Sirve también como verificación de que
+  la configuración efectiva del guardián de nicho está activa.
+- **Interruptor del experimento:** variable de entorno
+  `GROWTH_EXPERIMENT_ENABLED=1` en el servicio (`autotube-panel`). Por defecto el
+  código la considera **desactivada**; desactivarla no revierte los límites
+  editoriales ya escritos en la configuración de los canales.
 - **Fin:** `inicio + 59 días` si se cuentan días de calendario inclusivos; el
   informe final se redacta con la ventana completa de 60 días. La ventana de cierre
   exacta se anota junto a la fecha de inicio.
