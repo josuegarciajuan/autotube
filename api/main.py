@@ -32,6 +32,7 @@ from api.routers import view_gap as view_gap_router
 from api.routers import quota as quota_router
 from api.routers import redistribution as redistribution_router
 from api.routers import pacing as pacing_router
+from api.routers import growth_experiment as growth_experiment_router
 from database.db_extended import migrate_v2, ExtendedDatabase
 from database.db import init_db
 from config.settings import (TOKENS_DIR, DATABASE_PATH, STATS_ENABLED, STATS_AUTO_COLLECT,
@@ -685,6 +686,19 @@ async def lifespan(app: FastAPI):
     # y reprográmica long-form + shorts para que el bonus surta efecto.
     rotation_task = _supervised_loop("rotation_daily", _rotation_daily_loop)
 
+    # ── Experimento de crecimiento autónomo (growth-identidad-clusters) ──
+    # Calcula la fase desde growth_experiment_started_at, aplica acciones y
+    # concede/retira el +15 % por gates. Solo canal2-5. Kill-switch:
+    # GROWTH_EXPERIMENT_LOOP_ENABLED=false. La lógica es fail-open.
+    _growth_loop_enabled = os.getenv(
+        "GROWTH_EXPERIMENT_LOOP_ENABLED", "true"
+    ).strip().lower() not in {"0", "false", "no", "off", ""}
+    growth_experiment_task = (
+        _supervised_loop("growth_experiment_tick", _growth_experiment_tick_loop)
+        if _growth_loop_enabled
+        else None
+    )
+
     # Quota-free editorial reviews are opt-in per channel and only inspect new
     # uploads plus a daily channel audit. They never mutate historical videos.
     editorial_reviews_task = _supervised_loop("editorial_reviews", _editorial_reviews_loop)
@@ -766,6 +780,8 @@ async def lifespan(app: FastAPI):
     ]
     if _startup_tasks is not None:
         _shutdown_tasks.append(_startup_tasks)
+    if growth_experiment_task is not None:
+        _shutdown_tasks.append(growth_experiment_task)
     for _t in _shutdown_tasks:
         try:
             _t.cancel()
@@ -2104,6 +2120,55 @@ async def _rotation_daily_loop():
         except Exception as exc:
             logger.warning("rotation_daily loop: %s", exc, exc_info=True)
         await _asyncio_rot.sleep(300)
+
+
+async def _growth_experiment_tick_loop():
+    """Background loop: controlador autónomo del experimento de crecimiento.
+
+    Cada ``GROWTH_EXPERIMENT_TICK_SEC`` (default 1800 s = 30 min), primera
+    ejecución a los 120 s del arranque. Calcula la fase desde la fecha sellada,
+    aplica acciones de fase, concede/retira el +15 % por gates y escribe la
+    cadencia diaria de forma idempotente. Solo canal2-5. Fail-open: un fallo
+    nunca se propaga (``run_tick`` captura y loguea). 0 cuota.
+    """
+    import asyncio, logging, os
+    logger = logging.getLogger("autotube.growth_experiment.loop")
+    try:
+        interval = int(os.getenv("GROWTH_EXPERIMENT_TICK_SEC", "1800") or 1800)
+    except (TypeError, ValueError):
+        interval = 1800
+    interval = max(60, interval)
+
+    await asyncio.sleep(120)  # Let API + other loops stabilize first
+
+    while True:
+        try:
+            from api.services.lifecycle_monitor import touch_task_heartbeat as _tth
+            _tth("growth_experiment_tick")
+            from api.services.growth_controller import run_tick
+            from database.db_extended import ExtendedDatabase
+            db = ExtendedDatabase()
+            summary = await asyncio.to_thread(run_tick, db)
+            if (
+                summary.get("phase_changed")
+                or summary.get("granted")
+                or summary.get("revoked")
+                or summary.get("changes")
+            ):
+                logger.info(
+                    "growth experiment tick: phase=%s changed=%s granted=%s revoked=%s changes=%s",
+                    summary.get("phase"),
+                    summary.get("phase_changed"),
+                    summary.get("granted"),
+                    summary.get("revoked"),
+                    summary.get("changes"),
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("growth experiment tick error: %s", exc, exc_info=True)
+
+        await asyncio.sleep(interval)
 
 
 async def _schedule_checker_loop():
@@ -4541,6 +4606,7 @@ app.include_router(view_gap_router.router, prefix="/api", tags=["View Gap"])
 app.include_router(quota_router.router, prefix="", tags=["Quota"])
 app.include_router(redistribution_router.router, prefix="", tags=["Redistribution"])
 app.include_router(pacing_router.router, tags=["Pacing"])
+app.include_router(growth_experiment_router.router, tags=["Growth Experiment"])
 
 # WebSocket
 @app.websocket("/ws/progress/{job_id}")
