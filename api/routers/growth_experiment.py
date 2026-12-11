@@ -1,0 +1,84 @@
+"""Router del experimento ``growth-identidad-clusters-2026-12``.
+
+Expone el controlador autónomo (``api.services.growth_controller``):
+
+  - ``GET  /api/growth-experiment/status``  → estado (solo lectura)
+  - ``POST /api/growth-experiment/tick``    → ejecuta un ciclo (``dry_run``)
+  - ``POST /api/growth-experiment/ypp``     → horas YPP por canal
+  - ``POST /api/growth-experiment/phase``   → override manual de fase
+
+Todos devuelven 200 con el estado resultante; 400 si el slug no participa.
+Ninguna ruta propaga excepciones al cliente (``run_tick`` es fail-open).
+"""
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from api.deps import get_db
+from api.services import growth_controller
+
+logger = logging.getLogger("autotube.growth_experiment.api")
+
+router = APIRouter(prefix="/api/growth-experiment", tags=["Growth Experiment"])
+
+
+class TickBody(BaseModel):
+    dry_run: bool = False
+
+
+class YppBody(BaseModel):
+    slug: str
+    hours: float | None = None
+    source: str | None = None
+    note: str | None = None
+
+
+class PhaseBody(BaseModel):
+    phase: str | None = None
+
+
+@router.get("/status")
+def get_status():
+    db = get_db()
+    return growth_controller.status(db)
+
+
+@router.post("/tick")
+def post_tick(body: TickBody | None = None):
+    db = get_db()
+    dry_run = bool(body.dry_run) if body else False
+    growth_controller.run_tick(db, dry_run=dry_run)
+    return growth_controller.status(db)
+
+
+@router.post("/ypp")
+def post_ypp(body: YppBody):
+    db = get_db()
+    try:
+        growth_controller.set_ypp_hours(
+            db, body.slug, body.hours, source=body.source, note=body.note
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return growth_controller.status(db)
+
+
+@router.post("/phase")
+def post_phase(body: PhaseBody):
+    db = get_db()
+    state = growth_controller.load_state(db)
+    phase = body.phase
+    if phase is None or (isinstance(phase, str) and phase.strip().lower() in {"", "auto"}):
+        state["phase_override"] = None
+    elif phase in growth_controller.PHASES:
+        state["phase_override"] = phase
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Fase inválida: {phase!r}. Válidas: {list(growth_controller.PHASES)} o null.",
+        )
+    growth_controller.save_state(db, state)
+    return growth_controller.status(db)
