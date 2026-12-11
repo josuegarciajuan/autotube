@@ -3,6 +3,17 @@
 Cada experimento se registra **antes** de empezar. Sin ficha previa no se
 considera experimento: es un cambio sin medición.
 
+## Experimentos en curso y en diseño
+
+| Experimento | Ámbito | Estado | Documentación |
+|---|---|---|---|
+| Crecimiento por identidad temática y clusters (nov–dic 2026) | `canal2`, `canal3`, `canal4`, `canal5` (lista cerrada) | diseñado, no iniciado | [docs/growth-experiment-2026-12/](../growth-experiment-2026-12/README.md) |
+| E1–E5 (CTR, rescate de largos, duración, puente shorts→largo) | por canal y conjunto | pendiente (absorbidos por el experimento de crecimiento) | [E1-E5.md](E1-E5.md) |
+
+> El experimento de crecimiento usa la lista cerrada `canal2`…`canal5`. Sus
+> conclusiones no se aplican a canales creados después: esos requieren su propia
+> ficha y su propia estrategia de lanzamiento.
+
 ## Plantilla
 
 | Campo | Contenido |
