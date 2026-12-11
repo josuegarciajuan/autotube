@@ -64,6 +64,10 @@ TASK_TIMEOUTS = {
     # el timeout cubre una pasada con clasificación + refresco de frescura.
     # Se añade AL FINAL para no desplazar los entity_id existentes.
     "upload_dispatch": 900,
+    # Higiene de memoria (dic 2026): malloc_trim periódico para devolver al SO
+    # las páginas liberadas de las arenas glibc. Duerme 600s; el timeout cubre
+    # un gc.collect() ocasionalmente lento.
+    "memory_hygiene": 1800,
 }
 
 _TASK_HEARTBEATS_MONOTONIC: dict[str, float] = {}

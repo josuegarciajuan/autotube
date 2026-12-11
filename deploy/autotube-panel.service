@@ -14,6 +14,13 @@ User=root
 WorkingDirectory=/root/autotube
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Fragmentación de heap (dic 2026): glibc crea una arena de hasta 64 MiB por
+# hilo y NO las devuelve al SO. Con 20+ hilos el RSS del proceso uvicorn
+# escalaba hasta 3,7 GiB (y 5,3 GiB de swap) aunque no hubiera trabajo en curso,
+# disparando los gates de RAM del propio Autotube. Máximo 2 arenas + el loop
+# de higiene (api/main.py::_memory_hygiene_loop) devuelven la memoria libre.
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 # C5: evitar cuelgues de node en estado D (io_uring). Ver specs/io_uring-cuelgues.md.
 # Debe coincidir con el unit instalado en /etc/systemd/system/autotube-panel.service.
 Environment=UV_USE_IO_URING=0
@@ -62,6 +69,11 @@ WatchdogSec=180
 # Hardening
 NoNewPrivileges=no
 PrivateTmp=no
+
+# Techo de swap (dic 2026): con MemoryHigh=4G el kernel podía expulsar hasta
+# 5,3 GiB de anon al swap del host antes de reaccionar. 2 GiB de swap es margen
+# suficiente para picos puntuales sin secuestrar la swap de toda la máquina.
+MemorySwapMax=2G
 
 [Install]
 WantedBy=multi-user.target
