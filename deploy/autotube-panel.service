@@ -35,9 +35,14 @@ Environment=AUTOTUBE_DIST_IMAGES=1
 # Environment=AUTOTUBE_DIST_RENDER_V2=1
 # Environment=AUTOTUBE_DIST_CONCAT=1
 
-# Ensure DB is migrated, then start
-# Use /bin/sh -c to safely handle semicolons in Python -c code
-ExecStartPre=-/bin/sh -c '/usr/bin/python3 -c "from database.db import init_db; from database.db_extended import migrate_v2; init_db(); migrate_v2()"'
+# Ensure DB is migrated, then start.
+# NUNCA envolverlo en `/bin/sh -c`: con KillMode=process, un timeout de
+# TimeoutStartSec mataba el shell y dejaba vivo el Python de la migración
+# (huérfano reteniendo el lock de SQLite). Así cada reinicio añadía otro
+# huérfano hasta el bucle de "database is locked" del 14-dic-2026.
+# El script toma además un flock exclusivo, de modo que jamás corren dos
+# migraciones a la vez. El `-` mantiene el arranque tolerante a fallos.
+ExecStartPre=-/usr/bin/python3 /root/autotube/scripts/migrate_db_once.py
 ExecStart=/usr/bin/python3 -m uvicorn api.main:app --host 0.0.0.0 --port 8000 --log-level info
 
 # Auto-restart on crash, but stop if it flaps (prevents restart storms)
