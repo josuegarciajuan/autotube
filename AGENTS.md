@@ -366,6 +366,16 @@ independiente** (`api/services/shorts_worker.py`) lanzado por `_spawn_short_work
 - Schema v3 (stats): `database/schema_v3.sql`
 - Migraciones automáticas en `database/db_extended.py::migrate_v2()` (idempotentes, incluye v3)
 
+> **⚠️ Invariante de migración al arrancar (dic 2026).** El `ExecStartPre` del
+> panel llama a `scripts/migrate_db_once.py`, **nunca** a `/bin/sh -c 'python3 -c "..."'`.
+> Con `KillMode=process`, un timeout de `TimeoutStartSec` mataba solo el shell y dejaba
+> vivo el Python de la migración: el huérfano retenía el lock de SQLite, el siguiente
+> arranque fallaba con `database is locked` y cada reintento añadía otro huérfano
+> (bucle de 36 reinicios y panel caído el 14-dic-2026). El script toma un `flock`
+> exclusivo (`<db>.migrate.lock`) y espera acotada (`--wait`, def. 180 s), así que
+> nunca corren dos migraciones a la vez y systemd mata el proceso correcto.
+> Nunca volver a envolverlo en `sh -c`.
+
 ### ⚠️ Preservación de imágenes — NO borrar en limpiezas
 **El directorio `output/thumbnails/` contiene thumbnails, banners y avatares recuperados de YouTube.**
 - `output/thumbnails/{slug}/banner.jpg` — banner del canal (descargado de YouTube API)
