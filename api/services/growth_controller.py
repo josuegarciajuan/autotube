@@ -47,6 +47,16 @@ SHORTS_BONUS_WEEKDAYS = frozenset({0, 2, 5})  # lun, mié, sáb
 _REVOKE_DROP_PCT = int(dict(ge.BONUS_REVOKE_RULE).get("kpi_principal_max_drop_pct", 15))
 _REVOKE_WINDOWS = int(dict(ge.BONUS_REVOKE_RULE).get("consecutive_windows", 2))
 TICK_STALE_MIN_DEFAULT = 120
+YPP_STALE_DAYS_DEFAULT = 14
+
+
+def ypp_stale_days() -> float:
+    raw = os.getenv("STUDIO_STATS_STALE_DAYS")
+    try:
+        val = float(raw) if raw not in (None, "") else float(YPP_STALE_DAYS_DEFAULT)
+    except (TypeError, ValueError):
+        val = float(YPP_STALE_DAYS_DEFAULT)
+    return max(1.0, val)
 
 
 def _tick_stale_threshold_min() -> float:
@@ -161,7 +171,14 @@ def _ensure_state(state: dict) -> dict:
         ch.setdefault("granted_at", None)
         ch.setdefault("revoked_at", None)
         state["ypp"].setdefault(
-            slug, {"hours": None, "confirmed_at": None, "source": None}
+            slug,
+            {
+                "hours": None,
+                "confirmed_at": None,
+                "source": None,
+                "available": None,
+                "reason": None,
+            },
         )
     # Elimina cualquier canal ajeno que se hubiera colado en el estado.
     for slug in list(state["channels"]):
@@ -1120,8 +1137,14 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 # YPP manual
 # ---------------------------------------------------------------------------
-def set_ypp_hours(db, slug, hours, source=None, note=None) -> dict:
-    """Registra horas YPP confirmadas de un canal participante (lanza si ajeno)."""
+def set_ypp_hours(db, slug, hours, source=None, note=None,
+                  available=True, reason=None, subscribers=None) -> dict:
+    """Registra horas YPP confirmadas de un canal participante (lanza si ajeno).
+
+    ``available``/``reason`` permiten distinguir una lectura válida de una
+    tentativa fallida sin romper el contrato previo (``hours``, ``confirmed_at``,
+    ``source``, ``note``). ``subscribers`` es opcional (dato de Studio).
+    """
     slug = ge.assert_participant(slug)  # ValueError si no participa
     state = load_state(db)
     at = _stamp()
@@ -1130,11 +1153,37 @@ def set_ypp_hours(db, slug, hours, source=None, note=None) -> dict:
         "confirmed_at": at,
         "source": source,
         "note": note,
+        "available": bool(available),
+        "reason": reason,
     }
+    if subscribers is not None:
+        try:
+            entry["subscribers"] = int(subscribers)
+        except (TypeError, ValueError):
+            pass
     state["ypp"][slug] = entry
     _add_intervention(state, f"YPP {slug}: {entry['hours']} h (fuente={source}).", at)
     save_state(db, state)
     return entry
+
+
+def _ypp_status_entry(entry, now: datetime) -> dict:
+    """Entrada ypp del estado con frescura (``stale``) y disponibilidad."""
+    e = dict(entry or {})
+    e.setdefault("hours", None)
+    e.setdefault("confirmed_at", None)
+    e.setdefault("source", None)
+    e.setdefault("note", None)
+    e["checked_at"] = e.get("confirmed_at")
+    if "available" not in e:
+        e["available"] = e.get("hours") is not None
+    dt = _parse_dt(e.get("confirmed_at"))
+    e["stale"] = bool(
+        e.get("hours") is not None
+        and dt is not None
+        and (now - dt).total_seconds() > ypp_stale_days() * 86400.0
+    )
+    return e
 
 
 # ---------------------------------------------------------------------------
@@ -1191,7 +1240,10 @@ def status(db) -> dict:
         "tick_stale_threshold_min": tick_info["tick_stale_threshold_min"],
         "baseline": state.get("baseline"),
         "channels": channels,
-        "ypp": {slug: state["ypp"].get(slug) for slug in ge.participants()},
+        "ypp": {
+            slug: _ypp_status_entry(state["ypp"].get(slug), now)
+            for slug in ge.participants()
+        },
         "phase_summary": state.get("phase_summary"),
         "interventions_s2_s3": ge.s2_s3_interventions(),
         "interventions_recent": list(reversed(interventions))[:10],
