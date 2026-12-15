@@ -1552,6 +1552,9 @@ def migrate_v2(db_path: str = None):
     # ── v74: thumbnail QC — legibilidad/packaging por vídeo (nov 2026) ──
     _migrate_v74(conn, logger)
 
+    # ── v77: nicho semántico + cohorte legacy/experiment (dic 2026) ──
+    _migrate_v77(conn, logger)
+
     conn.commit()
     conn.close()
     
@@ -13690,6 +13693,116 @@ def _migrate_v73(conn, logger):
         logger.debug("Migration v73: videos not present yet (%s)", exc)
     conn.commit()
     logger.info("Migration v73: soft-niche metadata ready")
+
+
+def _migrate_v77(conn, logger):
+    """Idempotent v77: semantic niche metadata + experiment cohort.
+
+    * Adds ``niche_pilar`` + ``experiment_cohort`` to ``videos`` and
+      ``niche_decision`` / ``niche_fit_score`` / ``niche_stretch`` /
+      ``niche_pilar`` / ``experiment_cohort`` to ``shorts``.
+    * Creates the persistent semantic-classifier cache table
+      ``niche_semantic_cache``.
+    * One-shot sealed backfill: every pre-existing entity of canal2-5 is
+      marked ``experiment_cohort='legacy'`` (already generated content is kept
+      and uploads normally; only NEW content that passes the semantic guard is
+      tagged ``experiment``). Non-participants stay ``''``.
+    """
+    video_cols = (
+        ("niche_pilar", "TEXT DEFAULT ''"),
+        ("experiment_cohort", "TEXT DEFAULT ''"),
+    )
+    short_cols = (
+        ("niche_decision", "TEXT DEFAULT ''"),
+        ("niche_fit_score", "REAL"),
+        ("niche_stretch", "INTEGER DEFAULT 0"),
+        ("niche_pilar", "TEXT DEFAULT ''"),
+        ("experiment_cohort", "TEXT DEFAULT ''"),
+    )
+    for table, cols in (("videos", video_cols), ("shorts", short_cols)):
+        try:
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+            if not existing:
+                continue
+            for name, typ in cols:
+                if name in existing:
+                    continue
+                try:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+                    logger.info("Migration v77: %s.%s added", table, name)
+                except sqlite3.OperationalError as exc:
+                    logger.debug("Migration v77 %s.%s: %s", table, name, exc)
+        except sqlite3.OperationalError as exc:
+            logger.debug("Migration v77: %s not present yet (%s)", table, exc)
+
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS niche_semantic_cache (
+                   channel_slug TEXT NOT NULL,
+                   text_hash TEXT NOT NULL,
+                   normalized_text TEXT NOT NULL DEFAULT '',
+                   decision TEXT NOT NULL,
+                   fit REAL NOT NULL DEFAULT 0,
+                   pilar TEXT DEFAULT '',
+                   reason TEXT DEFAULT '',
+                   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (channel_slug, text_hash)
+               )"""
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Migration v77: cache table failed: %s", exc)
+
+    try:
+        done = conn.execute(
+            "SELECT value FROM system_state WHERE key='experiment_cohort_backfill_v1'"
+        ).fetchone()
+        if not (done and str(done[0]) == "1"):
+            from config.growth_experiment import participants as _ge_participants
+
+            slugs = list(_ge_participants())
+            placeholders = ",".join("?" * len(slugs))
+            rows = conn.execute(
+                f"SELECT id FROM channels WHERE slug IN ({placeholders})", slugs
+            ).fetchall()
+            ids = [r[0] for r in rows]
+            if ids:
+                ids_ph = ",".join("?" * len(ids))
+                v_cur = conn.execute(
+                    f"UPDATE videos SET experiment_cohort='legacy' "
+                    f"WHERE channel_id IN ({ids_ph}) "
+                    f"AND COALESCE(experiment_cohort, '') = ''",
+                    ids,
+                )
+                s_cur = conn.execute(
+                    f"UPDATE shorts SET experiment_cohort='legacy' "
+                    f"WHERE channel_id IN ({ids_ph}) "
+                    f"AND COALESCE(experiment_cohort, '') = ''",
+                    ids,
+                )
+                logger.info(
+                    "Migration v77: cohort backfill legacy (videos=%d, shorts=%d)",
+                    v_cur.rowcount or 0, s_cur.rowcount or 0,
+                )
+                # Non-participants must remain '' even if a stray value existed.
+                other_ph = ",".join("?" * len(slugs))
+                conn.execute(
+                    f"UPDATE videos SET experiment_cohort='' "
+                    f"WHERE channel_id NOT IN (SELECT id FROM channels WHERE slug IN ({other_ph})) "
+                    f"AND experiment_cohort='legacy'",
+                    slugs,
+                )
+            conn.execute(
+                "INSERT INTO system_state (key, value) "
+                "VALUES ('experiment_cohort_backfill_v1', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value='1'"
+            )
+            conn.commit()
+    except sqlite3.OperationalError as exc:
+        logger.debug("Migration v77: cohort backfill skipped (%s)", exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Migration v77 cohort backfill: %s", exc)
+    conn.commit()
+    logger.info("Migration v77: semantic niche metadata + experiment cohort ready")
 
 
 def _migrate_v72(conn, logger):

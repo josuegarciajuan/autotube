@@ -128,11 +128,65 @@ def collect_candidates(cfg, extra_queries=None) -> list[dict]:
     return candidates[:max_q]
 
 
+def _resolve_slug(db, channel_id, cfg) -> str:
+    slug = str(getattr(cfg, "CANAL_NAME", "") or "").strip().lower()
+    if slug:
+        return slug
+    try:
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT slug FROM channels WHERE id = ?", (channel_id,)
+            ).fetchone()
+        if row:
+            try:
+                return str(row["slug"] or "").strip().lower()
+            except Exception:
+                return str(row[0] or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def filter_candidates_by_niche(db, channel_id, cfg, candidates: list[dict]) -> list[dict]:
+    """Semantic niche filter for experiment participants (fail-closed).
+
+    Non-participants (and when the guard kill-switch is off) are untouched.
+    """
+    candidates = list(candidates or [])
+    if not candidates:
+        return candidates
+    try:
+        from config.growth_experiment import is_participant
+        from pipeline import niche_semantic
+    except Exception:  # noqa: BLE001
+        return candidates
+    slug = _resolve_slug(db, channel_id, cfg)
+    if not is_participant(slug) or not niche_semantic.guard_enabled():
+        return candidates
+    kept = []
+    rejected = 0
+    for c in candidates:
+        q = c.get("query") if isinstance(c, dict) else str(c)
+        ev = niche_semantic.evaluate_topic(db, slug, str(q or ""))
+        if niche_semantic.is_rejected(ev):
+            rejected += 1
+            continue
+        kept.append(c)
+    if rejected:
+        logger.info(
+            "topic_seeding: %d candidato(s) descartados por nicho semántico (%s)",
+            rejected, slug,
+        )
+    return kept
+
+
 def seed_channel(db, channel_id, cfg, extra_queries=None,
                  persist: bool = True) -> list[dict]:
     """Recolecta y persiste candidatos de demanda para un canal.
 
     Devuelve la lista de candidatos (o ``[]`` en fail-open / kill-switch).
+    Para canales participantes (canal2-5) los candidatos off-niche se descartan
+    con la guardia semántica (fail-closed).
     """
     if not channel_id:
         return []
@@ -143,6 +197,10 @@ def seed_channel(db, channel_id, cfg, extra_queries=None,
     except Exception as exc:  # noqa: BLE001
         logger.warning("topic_seeding: collect failed (ch=%s): %s", channel_id, exc)
         return []
+    try:
+        candidates = filter_candidates_by_niche(db, channel_id, cfg, candidates)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("topic_seeding: niche filter error (ch=%s): %s", channel_id, exc)
     if candidates and persist:
         try:
             db.save_topic_demand_candidates(channel_id, candidates)

@@ -81,7 +81,13 @@ def _token_matches(anchor: str, token: str) -> bool:
     """Prefix/fuzzy match so cerebro≈cerebral, sincron≈sincronía."""
     if not anchor or not token:
         return False
-    if anchor == token or token.startswith(anchor) or anchor.startswith(token):
+    if anchor == token or token.startswith(anchor):
+        return True
+    # A short candidate token ("ano") must not match a longer anchor
+    # ("anomal") by `anchor.startswith(token)`: that produced false on-niche
+    # hits (e.g. "año" → "anomalía"). Require the candidate token to be a
+    # meaningful stem (>=5 chars) for this direction.
+    if len(token) >= 5 and anchor.startswith(token):
         return True
     # Conservative common-prefix match for inflections (>=5 chars).
     if len(anchor) >= 5 and len(token) >= 5:

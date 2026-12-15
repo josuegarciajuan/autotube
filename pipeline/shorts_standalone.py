@@ -159,6 +159,7 @@ def run_standalone_short(
     job_id: int = None,
     target_upload_at: str = None,
     generate_only: bool = False,
+    niche_meta: Optional[dict] = None,
 ) -> Optional[int]:
     """Run a complete standalone short pipeline for a given topic.
 
@@ -381,6 +382,23 @@ def run_standalone_short(
                      render_meta["duration_sec"], str(_final)),
                 )
                 _short_id_so = cur.lastrowid
+                if niche_meta:
+                    try:
+                        _conn_so.execute(
+                            "UPDATE shorts SET niche_decision=?, niche_fit_score=?, "
+                            "niche_stretch=?, niche_pilar=?, experiment_cohort=? "
+                            "WHERE id=?",
+                            (
+                                str(niche_meta.get("decision") or "")[:32],
+                                float(niche_meta.get("fit") or 0.0),
+                                int(niche_meta.get("stretch") or 0),
+                                str(niche_meta.get("pilar") or "")[:120],
+                                str(niche_meta.get("cohort") or "")[:16],
+                                _short_id_so,
+                            ),
+                        )
+                    except Exception as _nm_exc:  # noqa: BLE001
+                        logger.debug("[standalone] niche metadata persist failed: %s", _nm_exc)
                 _conn_so.commit()
 
             # ── Anti-repetición (v58): marcar tema consumido ──
