@@ -71,12 +71,24 @@ sin bonus o con el experimento desactivado, se restaura exactamente `override_ba
 Cohortes de 7 días (vídeos publicados hace 8–14 días):
 
 - **Largos:** mediana de impresiones ≥ +15 % sobre baseline; horas por largo no empeoran;
-  CTR y retención no caen más del 10 %.
+  CTR y retención no caen más del 10 %. **Suelo absoluto** además del +15 %:
+  `LONGFORM_BONUS_GATES["impressions_median_7d_min_abs"]=50` y
+  `views_median_7d_min_delta_abs=2` (evita que una mediana de 9 impresiones como la de
+  canal2 dispare el gate; no bloquea canal3/5).
 - **Shorts:** mediana de vistas ≥ +15 %; suscriptores por 1.000 vistas no empeoran;
-  duración media vista estable o creciente.
+  duración media vista estable o creciente. **Suelo absoluto:**
+  `SHORTS_BONUS_GATES["impressions_median_7d_min_abs"]=15` y
+  `views_median_7d_min_delta_abs=15`.
 - **Muestra mínima:** menos de 3 piezas → `sin_muestra` y **no se concede** (fail-closed).
+- **Cohorte:** los gates y los informes solo cuentan `experiment_cohort='experiment'`;
+  lo ya generado queda como `legacy` (se sube, no puntúa en gates).
+- **Drenaje activo:** si `system_state["short_drain_mode"]=="true"` NO se concede bonus
+  de shorts (el gate queda con `reason="short_drain_mode_activo"`).
 - **Retirada:** caída ≥15 % del KPI principal en **dos ventanas consecutivas**; solo se
   retira el bonus, la cadencia base continúa.
+- **Frescura del tick:** `status()` expone `last_tick`, `tick_age_min` y `tick_stale`
+  (umbral `GROWTH_EXPERIMENT_TICK_STALE_MIN`, default 120 min). Si un tick detecta
+  atraso, emite la alerta `growth_experiment_tick_stale`.
 
 ## 6. Kill-switches
 
@@ -93,7 +105,7 @@ requiere `daemon-reload` + reinicio del servicio.
 ## 7. Operación diaria
 
 ```bash
-# Estado (solo lectura)
+# Estado (solo lectura; consulta la API de producción si el env no está en el shell)
 python3 scripts/growth_experiment_control.py --status
 
 # Simulación sin escribir

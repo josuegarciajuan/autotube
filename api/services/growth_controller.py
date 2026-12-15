@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
@@ -45,6 +46,45 @@ SHORTS_BONUS_WEEKDAYS = frozenset({0, 2, 5})  # lun, mié, sáb
 
 _REVOKE_DROP_PCT = int(dict(ge.BONUS_REVOKE_RULE).get("kpi_principal_max_drop_pct", 15))
 _REVOKE_WINDOWS = int(dict(ge.BONUS_REVOKE_RULE).get("consecutive_windows", 2))
+TICK_STALE_MIN_DEFAULT = 120
+
+
+def _tick_stale_threshold_min() -> float:
+    raw = os.getenv("GROWTH_EXPERIMENT_TICK_STALE_MIN")
+    try:
+        val = float(raw) if raw is not None and str(raw).strip() != "" else float(TICK_STALE_MIN_DEFAULT)
+    except (TypeError, ValueError):
+        val = float(TICK_STALE_MIN_DEFAULT)
+    return max(1.0, val)
+
+
+def _tick_age_info(last_tick, now) -> dict:
+    """Edad del último tick en minutos + flag de frescura (stale > umbral)."""
+    threshold = _tick_stale_threshold_min()
+    dt = _parse_dt(last_tick)
+    if dt is None:
+        return {
+            "last_tick": last_tick,
+            "tick_age_min": None,
+            "tick_stale": False,
+            "tick_stale_threshold_min": threshold,
+        }
+    age_min = max(0.0, (_now(now) - dt).total_seconds() / 60.0)
+    return {
+        "last_tick": last_tick,
+        "tick_age_min": round(age_min, 1),
+        "tick_stale": bool(age_min > threshold),
+        "tick_stale_threshold_min": threshold,
+    }
+
+
+def _short_drain_active(db) -> bool:
+    """True si ``system_state['short_drain_mode'] == 'true'`` (bloquea bonus shorts)."""
+    try:
+        raw = db.get_system_state("short_drain_mode")
+    except Exception:  # noqa: BLE001
+        return False
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 # ---------------------------------------------------------------------------
@@ -526,18 +566,41 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
                 "ctr_drop_pct": ctr_drop,
                 "retention_drop_pct": ret_drop,
             }
-            ok = d_impr is not None and d_impr >= float(
+            pct_ok = d_impr is not None and d_impr >= float(
                 long_gates.get("impressions_median_7d_min_delta_pct", 15)
             )
+            # Suelo absoluto (además del +15 % relativo): evita gates falsos
+            # con medianas minúsculas (p.ej. 9 impresiones en canal2).
+            abs_ok = True
+            abs_impr_min = float(long_gates.get("impressions_median_7d_min_abs", 0) or 0)
+            abs_views_min = float(long_gates.get("views_median_7d_min_delta_abs", 0) or 0)
+            impr_abs = round(
+                float(lm["impressions_median"]) - float(baseline["long_impr_median"]), 1
+            )
+            gate_long["delta"]["impressions_abs"] = impr_abs
+            if abs_impr_min > 0 and impr_abs < abs_impr_min:
+                abs_ok = False
+            base_views = float(baseline.get("long_views_median") or 0)
+            if base_views > 0:
+                views_abs = round(float(lm["views_median"]) - base_views, 1)
+                gate_long["delta"]["views_abs"] = views_abs
+                if abs_views_min > 0 and views_abs < abs_views_min:
+                    abs_ok = False
+            ok = pct_ok and abs_ok
             if base_ctr > 0 and ctr_drop is not None:
                 ok = ok and ctr_drop <= float(long_gates.get("ctr_pct_max_drop", 10))
-            if float(baseline.get("long_views_median") or 0) > 0:
+            if base_views > 0:
                 ok = ok and d_views is not None and d_views >= float(
                     long_gates.get("views_median_7d_min_delta_pct", 15)
                 )
             if base_ret > 0 and ret_drop is not None:
                 ok = ok and ret_drop <= float(long_gates.get("retention_pct_max_drop", 10))
             gate_long["passed"] = bool(ok)
+            if not ok:
+                gate_long["reason"] = (
+                    "delta_abs_insuficiente" if (pct_ok and not abs_ok)
+                    else "gate_no_cumplido"
+                )
         result["long"] = gate_long
     except Exception:  # noqa: BLE001
         logger.exception("Fallo evaluando gate long de %s", slug)
@@ -563,10 +626,25 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
                 "impressions_pct": d_impr,
                 "subs_per_1k_pct": subs_delta,
             }
-            ok = d_views is not None and d_views >= float(
+            pct_ok = d_views is not None and d_views >= float(
                 short_gates.get("views_median_7d_min_delta_pct", 15)
             )
-            if float(baseline.get("short_impr_median") or 0) > 0:
+            abs_ok = True
+            abs_impr_min = float(short_gates.get("impressions_median_7d_min_abs", 0) or 0)
+            abs_views_min = float(short_gates.get("views_median_7d_min_delta_abs", 0) or 0)
+            base_short_views = float(baseline["short_views_median"])
+            views_abs = round(float(sm["views_median"]) - base_short_views, 1)
+            gate_short["delta"]["views_abs"] = views_abs
+            if abs_views_min > 0 and views_abs < abs_views_min:
+                abs_ok = False
+            base_short_impr = float(baseline.get("short_impr_median") or 0)
+            if base_short_impr > 0:
+                impr_abs = round(float(sm["impressions_median"]) - base_short_impr, 1)
+                gate_short["delta"]["impressions_abs"] = impr_abs
+                if abs_impr_min > 0 and impr_abs < abs_impr_min:
+                    abs_ok = False
+            ok = pct_ok and abs_ok
+            if base_short_impr > 0:
                 ok = ok and d_impr is not None and d_impr >= float(
                     short_gates.get("impressions_median_7d_min_delta_pct", 15)
                 )
@@ -575,6 +653,11 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
                 # "no empeora"
                 ok = ok and float(sm["subs_per_1k"]) >= base_subs
             gate_short["passed"] = bool(ok)
+            if not ok:
+                gate_short["reason"] = (
+                    "delta_abs_insuficiente" if (pct_ok and not abs_ok)
+                    else "gate_no_cumplido"
+                )
         result["short"] = gate_short
     except Exception:  # noqa: BLE001
         logger.exception("Fallo evaluando gate short de %s", slug)
@@ -851,6 +934,45 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
         summary["skipped"] = "no_start"
         return summary
 
+    # ── Frescura del tick (alerta si el loop estuvo >umbral sin correr) ──
+    _prev_tick = state.get("last_tick")
+    _age_info = _tick_age_info(_prev_tick, now_dt)
+    summary["tick_age_min"] = _age_info["tick_age_min"]
+    summary["tick_stale"] = _age_info["tick_stale"]
+    if _age_info["tick_stale"] and not dry_run:
+        logger.warning(
+            "growth experiment tick atrasado: último tick hace %.1f min (umbral %.1f min)",
+            _age_info["tick_age_min"], _age_info["tick_stale_threshold_min"],
+        )
+        try:
+            from api.services.lifecycle_monitor import emit_alert
+            emit_alert(
+                db=db, entity_type="system", entity_id=0,
+                channel_id=None,
+                alert_type="growth_experiment_tick_stale",
+                severity="warning",
+                title="Experimento growth: tick atrasado",
+                message=(
+                    f"El controlador del experimento lleva "
+                    f"{_age_info['tick_age_min']:.0f} min sin ejecutar tick "
+                    f"(último: {_prev_tick}; umbral "
+                    f"{_age_info['tick_stale_threshold_min']:.0f} min)."
+                ),
+                metadata={
+                    "last_tick": _prev_tick,
+                    "age_min": _age_info["tick_age_min"],
+                    "threshold_min": _age_info["tick_stale_threshold_min"],
+                },
+            )
+            _add_intervention(
+                state,
+                f"Tick atrasado detectado: {_age_info['tick_age_min']:.0f} min "
+                f"desde {_prev_tick}.",
+                at,
+            )
+        except Exception as _alert_exc:  # noqa: BLE001
+            logger.debug("No se pudo emitir alerta de tick atrasado: %s", _alert_exc)
+
     # ── Baseline ────────────────────────────────────────────────────────
     _baselines(db, state)
     summary["baseline"] = state.get("baseline")
@@ -877,8 +999,16 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
     # ── Gates (solo fases de bonus) ─────────────────────────────────────
     if phase in BONUS_PHASES:
         cmap = _channel_map(db)
+        _short_drain = _short_drain_active(db)
         for slug in ge.participants():
             gate = evaluate_gates(db, state, slug, now_dt)
+            if _short_drain and gate["short"].get("passed"):
+                # Salvaguarda S4: no se concede bonus de shorts mientras el
+                # modo drenaje esté activo; se conserva el motivo en el gate.
+                gate["short"]["raw_passed"] = True
+                gate["short"]["drain_blocked"] = True
+                gate["short"]["passed"] = False
+                gate["short"]["reason"] = "short_drain_mode_activo"
             ch = state["channels"][slug]
             ch["gate"] = {"long": gate.get("long"), "short": gate.get("short")}
             ch["last_eval"] = at
@@ -984,6 +1114,7 @@ def status(db) -> dict:
             "cohorts": _cohort_counts(db, cid) if cid is not None else None,
         }
     interventions = list(state.get("interventions", []))
+    tick_info = _tick_age_info(state.get("last_tick"), now)
     return {
         "experiment_id": ge.EXPERIMENT_ID,
         "enabled": enabled,
@@ -994,6 +1125,10 @@ def status(db) -> dict:
         "days_elapsed": days,
         "days_remaining": (max(0, EXPERIMENT_DAYS - days) if days is not None else None),
         "completed": bool(state.get("completed")),
+        "last_tick": tick_info["last_tick"],
+        "tick_age_min": tick_info["tick_age_min"],
+        "tick_stale": tick_info["tick_stale"],
+        "tick_stale_threshold_min": tick_info["tick_stale_threshold_min"],
         "baseline": state.get("baseline"),
         "channels": channels,
         "ypp": {slug: state["ypp"].get(slug) for slug in ge.participants()},

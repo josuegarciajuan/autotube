@@ -65,6 +65,11 @@ LONGFORM_BONUS_GATES = MappingProxyType(
     {
         "impressions_median_7d_min_delta_pct": 15,
         "views_median_7d_min_delta_pct": 15,
+        # Suelo absoluto además del +15 % relativo (evita que una mediana de
+        # 9 impresiones como la de canal2 dispare el gate). Prudente: no bloquea
+        # el caso normal de canal3 (≈1332 impr / 45 vistas) ni canal5 (≈578 / 11).
+        "impressions_median_7d_min_abs": 50,
+        "views_median_7d_min_delta_abs": 2,
         "watch_hours_per_longform": "no_empeora",
         "ctr_pct_max_drop": 10,
         "retention_pct_max_drop": 10,
@@ -77,6 +82,9 @@ SHORTS_BONUS_GATES = MappingProxyType(
         "avg_view_duration": "estable_o_creciente",
         "impressions_median_7d_min_delta_pct": 15,
         "views_median_7d_min_delta_pct": 15,
+        # Suelo absoluto (medianas de shorts pequeñas; no bloquea canal3/5).
+        "impressions_median_7d_min_abs": 15,
+        "views_median_7d_min_delta_abs": 15,
     }
 )
 

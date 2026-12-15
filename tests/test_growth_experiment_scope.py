@@ -120,7 +120,11 @@ def test_gate_values():
     assert long_gates["watch_hours_per_longform"] == "no_empeora"
     assert long_gates["ctr_pct_max_drop"] == 10
     assert long_gates["retention_pct_max_drop"] == 10
+    assert long_gates["impressions_median_7d_min_abs"] > 0
+    assert long_gates["views_median_7d_min_delta_abs"] > 0
     assert short_gates["subs_per_1000_views"] == "no_empeora"
     assert short_gates["avg_view_duration"] == "estable_o_creciente"
+    assert short_gates["impressions_median_7d_min_abs"] > 0
+    assert short_gates["views_median_7d_min_delta_abs"] > 0
     assert dict(ge.BONUS_REVOKE_RULE)["kpi_principal_max_drop_pct"] == 15
     assert dict(ge.BONUS_REVOKE_RULE)["consecutive_windows"] == 2

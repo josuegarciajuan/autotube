@@ -209,3 +209,45 @@ def test_purge_apply_cancels_only_off_niche_planned_and_is_idempotent(tmp_path, 
     assert second["cancelled_slots"] == []
     assert second["cancelled_shorts"] == []
     assert second["cancelled_short_slots"] == []
+
+
+def test_migration_v77_backfills_legacy_once_sealed():
+    import logging
+    from database.db_extended import _migrate_v77
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT);
+        CREATE TABLE channels (id INTEGER PRIMARY KEY, slug TEXT);
+        CREATE TABLE videos (
+            id INTEGER PRIMARY KEY, channel_id INTEGER,
+            niche_pilar TEXT DEFAULT '', experiment_cohort TEXT DEFAULT ''
+        );
+        CREATE TABLE shorts (
+            id INTEGER PRIMARY KEY, channel_id INTEGER,
+            niche_decision TEXT DEFAULT '', niche_fit_score REAL,
+            niche_stretch INTEGER DEFAULT 0, niche_pilar TEXT DEFAULT '',
+            experiment_cohort TEXT DEFAULT ''
+        );
+        INSERT INTO channels(id, slug) VALUES (1, 'canal2'), (2, 'canal6');
+        INSERT INTO videos(id, channel_id) VALUES (10, 1), (11, 2);
+        INSERT INTO shorts(id, channel_id) VALUES (20, 1), (21, 2);
+        """
+    )
+    log = logging.getLogger("test_v77")
+    _migrate_v77(conn, log)
+    assert conn.execute("SELECT experiment_cohort FROM videos WHERE id=10").fetchone()[0] == "legacy"
+    assert conn.execute("SELECT experiment_cohort FROM videos WHERE id=11").fetchone()[0] == ""
+    assert conn.execute("SELECT experiment_cohort FROM shorts WHERE id=20").fetchone()[0] == "legacy"
+    assert conn.execute("SELECT experiment_cohort FROM shorts WHERE id=21").fetchone()[0] == ""
+    row = conn.execute(
+        "SELECT value FROM system_state WHERE key='experiment_cohort_backfill_v1'"
+    ).fetchone()
+    assert row and str(row[0]) == "1"
+
+    # Pasada sellada: una fila nueva posterior no se re-marca en una 2ª ejecución.
+    conn.execute("INSERT INTO videos(id, channel_id) VALUES (12, 1)")
+    _migrate_v77(conn, log)
+    assert conn.execute("SELECT experiment_cohort FROM videos WHERE id=12").fetchone()[0] == ""
