@@ -38,12 +38,14 @@ def _schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE videos (
             id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER,
             yt_video_id TEXT, actual_published_at TEXT, published_at TEXT,
-            target_public_at TEXT, uploaded_at TEXT, created_at TEXT
+            target_public_at TEXT, uploaded_at TEXT, created_at TEXT,
+            experiment_cohort TEXT DEFAULT ''
         );
         CREATE TABLE shorts (
             id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER,
             youtube_id TEXT, actual_published_at TEXT, published_at TEXT,
-            publish_at TEXT, created_at TEXT, title TEXT, status TEXT DEFAULT 'published'
+            publish_at TEXT, created_at TEXT, title TEXT,
+            status TEXT DEFAULT 'published', experiment_cohort TEXT DEFAULT ''
         );
         CREATE TABLE short_stats (
             id INTEGER PRIMARY KEY AUTOINCREMENT, short_id INTEGER, yt_video_id TEXT,
@@ -202,20 +204,22 @@ def test_run_tick_s1_no_bonus_and_idempotent(tmp_path, enabled):
 # ---------------------------------------------------------------------------
 # S4_S6: gates sin muestra NO conceden; con muestra sí; cadencia por día
 # ---------------------------------------------------------------------------
-def _seed_good_cohort(conn, channel_id, now, prefix="C"):
+def _seed_good_cohort(conn, channel_id, now, prefix="C", cohort="experiment"):
     pub = (now - timedelta(days=10)).date().isoformat()
     for i in range(3):
         yt = f"{prefix}L{i}"
         conn.execute(
-            "INSERT INTO videos(channel_id, yt_video_id, published_at) VALUES (?,?,?)",
-            (channel_id, yt, pub),
+            "INSERT INTO videos(channel_id, yt_video_id, published_at, experiment_cohort) "
+            "VALUES (?,?,?,?)",
+            (channel_id, yt, pub, cohort),
         )
         _seed_reach(conn, channel_id, yt, pub, 2000, 5.0, 200, 0, 50)
     for i in range(3):
         yt = f"{prefix}S{i}"
         conn.execute(
-            "INSERT INTO shorts(channel_id, youtube_id, published_at, title) VALUES (?,?,?,?)",
-            (channel_id, yt, pub, f"cshort {i}"),
+            "INSERT INTO shorts(channel_id, youtube_id, published_at, title, experiment_cohort) "
+            "VALUES (?,?,?,?,?)",
+            (channel_id, yt, pub, f"cshort {i}", cohort),
         )
         _seed_reach(conn, channel_id, yt, pub, 10000, 0, 2000, 20, 0)
 
@@ -294,8 +298,9 @@ def test_revoke_restores_baseline(tmp_path, enabled):
     for i in range(3):
         yt = f"D{i}"
         conn.execute(
-            "INSERT INTO videos(channel_id, yt_video_id, published_at) VALUES (?,?,?)",
-            (1, yt, pub),
+            "INSERT INTO videos(channel_id, yt_video_id, published_at, experiment_cohort) "
+            "VALUES (?,?,?,?)",
+            (1, yt, pub, "experiment"),
         )
         _seed_reach(conn, 1, yt, pub, 500, 5.0, 100, 0, 50)
     conn.commit()
@@ -373,3 +378,55 @@ def test_status_is_read_only(tmp_path):
     after = conn.execute("SELECT COUNT(*) FROM system_state").fetchone()[0]
     conn.close()
     assert after == before
+
+
+# ---------------------------------------------------------------------------
+# Cohorte legacy excluida de gates (solo experiment_cohort='experiment')
+# ---------------------------------------------------------------------------
+def test_gates_ignore_legacy_cohort(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    now = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    state = gc.load_state(db)
+    state["baseline"]["canal2"] = {
+        "long_impr_median": 1000, "long_ctr_pct": 5.0, "long_views_median": 100,
+        "long_retention_pct": 50, "short_views_median": 1000, "short_subs_per_1k": 10,
+        "short_impr_median": 5000, "short_retention_pct": 0,
+        "longs_per_day": 2, "shorts_per_day": 3,
+    }
+    gc.save_state(db, state)
+    conn = sqlite3.connect(path)
+    # Solo legacy en la ventana de gates (aunque con métricas buenas) → sin_muestra.
+    _seed_good_cohort(conn, 1, now, prefix="OLD", cohort="legacy")
+    conn.commit()
+    conn.close()
+    gate = gc.evaluate_gates(db, gc.load_state(db), "canal2", now=now)
+    assert gate["long"]["passed"] is False
+    assert gate["long"]["reason"] == "sin_muestra"
+    assert gate["short"]["passed"] is False
+    assert gate["short"]["reason"] == "sin_muestra"
+
+
+def test_gates_count_only_experiment_not_legacy(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    now = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    state = gc.load_state(db)
+    state["baseline"]["canal2"] = {
+        "long_impr_median": 1000, "long_ctr_pct": 5.0, "long_views_median": 100,
+        "long_retention_pct": 50, "short_views_median": 1000, "short_subs_per_1k": 10,
+        "short_impr_median": 5000, "short_retention_pct": 0,
+        "longs_per_day": 2, "shorts_per_day": 3,
+    }
+    gc.save_state(db, state)
+    conn = sqlite3.connect(path)
+    _seed_good_cohort(conn, 1, now, prefix="EXP", cohort="experiment")
+    # Legacy con métricas malísimas no debe hundir la mediana experiment.
+    _seed_good_cohort(conn, 1, now, prefix="LEG", cohort="legacy")
+    conn.execute("UPDATE video_reach_daily SET impressions=1, views=1 WHERE yt_video_id LIKE 'LEG%'")
+    conn.execute("UPDATE video_reach_daily SET views=1 WHERE yt_video_id LIKE 'LEG%'")
+    conn.commit()
+    conn.close()
+    gate = gc.evaluate_gates(db, gc.load_state(db), "canal2", now=now)
+    assert gate["long"]["passed"] is True
+    assert gate["long"]["metrics"]["n"] == 3

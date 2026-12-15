@@ -291,34 +291,77 @@ def _aggregate_reach(db, channel_id: int, yt_ids: list[str]) -> list[dict]:
         return []
 
 
-def _long_ids_between(db, channel_id: int, start: str, end: str) -> list[str]:
-    sql = """SELECT yt_video_id FROM videos
+def _cohort_filter(cohort: str | None, alias: str = "") -> tuple[str, tuple]:
+    """Devuelve (cláusula SQL, params) para filtrar por ``experiment_cohort``.
+
+    ``cohort=None`` no filtra (baseline histórico / baseline congelado).
+    ``cohort="experiment"`` excluye legacy y filas vacías.
+    """
+    if cohort is None:
+        return "", ()
+    col = f"{alias}.experiment_cohort" if alias else "experiment_cohort"
+    return f" AND COALESCE({col}, '') = ?", (str(cohort),)
+
+
+def _long_ids_between(db, channel_id: int, start: str, end: str,
+                      cohort: str | None = None) -> list[str]:
+    clause, cparams = _cohort_filter(cohort)
+    sql = f"""SELECT yt_video_id FROM videos
              WHERE channel_id = ? AND yt_video_id IS NOT NULL
                AND date(coalesce(actual_published_at, published_at,
                                  target_public_at, uploaded_at))
-                   BETWEEN date(?) AND date(?)"""
+                   BETWEEN date(?) AND date(?){clause}"""
     try:
         with db._connect() as conn:
-            rows = conn.execute(sql, (channel_id, start, end)).fetchall()
+            rows = conn.execute(sql, (channel_id, start, end, *cparams)).fetchall()
         return [r["yt_video_id"] for r in rows]
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo leer cohorte long canal %s", channel_id)
         return []
 
 
-def _short_ids_between(db, channel_id: int, start: str, end: str) -> list[str]:
-    sql = """SELECT youtube_id FROM shorts
+def _short_ids_between(db, channel_id: int, start: str, end: str,
+                       cohort: str | None = None) -> list[str]:
+    clause, cparams = _cohort_filter(cohort)
+    sql = f"""SELECT youtube_id FROM shorts
              WHERE channel_id = ? AND youtube_id IS NOT NULL
                AND date(coalesce(actual_published_at, published_at,
                                  publish_at, created_at))
-                   BETWEEN date(?) AND date(?)"""
+                   BETWEEN date(?) AND date(?){clause}"""
     try:
         with db._connect() as conn:
-            rows = conn.execute(sql, (channel_id, start, end)).fetchall()
+            rows = conn.execute(sql, (channel_id, start, end, *cparams)).fetchall()
         return [r["youtube_id"] for r in rows]
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo leer cohorte short canal %s", channel_id)
         return []
+
+
+def _cohort_counts(db, channel_id: int) -> dict:
+    """Recuento por cohorte (separando ``experiment`` de ``legacy``)."""
+    out = {
+        "long": {"experiment": 0, "legacy": 0, "other": 0},
+        "short": {"experiment": 0, "legacy": 0, "other": 0},
+    }
+    try:
+        with db._connect() as conn:
+            for fmt, table in (("long", "videos"), ("short", "shorts")):
+                rows = conn.execute(
+                    f"""SELECT COALESCE(NULLIF(experiment_cohort, ''), '') AS c,
+                               COUNT(*) AS n
+                        FROM {table} WHERE channel_id = ?
+                        GROUP BY COALESCE(NULLIF(experiment_cohort, ''), '')""",
+                    (channel_id,),
+                ).fetchall()
+                for r in rows:
+                    key = str(r["c"] or "")
+                    if key in ("experiment", "legacy"):
+                        out[fmt][key] += int(r["n"] or 0)
+                    else:
+                        out[fmt]["other"] += int(r["n"] or 0)
+    except Exception:  # noqa: BLE001
+        logger.debug("No se pudieron contar cohortes del canal %s", channel_id)
+    return out
 
 
 def _metrics_from_rows(rows: list[dict]) -> dict:
@@ -456,7 +499,10 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
 
     try:
         lm = _metrics_from_rows(
-            _aggregate_reach(db, cid, _long_ids_between(db, cid, start, end))
+            _aggregate_reach(
+                db, cid,
+                _long_ids_between(db, cid, start, end, cohort="experiment"),
+            )
         )
         gate_long = {"passed": False, "reason": None, "metrics": lm, "delta": {}}
         if lm["n"] < 3:
@@ -498,7 +544,10 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
 
     try:
         sm = _metrics_from_rows(
-            _aggregate_reach(db, cid, _short_ids_between(db, cid, start, end))
+            _aggregate_reach(
+                db, cid,
+                _short_ids_between(db, cid, start, end, cohort="experiment"),
+            )
         )
         gate_short = {"passed": False, "reason": None, "metrics": sm, "delta": {}}
         if sm["n"] < 3:
@@ -575,9 +624,23 @@ def _maybe_revoke(state: dict, slug: str, gate: dict, now, at: str) -> bool:
 # ---------------------------------------------------------------------------
 # Acciones de fase (idempotentes)
 # ---------------------------------------------------------------------------
-def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10) -> int:
-    """INSERT mínimo equivalente a ``scripts/seed_longform_topics_from_shorts``."""
+def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10,
+                             slug: str | None = None) -> int:
+    """INSERT mínimo equivalente a ``scripts/seed_longform_topics_from_shorts``.
+
+    Para participantes (canal2-5) los títulos de shorts pasan por la guardia
+    semántica de nicho: un tema off-niche no entra en ``topic_demand_candidates``.
+    """
     inserted = 0
+    if slug is None:
+        try:
+            with db._connect() as conn:
+                row = conn.execute(
+                    "SELECT slug FROM channels WHERE id = ?", (channel_id,)
+                ).fetchone()
+            slug = str(row["slug"] or "") if row else ""
+        except Exception:  # noqa: BLE001
+            slug = ""
     with db._connect() as conn:
         rows = conn.execute(
             """SELECT s.title, COALESCE(MAX(ss.views), 0) AS views
@@ -590,8 +653,27 @@ def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10) -> int:
                LIMIT ?""",
             (channel_id, max(1, int(limit))),
         ).fetchall()
-        for row in rows:
-            query = " ".join(str(row["title"]).split())[:200]
+    for row in rows:
+        query = " ".join(str(row["title"]).split())[:200]
+        if slug:
+            try:
+                from config.growth_experiment import is_participant
+                from pipeline.niche_semantic import evaluate_topic, is_rejected
+                if is_participant(slug):
+                    ev = evaluate_topic(db, slug, query)
+                    if is_rejected(ev):
+                        logger.info(
+                            "seed_topics_from_shorts: descartado off-niche (%s): %s",
+                            slug, query[:70],
+                        )
+                        continue
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "seed_topics_from_shorts: semantic guard error (%s) — se omite '%s': %s",
+                    slug, query[:60], exc,
+                )
+                continue
+        with db._connect() as conn:
             exists = conn.execute(
                 """SELECT 1 FROM topic_demand_candidates
                    WHERE channel_id = ? AND lower(query) = lower(?)""",
@@ -606,8 +688,8 @@ def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10) -> int:
                    VALUES (?, ?, 'shorts_winner', ?, 'new')""",
                 (channel_id, query, score),
             )
+            conn.commit()
             inserted += 1
-        conn.commit()
     return inserted
 
 
@@ -622,7 +704,7 @@ def _phase_actions(db, state: dict, phase: str, now, at: str, dry_run: bool) -> 
                 done.append({"slug": "canal2", "action": "seed_topics_from_shorts", "applied": False})
             else:
                 try:
-                    n = _seed_topics_from_shorts(db, cid2, 10) if cid2 else 0
+                    n = _seed_topics_from_shorts(db, cid2, 10, slug="canal2") if cid2 else 0
                     done.append({"slug": "canal2", "action": "seed_topics_from_shorts", "inserted": n})
                     _add_intervention(
                         state, f"S2_S3 canal2: sembrados {n} temas desde shorts ganadores.", at
@@ -899,6 +981,7 @@ def status(db) -> dict:
             "granted_at": ch.get("granted_at"),
             "revoked_at": ch.get("revoked_at"),
             "last_eval": ch.get("last_eval"),
+            "cohorts": _cohort_counts(db, cid) if cid is not None else None,
         }
     interventions = list(state.get("interventions", []))
     return {
