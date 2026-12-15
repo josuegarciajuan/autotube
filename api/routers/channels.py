@@ -743,7 +743,16 @@ def get_channel_youtube_stats(channel_id: int):
     else:
         stats["estimatedHoursWatched"] = 0
 
-    return {"ok": True, "stats": stats}
+    # Lectura real de YouTube Studio (horas YPP + suscriptores), si existe.
+    # 0 cuota: es la copia persistida por 'Recolectar stats' / CLI manual.
+    studio = None
+    try:
+        from pipeline.yt_studio_stats import get_stored_studio_stats
+        studio = get_stored_studio_stats(db, ch.get("slug") or "")
+    except Exception:
+        studio = None
+
+    return {"ok": True, "stats": stats, "studio": studio}
 
 
 @router.get("/{channel_id}/view-gap")

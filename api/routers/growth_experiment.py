@@ -57,6 +57,23 @@ def get_dashboard(end: str | None = None):
         raise HTTPException(status_code=400, detail=f"Fecha inválida: {exc}")
 
 
+@router.get("/studio-stats")
+def get_studio_stats():
+    """Última lectura de YouTube Studio por canal participante (0 cuota).
+
+    Incluye ``source``, ``checked_at``, ``stale`` (>14 días), ``available`` y
+    ``reason``. No sobrescribe valores previos cuando la lectura falló.
+    """
+    from pipeline.yt_studio_stats import get_stored_studio_stats
+    db = get_db()
+    return {
+        "ok": True,
+        "channels": {
+            slug: get_stored_studio_stats(db, slug) for slug in ge.participants()
+        },
+    }
+
+
 @router.get("/interventions")
 def get_interventions():
     """Registro declarativo S2–S3 (I-06..I-12) con estado de implementación."""

@@ -4230,6 +4230,59 @@ def _emit_reach_api_alert(db, channel: dict, hint: str = ""):
         logger.warning("Could not emit reach API alert: %s", exc)
 
 
+def _collect_studio_stats_phase(db, channels, coord, run_id=None):
+    """Fase YouTube Studio (horas YPP reales + suscriptores) — fail-open, 0 cuota.
+
+    No consume cuota de Data/Analytics API: usa el perfil de navegador de la
+    cuenta Google del canal (Playwright) o delega al agente egress si el canal
+    es gestionado. Cualquier fallo (timeout, sin perfil, texto no reconocido)
+    se registra como ``available=false`` y NO aborta la recolección de stats.
+    """
+    import logging
+    logger = logging.getLogger("autotube.stats")
+    summary = {"channels": {}, "ok": 0, "failed": 0, "skipped": 0}
+    try:
+        from pipeline import yt_studio_stats as yss
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Studio stats phase skipped (import): %s", exc)
+        return {"error": f"import: {exc}"}
+
+    try:
+        timeout_s = yss.default_timeout_s()
+    except Exception:  # noqa: BLE001
+        timeout_s = 30.0
+
+    for ch in channels:
+        slug = ch.get("slug")
+        try:
+            if coord.run_deadline_exceeded():
+                summary["skipped"] += 1
+                summary["deadline_hit"] = True
+                break
+            coord.heartbeat(phase="studio", channel_slug=slug)
+            res = yss.collect_channel_studio_stats(
+                db, channel_id=ch.get("id"), slug=slug, channel=ch,
+                timeout_s=timeout_s,
+            )
+            summary["channels"][slug] = {
+                k: res.get(k)
+                for k in ("available", "hours", "subscribers", "checked_at",
+                          "reason", "source", "stale")
+            }
+            if res.get("available"):
+                summary["ok"] += 1
+            else:
+                summary["failed"] += 1
+        except Exception as exc:  # noqa: BLE001 — fail-open
+            summary["failed"] += 1
+            summary["channels"][slug] = {
+                "available": False, "source": "studio",
+                "reason": f"error: {str(exc)[:160]}",
+            }
+            logger.warning("Studio stats failed for %s: %s", slug, exc)
+    return summary
+
+
 def _collect_youtube_stats(deep: bool = False, force: bool = False, use_data_api: bool = True,
                            run_id: str = None, only_channel_id: int = None):
     """Collect YouTube stats for all active channels (o uno solo).
@@ -4512,6 +4565,15 @@ def _collect_youtube_stats(deep: bool = False, force: bool = False, use_data_api
                     "slug": slug, "ok": False, "status": "failed", "error": str(exc),
                 })
 
+        # ── Fase YouTube Studio (horas YPP + suscriptores, fail-open, 0 cuota) ──
+        studio_summary = None
+        try:
+            coord.heartbeat(phase="studio", channel_slug=None)
+            studio_summary = _collect_studio_stats_phase(db, channels, coord, run_id)
+        except Exception as exc:  # noqa: BLE001 — nunca bloquea la recolección
+            logger.warning("Studio stats phase failed (fail-open): %s", exc)
+            studio_summary = {"error": str(exc)[:200]}
+
         # ── v50: resultado global con semántica real ──
         # success = todos los canales con Analytics completo.
         # partial  = algunos canales requieren autorización / solo públicos.
@@ -4581,6 +4643,10 @@ def _collect_youtube_stats(deep: bool = False, force: bool = False, use_data_api
         except Exception:
             pass
 
+        try:
+            coord.heartbeat(phase="finalizing", studio=studio_summary)
+        except Exception:  # noqa: BLE001
+            pass
         coord.finish(
             status="error" if any_failed else "success",
             result=global_result,
