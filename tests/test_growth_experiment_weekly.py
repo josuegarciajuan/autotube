@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -283,6 +283,68 @@ def test_weekly_report_write_renders_template_and_no_disponible(tmp_path):
     assert "no disponible" in text  # canal3/4/5 sin datos
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     assert payload["scope"] == "canal2-5"
+    conn.close()
+
+
+def test_ypp_studio_projection_uses_only_studio_source(tmp_path):
+    """La proyección YPP solo acepta origen studio; sin Studio → 'sin dato'."""
+    conn = _conn(tmp_path)
+    _seed_channel_data(conn, cid=1)
+    conn.execute(
+        """INSERT INTO system_state(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (
+            "studio_stats_canal2",
+            json.dumps({
+                "hours": 500.0,
+                "subscribers": 1234,
+                "checked_at": "2026-01-05T10:00:00",
+                "source": "studio",
+                "available": True,
+            }),
+        ),
+    )
+    # canal3: solo hay una fuente 'analytics' en el estado del controlador → NO cuenta.
+    conn.execute(
+        """INSERT INTO system_state(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (
+            "growth_experiment_state_v1",
+            json.dumps({
+                "phase": "S1",
+                "channels": {},
+                "ypp": {
+                    "canal3": {
+                        "hours": 700.0,
+                        "confirmed_at": "2026-01-05T10:00:00",
+                        "source": "analytics",
+                    }
+                },
+            }),
+        ),
+    )
+    conn.commit()
+    dash = gw.build_dashboard(
+        conn, end="2026-01-07", today=date(2026, 1, 7),
+        now=datetime(2026, 1, 7, 12, 0, tzinfo=timezone.utc),
+    )
+    c2 = dash["channels"]["canal2"]["ypp_studio"]
+    assert c2["available"] is True
+    assert c2["hours"] == 500.0
+    assert c2["source"] == "studio"
+    assert c2["stale"] is False
+    assert c2["progress_pct"] == 12.5
+
+    c3 = dash["channels"]["canal3"]["ypp_studio"]
+    assert c3["available"] is False
+    assert c3["status"] == "sin dato"
+
+    # El breakdown Analytics sigue etiquetado como aprox. y no se mezcla.
+    assert dash["channels"]["canal2"]["long_hours_approx"]["label"] == "aprox. Analytics, no YPP"
+    assert dash["summary"]["ypp_studio"]["canal2"]["hours"] == 500.0
+    md = gw._render_weekly_markdown(dash)
+    assert "Horas YPP Studio" in md
+    assert "sin dato" in md
     conn.close()
 
 

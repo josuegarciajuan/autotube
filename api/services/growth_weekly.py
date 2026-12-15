@@ -33,6 +33,8 @@ COHORT_PUB_MIN_DAYS = 8
 COHORT_PUB_MAX_DAYS = 14
 DUPLICATE_COOLDOWN_DAYS = 45
 HOURS_LABEL = "aprox. Analytics, no YPP"
+YPP_TARGET_HOURS = 4000.0
+YPP_STALE_DAYS_DEFAULT = 14
 DATE_EXPR_VIDEO = (
     "date(coalesce(actual_published_at, published_at, target_public_at, uploaded_at))"
 )
@@ -633,6 +635,119 @@ def _controller_gates(conn, db, slug: str, now: datetime) -> dict:
     return out
 
 
+def _parse_ts(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    raw = str(value).strip().replace(" ", "T", 1)
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _studio_stale_days() -> float:
+    import os
+    try:
+        raw = os.getenv("STUDIO_STATS_STALE_DAYS")
+        return max(1.0, float(raw) if raw not in (None, "") else float(YPP_STALE_DAYS_DEFAULT))
+    except (TypeError, ValueError):
+        return float(YPP_STALE_DAYS_DEFAULT)
+
+
+def _ypp_studio(conn, slug: str, now: datetime) -> dict:
+    """Proyección de monetización YPP: SOLO horas con origen ``studio``.
+
+    Nunca mezcla la aproximación de Analytics (``watch_minutes/60``). Si no hay
+    lectura de Studio con origen ``studio`` devuelve ``status='sin dato'``.
+    """
+    candidates: list[dict] = []
+    try:
+        row = _one(
+            conn, "SELECT value FROM system_state WHERE key = ?",
+            (f"studio_stats_{slug}",),
+        )
+        if row.get("value"):
+            data = json.loads(row["value"])
+            if (
+                isinstance(data, dict)
+                and data.get("hours") is not None
+                and (data.get("source") or "studio") == "studio"
+            ):
+                candidates.append({
+                    "hours": float(data["hours"]),
+                    "source": "studio",
+                    "checked_at": data.get("checked_at"),
+                    "available": bool(data.get("available", True)),
+                    "stale": False,
+                    "subscribers": data.get("subscribers"),
+                    "reason": data.get("reason"),
+                })
+    except (ValueError, TypeError, KeyError):
+        pass
+    try:
+        row = _one(
+            conn, "SELECT value FROM system_state WHERE key = ?",
+            ("growth_experiment_state_v1",),
+        )
+        if row.get("value"):
+            state = json.loads(row["value"])
+            entry = ((state.get("ypp") or {}).get(slug)) or {}
+            if entry.get("hours") is not None and entry.get("source") == "studio":
+                candidates.append({
+                    "hours": float(entry["hours"]),
+                    "source": "studio",
+                    "checked_at": entry.get("confirmed_at") or entry.get("checked_at"),
+                    "available": bool(entry.get("available", True)),
+                    "stale": False,
+                    "subscribers": entry.get("subscribers"),
+                    "reason": entry.get("reason"),
+                })
+    except (ValueError, TypeError, KeyError):
+        pass
+
+    if not candidates:
+        return {
+            "available": False,
+            "status": "sin dato",
+            "source": "none",
+            "reason": "sin lectura de YouTube Studio con origen studio (no se usa Analytics)",
+        }
+    # Preferir la lectura más reciente (y entre iguales, la disponible).
+    def _sort_key(c):
+        dt = _parse_ts(c.get("checked_at"))
+        return (dt or datetime.min.replace(tzinfo=timezone.utc), bool(c.get("available")))
+    best = sorted(candidates, key=_sort_key)[-1]
+    dt = _parse_ts(best.get("checked_at"))
+    stale = bool(
+        dt is not None
+        and (now - dt).total_seconds() > _studio_stale_days() * 86400.0
+    )
+    hours = float(best["hours"])
+    out = {
+        "available": True,
+        "status": "ok",
+        "value": hours,
+        "hours": hours,
+        "source": "studio",
+        "checked_at": best.get("checked_at"),
+        "stale": stale,
+        "reading_available": bool(best.get("available")),
+        "target_hours": YPP_TARGET_HOURS,
+        "progress_pct": round(hours / YPP_TARGET_HOURS * 100.0, 2) if YPP_TARGET_HOURS else None,
+        "note": "solo horas con origen YouTube Studio (YPP); no mezcla Analytics",
+    }
+    if best.get("subscribers") is not None:
+        out["subscribers"] = best["subscribers"]
+    if best.get("reason"):
+        out["reason"] = best["reason"]
+    return out
+
+
 def _risk(conn, cid: int) -> dict:
     out: dict[str, Any] = {
         "strikes": unavailable("strikes no consultados en tablero offline (0 cuota)"),
@@ -717,6 +832,7 @@ def build_dashboard(db, end=None, today=None, now: datetime | None = None) -> di
                 "channel_id": cid,
                 "subs": _section(_subs_metrics, conn, cid, end_d, windows),
                 "long_hours_approx": _section(_long_hours, conn, [cid], windows),
+                "ypp_studio": _section(_ypp_studio, conn, slug, now_dt),
                 "cohorts": cohorts,
                 "thematic_affinity": affinity,
                 "duplicate_topics": _section(_duplicate_topics, conn, [cid], windows),
@@ -766,6 +882,10 @@ def build_dashboard(db, end=None, today=None, now: datetime | None = None) -> di
             "subs_net_7d": _section(_pooled_subs, conn, all_ids, windows["recent_7d"]),
             "subs_net_28d": _section(_pooled_subs, conn, all_ids, windows["recent_28d"]),
             "long_hours_approx": _section(_long_hours, conn, all_ids, windows),
+            "ypp_studio": {
+                slug: (channel_reports.get(slug) or {}).get("ypp_studio")
+                for slug in ge.participants()
+            },
         }
 
     return {
@@ -978,6 +1098,18 @@ def _render_weekly_markdown(dashboard: dict) -> str:
         d = (((ch.get("long_hours_approx") or {}).get("windows") or {}).get(win) or {}).get("all") or {}
         return _fmt_section(d, lambda x: _fmt_num(x.get("watch_hours_approx"), " h"))
 
+    def _cell_ypp_studio(slug):
+        ch = channels.get(slug) or {}
+        d = ch.get("ypp_studio") or {}
+        if not d.get("available"):
+            return d.get("status") or "sin dato"
+        txt = f"{_fmt_num(d.get('hours'), ' h')} ({d.get('source')}"
+        if d.get("checked_at"):
+            txt += f", {d.get('checked_at')}"
+        if d.get("stale"):
+            txt += ", stale"
+        return txt + ")"
+
     def _cell_cohort(slug, cohort, fmt, field):
         ch = channels.get(slug) or {}
         d = (((ch.get("cohorts") or {}).get(cohort) or {}).get(f"{fmt}_7d")) or {}
@@ -1000,6 +1132,7 @@ def _render_weekly_markdown(dashboard: dict) -> str:
         ("Subs netos 28 d", lambda s: _cell_subs_net(s, "net_28d")),
         ("Horas públicas largos 7 d (aprox. Analytics, no YPP)", lambda s: _cell_hours(s, "recent_7d")),
         ("Horas públicas largos 28 d (aprox. Analytics, no YPP)", lambda s: _cell_hours(s, "recent_28d")),
+        ("Horas YPP Studio (solo origen studio; si falta: sin dato)", lambda s: _cell_ypp_studio(s)),
         ("Largos: impresiones/vídeo 7 d (exp / legacy)", lambda s: f"{_cell_cohort(s,'experiment','long','median_impressions')} / {_cell_cohort(s,'legacy','long','median_impressions')}"),
         ("Largos: CTR ponderado 7 d (exp / legacy)", lambda s: f"{_cell_cohort(s,'experiment','long','weighted_ctr_pct')} / {_cell_cohort(s,'legacy','long','weighted_ctr_pct')}"),
         ("Largos: retención 7 d (exp / legacy)", lambda s: f"{_cell_cohort(s,'experiment','long','retention_pct')} / {_cell_cohort(s,'legacy','long','retention_pct')}"),
@@ -1048,6 +1181,7 @@ def _render_weekly_markdown(dashboard: dict) -> str:
         "- Datos cerrados a 72 h (corte = hoy - 3 días).",
         "- Cohorte de edad equivalente: piezas publicadas hace 8–14 días.",
         "- Horas de largos aproximadas (`watch_minutes/60`): **aprox. Analytics, no YPP**.",
+        "- Proyección de monetización YPP: solo horas con origen `studio`; si no hay lectura de Studio se muestra «sin dato» (nunca se mezcla con Analytics).",
         "- «no disponible» indica ausencia de dato con motivo; no se estima.",
         "",
         dashboard.get("scope_note", ""),
