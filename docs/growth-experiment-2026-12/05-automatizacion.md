@@ -14,10 +14,12 @@ y [02-registro-intervenciones](02-registro-intervenciones.md).
 | Componente | Ruta | Función |
 |---|---|---|
 | Declaración del experimento | `config/growth_experiment.py` | Lista cerrada de participantes, constantes, gates, kill-switch |
-| Controlador | `api/services/growth_controller.py` | Fase, baseline, gates, cadencia diaria, YPP, estado |
+| Controlador | `api/services/growth_controller.py` | Fase, baseline, gates, cadencia diaria, YPP, estado, intervenciones S2–S3 |
+| Tablero semanal | `api/services/growth_weekly.py` | `GET /api/growth-experiment/dashboard` + `scripts/growth_experiment_weekly.py`; loop lunes `growth_experiment_weekly` (0 cuota, fail-open) |
 | Loop en la API | `api/main.py` → `growth_experiment_tick` | Ejecuta `run_tick` cada 30 min (0 cuota) |
-| API | `api/routers/growth_experiment.py` | `/api/growth-experiment/{status,tick,ypp,phase}` |
+| API | `api/routers/growth_experiment.py` | `/api/growth-experiment/{status,tick,ypp,phase,dashboard,interventions}` |
 | CLI | `scripts/growth_experiment_control.py` | `--status`, `--tick [--apply]`, `--set-ypp`, `--phase` |
+| CLI semanal | `scripts/growth_experiment_weekly.py` | `--json`, `--end`, `--write`, `--update-doc` |
 | Sellado del inicio | `scripts/growth_experiment_start.py` | Registra `growth_experiment_started_at` (idempotente) |
 | Baseline reproducible | `scripts/growth_experiment_baseline.py` | Informe de partida (solo lectura) |
 

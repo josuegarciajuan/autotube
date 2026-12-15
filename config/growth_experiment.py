@@ -96,6 +96,140 @@ BONUS_REVOKE_RULE = MappingProxyType(
     }
 )
 
+# Intervenciones declarativas de S2–S3 (I-06..I-12 del registro).
+# ``implementation``:
+#   - "auto": automatizada por el pipeline/controlador;
+#   - "activa": ya activa por mecanismos existentes (config/guardias);
+#   - "manual": requiere procedimiento humano documentado (``procedure``).
+# ``kill_switch``: variable de entorno o indicación de reversión (None si no aplica).
+S2_S3_INTERVENTIONS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "I-06",
+        "phase": "S2_S3",
+        "channel": "canal2",
+        "variable": "Largos sembrados desde shorts ganadores (shorts_winner -> tema)",
+        "metric": "Mediana de impresiones por largo a 7 días",
+        "expected": "> suelo absoluto (50 impr. / +15 %)",
+        "reversible": True,
+        "implementation": "auto",
+        "kill_switch": "GROWTH_INTERVENTION_I06_ENABLED",
+        "note": "Siembra en topic_demand_candidates; el orquestador la lee y prioriza "
+                "los temas shorts_winner; el guard semántico sigue filtrando.",
+    },
+    {
+        "id": "I-07",
+        "phase": "S2_S3",
+        "channel": "canal3",
+        "variable": "Packaging: título y miniatura como variable única",
+        "metric": "CTR ponderado de largos",
+        "expected": "+15 % relativo",
+        "reversible": True,
+        "implementation": "manual",
+        "kill_switch": None,
+        "procedure": "Semana a semana: fijar un único cambio de título/miniatura sobre "
+                     "casos de núcleo, registrar fecha en la bitácora y medir CTR "
+                     "ponderado de la cohorte 8–14 días en el tablero semanal.",
+    },
+    {
+        "id": "I-08",
+        "phase": "S2_S3",
+        "channel": "canal4",
+        "variable": "Casos reales específicos (persona + lugar + fecha + amenaza + consecuencia)",
+        "metric": "Minutos por largo a 7 días",
+        "expected": "Estabilizar y luego crecer",
+        "reversible": True,
+        "implementation": "manual",
+        "kill_switch": None,
+        "procedure": "Revisar semanalmente los guiones de canal4 y rechazar títulos "
+                     "genéricos; exigir los cinco elementos en la sinopsis antes de "
+                     "aprobar el lote.",
+    },
+    {
+        "id": "I-09",
+        "phase": "S2_S3",
+        "channel": "canal4",
+        "variable": "Duración alineada al objetivo del canal (10–18 min)",
+        "metric": "Retención media",
+        "expected": "+2 puntos porcentuales",
+        "reversible": True,
+        "implementation": "activa",
+        "kill_switch": None,
+        "note": "config/canal4_config.py: VIDEO_AVERAGE_DURATION_MIN=14 ± 4 "
+                "(PROD_VIDEO_DURATION_MIN/MAX=10/18), alineado con la DB. "
+                "Reversible revirtiendo esos valores.",
+    },
+    {
+        "id": "I-10",
+        "phase": "S2_S3",
+        "channel": "canal5",
+        "variable": "Afinidad médica estricta: guard semántico fail-closed + vetos + purga de planificación",
+        "metric": "Proporción de piezas médicas de núcleo",
+        "expected": "≥ 80 %",
+        "reversible": True,
+        "implementation": "activa",
+        "kill_switch": "NICHE_SEMANTIC_GUARD_ENABLED",
+        "note": "Guardia semántica + NICHE_BLOCKED_TOPICS + scripts/purge_off_niche_planned.py.",
+    },
+    {
+        "id": "I-11",
+        "phase": "S2_S3",
+        "channel": "canal5",
+        "variable": "Packaging de largos (título/miniatura) sobre casos de núcleo",
+        "metric": "CTR ponderado de largos",
+        "expected": "+15 % relativo",
+        "reversible": True,
+        "implementation": "manual",
+        "kill_switch": None,
+        "procedure": "Igual que I-07 sobre canal5: una variable por lote, casos de "
+                     "núcleo médico, medir CTR ponderado de cohorte 8–14 días.",
+    },
+    {
+        "id": "I-12",
+        "phase": "S2_S3",
+        "channel": "conjunto",
+        "variable": "Cluster short -> largo (experiment_cluster_id en candidatos/largos sembrados)",
+        "metric": "Vistas del largo atribuidas al cluster",
+        "expected": "+20 % sobre largos sin cluster",
+        "reversible": True,
+        "implementation": "auto",
+        "kill_switch": "GROWTH_INTERVENTION_I12_ENABLED",
+        "note": "Asociación automática: cada tema sembrado desde un short lleva "
+                "experiment_cluster_id='<slug>:short:<id>' y se propaga al largo. "
+                "El empaquetado manual de 2–3 shorts + 1 largo sigue siendo operativo "
+                "(ver procedimiento en 02-registro-intervenciones.md).",
+        "procedure": "Para el bloque completo: elegir un tema sembrado, publicar 2–3 "
+                     "shorts derivados y después el largo etiquetado con el mismo "
+                     "experiment_cluster_id; comparar vistas del largo contra largos "
+                     "sin cluster.",
+    },
+)
+
+
+def intervention_enabled(entry_or_id: Any) -> bool:
+    """Kill-switch por intervención (``GROWTH_INTERVENTION_Ixx_ENABLED``)."""
+    entry = entry_or_id
+    if not isinstance(entry_or_id, dict):
+        entry = next((e for e in S2_S3_INTERVENTIONS if e.get("id") == entry_or_id), None)
+    if not entry:
+        return True
+    env = entry.get("kill_switch")
+    if not env or not str(env).startswith("GROWTH_INTERVENTION_"):
+        return True
+    raw = os.getenv(str(env))
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def s2_s3_interventions() -> list[dict[str, Any]]:
+    """Lista serializable del registro S2–S3 con su estado de kill-switch."""
+    out = []
+    for entry in S2_S3_INTERVENTIONS:
+        item = _plain(dict(entry))
+        item["enabled"] = intervention_enabled(entry)
+        out.append(item)
+    return out
+
 # Gobernador de volumen: la cadencia base NUNCA baja; los slots extra no usados
 # caducan (no se rellenan con temas débiles).
 VOLUME_GOVERNOR = MappingProxyType(
@@ -275,5 +409,6 @@ def snapshot() -> dict[str, Any]:
             "editorial_identity": {
                 slug: EDITORIAL_IDENTITY[slug] for slug in participants()
             },
+            "s2_s3_interventions": s2_s3_interventions(),
         }
     )

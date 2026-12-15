@@ -993,6 +993,7 @@ def _persist_niche_metadata(db, video_id: int, orch) -> None:
         stretch = 1 if getattr(orch, "_niche_stretch", False) else 0
         decision = str(getattr(orch, "_niche_decision", "") or "")[:32]
         pilar = str(getattr(orch, "_niche_pilar", "") or "")[:120]
+        cluster_id = str(getattr(orch, "_experiment_cluster_id", "") or "")[:120]
         try:
             from config.growth_experiment import is_participant
             participant = bool(is_participant(getattr(orch, "canal", "")))
@@ -1021,6 +1022,15 @@ def _persist_niche_metadata(db, video_id: int, orch) -> None:
                         "UPDATE videos SET experiment_cohort='experiment' "
                         "WHERE id=? AND COALESCE(experiment_cohort, '')=''",
                         (video_id,),
+                    )
+                except Exception:
+                    pass
+            if cluster_id:
+                try:
+                    conn.execute(
+                        "UPDATE videos SET experiment_cluster_id=? "
+                        "WHERE id=? AND COALESCE(experiment_cluster_id, '')=''",
+                        (cluster_id, video_id),
                     )
                 except Exception:
                     pass

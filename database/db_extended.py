@@ -1555,6 +1555,9 @@ def migrate_v2(db_path: str = None):
     # ── v77: nicho semántico + cohorte legacy/experiment (dic 2026) ──
     _migrate_v77(conn, logger)
 
+    # ── v78: cluster short→largo del experimento (I-12) ──
+    _migrate_v78(conn, logger)
+
     conn.commit()
     conn.close()
     
@@ -10449,20 +10452,38 @@ class ExtendedDatabase(Database):
         inserted = 0
         try:
             with self._connect() as conn:
+                existing_cols = {
+                    row[1] for row in conn.execute(
+                        "PRAGMA table_info('topic_demand_candidates')"
+                    )
+                }
+                has_cluster = "experiment_cluster_id" in existing_cols
                 for c in candidates:
                     if not isinstance(c, dict):
                         continue
                     q = " ".join(str(c.get("query") or "").split())
                     if not q:
                         continue
-                    conn.execute(
-                        """INSERT INTO topic_demand_candidates
-                           (channel_id, query, source, demand_score, status)
-                           VALUES (?, ?, ?, ?, 'new')""",
-                        (channel_id, q[:300],
-                         str(c.get("source") or source)[:40],
-                         float(c.get("demand_score") or 0.0)),
-                    )
+                    if has_cluster:
+                        conn.execute(
+                            """INSERT INTO topic_demand_candidates
+                               (channel_id, query, source, demand_score, status,
+                                experiment_cluster_id)
+                               VALUES (?, ?, ?, ?, 'new', ?)""",
+                            (channel_id, q[:300],
+                             str(c.get("source") or source)[:40],
+                             float(c.get("demand_score") or 0.0),
+                             str(c.get("experiment_cluster_id") or "")[:120]),
+                        )
+                    else:
+                        conn.execute(
+                            """INSERT INTO topic_demand_candidates
+                               (channel_id, query, source, demand_score, status)
+                               VALUES (?, ?, ?, ?, 'new')""",
+                            (channel_id, q[:300],
+                             str(c.get("source") or source)[:40],
+                             float(c.get("demand_score") or 0.0)),
+                        )
                     inserted += 1
                 conn.commit()
         except Exception as exc:  # noqa: BLE001
@@ -10476,12 +10497,22 @@ class ExtendedDatabase(Database):
         """Candidatos de demanda de un canal (mayor demanda primero)."""
         try:
             with self._connect() as conn:
+                existing_cols = {
+                    row[1] for row in conn.execute(
+                        "PRAGMA table_info('topic_demand_candidates')"
+                    )
+                }
+                has_cluster = "experiment_cluster_id" in existing_cols
+                cluster_sel = (
+                    "experiment_cluster_id" if has_cluster else "'' AS experiment_cluster_id"
+                )
                 rows = conn.execute(
-                    """SELECT id, query, source, demand_score, status, created_at
-                       FROM topic_demand_candidates
-                       WHERE channel_id = ? AND demand_score >= ?
-                       ORDER BY demand_score DESC, created_at DESC
-                       LIMIT ?""",
+                    f"""SELECT id, query, source, demand_score, status, created_at,
+                               {cluster_sel}
+                        FROM topic_demand_candidates
+                        WHERE channel_id = ? AND demand_score >= ?
+                        ORDER BY demand_score DESC, created_at DESC
+                        LIMIT ?""",
                     (channel_id, float(min_score), int(limit)),
                 ).fetchall()
             return [dict(r) for r in rows]
@@ -13803,6 +13834,29 @@ def _migrate_v77(conn, logger):
         logger.warning("Migration v77 cohort backfill: %s", exc)
     conn.commit()
     logger.info("Migration v77: semantic niche metadata + experiment cohort ready")
+
+
+def _migrate_v78(conn, logger):
+    """Idempotent v78: experiment cluster tag (I-12 short -> largo).
+
+    Adds ``experiment_cluster_id`` to ``videos``, ``shorts`` and
+    ``topic_demand_candidates``. Additive, nullable/default '', safe to re-run.
+    """
+    for table in ("videos", "shorts", "topic_demand_candidates"):
+        try:
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
+            if not existing:
+                continue
+            if "experiment_cluster_id" in existing:
+                continue
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN experiment_cluster_id TEXT DEFAULT ''"
+            )
+            logger.info("Migration v78: %s.experiment_cluster_id added", table)
+        except sqlite3.OperationalError as exc:
+            logger.debug("Migration v78 %s: %s", table, exc)
+    conn.commit()
+    logger.info("Migration v78: experiment cluster tag ready")
 
 
 def _migrate_v72(conn, logger):

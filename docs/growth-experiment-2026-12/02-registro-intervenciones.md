@@ -122,6 +122,22 @@ Objetivo: cerrar con evidencia, no con impresiones.
 - Proyección YPP actualizada (I-18), marcada como estimación y con rango.
 - Borrador de [04-informe-final](04-informe-final.md).
 
+### Estado de implementación S2–S3 (registro declarativo)
+
+Fuente única: `config/growth_experiment.py::S2_S3_INTERVENTIONS`. Se expone en
+`GET /api/growth-experiment/status` (`interventions_s2_s3`),
+`GET /api/growth-experiment/interventions` y `phase_summary["S2_S3"]`.
+
+| ID | Implementación | Kill-switch | Nota / procedimiento |
+|---|---|---|---|
+| I-06 | `auto` | `GROWTH_INTERVENTION_I06_ENABLED=true` | `_seed_topics_from_shorts` (idempotente, con `experiment_cluster_id`) → `topic_demand_candidates`; el orquestador lee los persistidos y prioriza `shorts_winner` como candidatos; el guard semántico sigue filtrando. |
+| I-07 | `manual` | — | Una variable por lote (título/miniatura) en canal3; registrar fecha y medir CTR ponderado de la cohorte 8–14 d. |
+| I-08 | `manual` | — | Revisar guiones de canal4: exigir persona + lugar + fecha + amenaza + consecuencia antes de aprobar. |
+| I-09 | `activa` | revertir `config/canal4_config.py` | `VIDEO_AVERAGE_DURATION_MIN=14 ± 4` (`PROD_VIDEO_DURATION_MIN/MAX=10/18`), alineado con la DB; test de `duration_policy`. |
+| I-10 | `activa` | `NICHE_SEMANTIC_GUARD_ENABLED` | Guardia semántica fail-closed + vetos exactos + `scripts/purge_off_niche_planned.py`. |
+| I-11 | `manual` | — | Igual que I-07 sobre casos de núcleo médico en canal5. |
+| I-12 | `auto` (asociación) | `GROWTH_INTERVENTION_I12_ENABLED=true` | `experiment_cluster_id` (migración v78) en `topic_demand_candidates`, `videos` y `shorts`; se propaga del tema sembrado al largo. El empaquetado completo 2–3 shorts + 1 largo sigue siendo operativo: elegir un tema sembrado, publicar 2–3 shorts derivados y después el largo con el mismo `experiment_cluster_id`; comparar vistas del largo contra largos sin cluster. |
+
 ## 4. Experimentos E1–E5 absorbidos
 
 `docs/experiments/E1-E5.md` mantiene los cinco en estado **pendiente**. Este

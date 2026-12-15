@@ -108,6 +108,7 @@ class PipelineOrchestrator:
         self._niche_decision: str = ""
         self._niche_pilar: str = ""
         self._niche_reason: str = ""
+        self._experiment_cluster_id: str = ""
 
         # Load config via bridge (DB-aware) or fall back to Python module
         if canal not in CHANNEL_CONFIGS:
@@ -609,6 +610,7 @@ class PipelineOrchestrator:
         self._script_deferred = False
         # Motivo detallado del último fallo de generación de guion (diagnóstico).
         self._script_failure_reason = ""
+        self._experiment_cluster_id = ""
 
         # ── Fase 2/3: seeding de demanda en TODAS las rutas (0 cuota) ──
         # Antes solo se ejecutaba en la ruta normal; viral y maratón salían por
@@ -642,6 +644,7 @@ class PipelineOrchestrator:
         except (TypeError, ValueError):
             _pool = 12
         content_items = self.db.get_unused_content(canal=self.canal, limit=_pool)
+        _had_scraped_content = bool(content_items)
         if not content_items:
             # Fallback por demanda de búsqueda (Fase 2, 0 cuota): cubre el caso de
             # scrapers externos bloqueados (Reddit 403/429, Atlas Obscura 403,
@@ -653,6 +656,34 @@ class PipelineOrchestrator:
                 logger.warning(
                     "[%s] Sin fuentes scrapeadas — usando %d candidato(s) de "
                     "demanda de búsqueda como respaldo", self.canal, len(content_items))
+        # ── I-06: largos sembrados desde shorts ganadores ──────────────
+        # Si había fuentes scrapeadas, se añaden ADEMÁS los temas sembrados
+        # desde shorts (topic_demand_candidates source='shorts_winner') para que
+        # no queden inertes en la tabla. El ranking y el guard semántico siguen
+        # aplicando después.
+        if _had_scraped_content:
+            try:
+                from config.growth_experiment import intervention_enabled as _iv_en
+                _i06_on = bool(_iv_en("I-06"))
+            except Exception:  # noqa: BLE001
+                _i06_on = True
+            if _i06_on:
+                _shorts_items = self._shorts_winner_items(limit=3)
+                if _shorts_items:
+                    _existing = {
+                        " ".join(str((ci.get("title") or ci.get("text") or "")).lower().split())
+                        for ci in content_items
+                    }
+                    _extra = [
+                        it for it in _shorts_items
+                        if " ".join(str(it.get("title") or "").lower().split()) not in _existing
+                    ]
+                    if _extra:
+                        content_items = _extra + content_items
+                        logger.info(
+                            "[%s] I-06: añadidos %d tema(s) sembrado(s) desde shorts ganadores",
+                            self.canal, len(_extra),
+                        )
         if not content_items:
             if getattr(self, "_last_demand_all_off_niche", False):
                 logger.warning(
@@ -904,6 +935,9 @@ class PipelineOrchestrator:
         # ── Marca de consumo del candidato de demanda (evita repetición) ──
         if content_item.get("source") == "topic_demand" and content_item.get("demand_query"):
             try:
+                self._experiment_cluster_id = str(
+                    content_item.get("experiment_cluster_id") or ""
+                )
                 _cid = self._get_channel_id()
                 if _cid is not None:
                     self.db.mark_topic_demand_used(_cid, content_item["demand_query"])
@@ -2909,6 +2943,7 @@ class PipelineOrchestrator:
                 "subreddit": None,
                 "score": float(c.get("demand_score") or 0.0),
                 "demand_query": q,
+                "experiment_cluster_id": str(c.get("experiment_cluster_id") or ""),
             })
             if len(items) >= limit:
                 break
@@ -2918,10 +2953,77 @@ class PipelineOrchestrator:
             self._last_demand_all_off_niche = False
         return items
 
+    def _shorts_winner_items(self, limit: int = 3) -> list[dict]:
+        """I-06: content_items a partir de candidatos sembrados desde shorts."""
+        items: list[dict] = []
+        for c in (getattr(self, "_demand_candidates", []) or []):
+            if str(c.get("source") or "") != "shorts_winner":
+                continue
+            q = " ".join(str(c.get("query") or "").split())
+            if not q:
+                continue
+            _ev = self._semantic_niche_eval(q)
+            if _ev.get("applied") and not _ev.get("allowed"):
+                self._set_niche_state_from_eval(_ev)
+                continue
+            items.append({
+                "id": None,
+                "source": "topic_demand",
+                "url": "",
+                "title": q[:200],
+                "text": q,
+                "subreddit": None,
+                "score": float(c.get("demand_score") or 0.0),
+                "demand_query": q,
+                "experiment_cluster_id": str(c.get("experiment_cluster_id") or ""),
+            })
+            if len(items) >= limit:
+                break
+        return items
+
+    def _load_persisted_demand_candidates(self) -> list[dict]:
+        """Lee candidatos ``new`` ya persistidos en ``topic_demand_candidates``.
+
+        Sin esto los temas sembrados por ``_seed_topics_from_shorts`` (I-06)
+        quedaban en la tabla y nunca llegaban al guion.
+        """
+        try:
+            cid = self._get_channel_id()
+            if cid is None or not hasattr(self.db, "get_recent_topic_demand_candidates"):
+                return []
+            rows = self.db.get_recent_topic_demand_candidates(
+                cid, limit=50, min_score=0.0
+            ) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] persisted demand candidates error: %s", self.canal, exc)
+            return []
+        out: list[dict] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                try:
+                    r = dict(r)
+                except Exception:  # noqa: BLE001
+                    continue
+            status = str(r.get("status") or "new").strip().lower()
+            if status == "used":
+                continue
+            q = " ".join(str(r.get("query") or "").split())
+            if not q:
+                continue
+            out.append({
+                "query": q,
+                "source": str(r.get("source") or "autocomplete"),
+                "demand_score": float(r.get("demand_score") or 0.0),
+                "experiment_cluster_id": str(r.get("experiment_cluster_id") or ""),
+            })
+        return out
+
     def _seed_topics_from_demand(self) -> list[dict]:
         """Fase 2: recolecta y persiste candidatos de tema por demanda de búsqueda.
 
         0 cuota (autocompletado público). Fail-open: sin red no cambia nada.
+        Incluye los candidatos ya persistidos (p. ej. ``shorts_winner``) para
+        que lleguen a la selección de guion.
         """
         try:
             from pipeline.topic_seeding import seed_channel
@@ -2930,8 +3032,37 @@ class PipelineOrchestrator:
             if cid is None or cfg is None:
                 self._demand_candidates = []
                 return []
-            candidates = seed_channel(self.db, cid, cfg, persist=True)
-            self._demand_candidates = candidates
+            try:
+                candidates = seed_channel(self.db, cid, cfg, persist=True) or []
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[{self.canal}] seed_channel error (fail-open): {exc}")
+                candidates = []
+            persisted = self._load_persisted_demand_candidates()
+            merged: dict[str, dict] = {}
+            for c in list(persisted) + list(candidates):
+                if not isinstance(c, dict):
+                    continue
+                q = " ".join(str(c.get("query") or "").split())
+                if not q:
+                    continue
+                key = q.lower()
+                cur = merged.get(key)
+                if cur is None:
+                    merged[key] = dict(c)
+                    continue
+                if not cur.get("experiment_cluster_id") and c.get("experiment_cluster_id"):
+                    cur["experiment_cluster_id"] = c.get("experiment_cluster_id")
+                if float(c.get("demand_score") or 0.0) > float(cur.get("demand_score") or 0.0):
+                    cur["demand_score"] = c.get("demand_score")
+                # Preferir etiqueta shorts_winner si existe (I-06).
+                if c.get("source") == "shorts_winner":
+                    cur["source"] = "shorts_winner"
+            merged_list = sorted(
+                merged.values(),
+                key=lambda c: float(c.get("demand_score") or 0.0),
+                reverse=True,
+            )
+            self._demand_candidates = merged_list
             if candidates:
                 try:
                     self.db.bump_system_counter(
@@ -2939,16 +3070,20 @@ class PipelineOrchestrator:
                     )
                 except Exception:  # noqa: BLE001
                     pass
+            if merged_list:
                 logger.info(
                     "[%s] Fase 2: %d candidatos de demanda de búsqueda (top: %s)",
-                    self.canal, len(candidates),
-                    ", ".join(c.get("query", "") for c in candidates[:3]),
+                    self.canal, len(merged_list),
+                    ", ".join(c.get("query", "") for c in merged_list[:3]),
                 )
-            return candidates
+            return merged_list
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[{self.canal}] topic seeding error (fail-open): {exc}")
-            self._demand_candidates = []
-            return []
+            try:
+                self._demand_candidates = self._load_persisted_demand_candidates()
+            except Exception:  # noqa: BLE001
+                self._demand_candidates = []
+            return self._demand_candidates
 
     def _rebuild_video_data_from_db(self, fallback: dict | None = None) -> dict | None:
         """Reconstruct video_data from the DB when the checkpoint lacks 'video'.

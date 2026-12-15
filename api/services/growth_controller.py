@@ -726,7 +726,7 @@ def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10,
             slug = ""
     with db._connect() as conn:
         rows = conn.execute(
-            """SELECT s.title, COALESCE(MAX(ss.views), 0) AS views
+            """SELECT s.id AS short_id, s.title, COALESCE(MAX(ss.views), 0) AS views
                FROM shorts s
                LEFT JOIN short_stats ss ON ss.short_id = s.id
                WHERE s.channel_id = ? AND s.youtube_id IS NOT NULL
@@ -736,6 +736,12 @@ def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10,
                LIMIT ?""",
             (channel_id, max(1, int(limit))),
         ).fetchall()
+    cluster_enabled = True
+    try:
+        from config.growth_experiment import intervention_enabled as _iv_enabled
+        cluster_enabled = bool(_iv_enabled("I-12"))
+    except Exception:  # noqa: BLE001
+        cluster_enabled = True
     for row in rows:
         query = " ".join(str(row["title"]).split())[:200]
         if slug:
@@ -756,21 +762,66 @@ def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10,
                     slug, query[:60], exc,
                 )
                 continue
+        try:
+            short_id = int(row["short_id"])
+        except Exception:  # noqa: BLE001
+            short_id = None
         with db._connect() as conn:
+            existing_cols = {
+                r[1] for r in conn.execute(
+                    "PRAGMA table_info('topic_demand_candidates')"
+                )
+            }
+            has_cluster = "experiment_cluster_id" in existing_cols
+            cluster_sel = (
+                "experiment_cluster_id" if has_cluster
+                else "'' AS experiment_cluster_id"
+            )
             exists = conn.execute(
-                """SELECT 1 FROM topic_demand_candidates
-                   WHERE channel_id = ? AND lower(query) = lower(?)""",
+                f"""SELECT 1, {cluster_sel} FROM topic_demand_candidates
+                    WHERE channel_id = ? AND lower(query) = lower(?)""",
                 (channel_id, query),
             ).fetchone()
             if exists:
+                # Idempotente; si existía sin cluster y ahora aplica, lo asocia.
+                cluster_id = (
+                    f"{slug}:short:{short_id}"
+                    if cluster_enabled and slug and short_id is not None else ""
+                )
+                if has_cluster and cluster_id:
+                    try:
+                        existing_cluster = exists[1] if not isinstance(exists, dict) else exists.get("experiment_cluster_id")
+                    except Exception:  # noqa: BLE001
+                        existing_cluster = ""
+                    if not existing_cluster:
+                        conn.execute(
+                            """UPDATE topic_demand_candidates
+                               SET experiment_cluster_id = ?
+                               WHERE channel_id = ? AND lower(query) = lower(?)""",
+                            (cluster_id, channel_id, query),
+                        )
+                        conn.commit()
                 continue
             score = min(1.0, float(row["views"] or 0) / 1000.0)
-            conn.execute(
-                """INSERT INTO topic_demand_candidates
-                   (channel_id, query, source, demand_score, status)
-                   VALUES (?, ?, 'shorts_winner', ?, 'new')""",
-                (channel_id, query, score),
+            cluster_id = (
+                f"{slug}:short:{short_id}"
+                if cluster_enabled and slug and short_id is not None else ""
             )
+            if has_cluster:
+                conn.execute(
+                    """INSERT INTO topic_demand_candidates
+                       (channel_id, query, source, demand_score, status,
+                        experiment_cluster_id)
+                       VALUES (?, ?, 'shorts_winner', ?, 'new', ?)""",
+                    (channel_id, query, score, cluster_id),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO topic_demand_candidates
+                       (channel_id, query, source, demand_score, status)
+                       VALUES (?, ?, 'shorts_winner', ?, 'new')""",
+                    (channel_id, query, score),
+                )
             conn.commit()
             inserted += 1
     return inserted
@@ -781,8 +832,17 @@ def _phase_actions(db, state: dict, phase: str, now, at: str, dry_run: bool) -> 
     done = []
     cmap = _channel_map(db)
     if phase == "S2_S3":
+        # Registro declarativo de intervenciones S2–S3 visible en phase_summary.
+        state.setdefault("phase_summary", {})[ "S2_S3" ] = {
+            "updated_at": at,
+            "interventions": ge.s2_s3_interventions(),
+        }
         cid2 = _channel_id(cmap, "canal2")
-        if _record_action(state, phase, "canal2", "seed_topics_from_shorts", at):
+        i06_enabled = ge.intervention_enabled("I-06")
+        if not i06_enabled:
+            done.append({"slug": "canal2", "action": "seed_topics_from_shorts",
+                         "applied": False, "skipped": "kill_switch"})
+        elif _record_action(state, phase, "canal2", "seed_topics_from_shorts", at):
             if dry_run:
                 done.append({"slug": "canal2", "action": "seed_topics_from_shorts", "applied": False})
             else:
@@ -1133,6 +1193,7 @@ def status(db) -> dict:
         "channels": channels,
         "ypp": {slug: state["ypp"].get(slug) for slug in ge.participants()},
         "phase_summary": state.get("phase_summary"),
+        "interventions_s2_s3": ge.s2_s3_interventions(),
         "interventions_recent": list(reversed(interventions))[:10],
         "actions_count": len(state.get("actions", [])),
     }

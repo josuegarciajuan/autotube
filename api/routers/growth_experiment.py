@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from api.deps import get_db
 from api.services import growth_controller, growth_weekly
+from config import growth_experiment as ge
 
 logger = logging.getLogger("autotube.growth_experiment.api")
 
@@ -54,6 +55,18 @@ def get_dashboard(end: str | None = None):
         return growth_weekly.build_dashboard(db, end=end)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Fecha inválida: {exc}")
+
+
+@router.get("/interventions")
+def get_interventions():
+    """Registro declarativo S2–S3 (I-06..I-12) con estado de implementación."""
+    db = get_db()
+    st = growth_controller.status(db)
+    return {
+        "experiment_id": st.get("experiment_id"),
+        "phase": st.get("phase"),
+        "interventions": st.get("interventions_s2_s3") or ge.s2_s3_interventions(),
+    }
 
 
 @router.post("/tick")
