@@ -4,10 +4,11 @@ Documentación operativa de un experimento de crecimiento de 60 días sobre cuat
 canales concretos. Este directorio es la fuente de verdad del experimento: ficha,
 baseline, bitácora de intervenciones, seguimiento e informe final.
 
-- **Estado:** **en curso desde 2026-12-11** (fase 1 activa). Alcance exclusivo
-  canal2–canal5; canales nuevos excluidos. Ver
+- **Estado:** **en curso desde 2026-12-11** (fase S1; correcciones post-S1
+  aplicadas el 2026-12-15). Alcance exclusivo canal2–canal5; canales nuevos
+  excluidos. Ver
   [00-ficha §2](00-ficha-experimento.md#2-ventana-y-sellado-de-fecha).
-- **Última revisión:** 2026-12-11.
+- **Última revisión:** 2026-12-15.
 - **Cadencia de revisión:** semanal mientras el experimento esté activo; mensual
   después, hasta que se archive.
 - **Responsable:** operador del sistema (decisiones de activación/retirada) con
@@ -55,6 +56,8 @@ aditivos y por canal.
 | [03-seguimiento.md](03-seguimiento.md) | Tablero mínimo, cadencia de informes y comandos | Guía (how-to) |
 | [04-informe-final.md](04-informe-final.md) | Plantilla del informe de cierre a día 60 | Plantilla |
 | [05-automatizacion.md](05-automatizacion.md) | Controlador autónomo: fases, días de bonus, gates, kill-switches y operación | Referencia operativa |
+| [06-studio-stats.md](06-studio-stats.md) | Lectura de horas YPP reales y suscriptores desde YouTube Studio | Referencia operativa |
+| [ADR-20261215](../adr/ADR-20261215-nicho-fail-closed-cohorte-experimento.md) | Decisión: nicho fail-closed, cohorte experiment/legacy y YPP desde Studio | Explicación (ADR) |
 
 ## Orden de lectura recomendado
 
@@ -63,6 +66,25 @@ aditivos y por canal.
 3. [02-registro](02-registro-intervenciones.md) — qué se va a tocar y en qué orden.
 4. [03-seguimiento](03-seguimiento.md) — cómo se mide cada semana.
 5. [04-informe-final](04-informe-final.md) — cómo se cierra, se apruebe o no.
+
+## Correcciones post-S1 (2026-12-15)
+
+Tras auditar el estado del experimento en S1 se aplicaron seis bloques de
+corrección más su documentación. Decisión de referencia:
+[ADR-20261215](../adr/ADR-20261215-nicho-fail-closed-cohorte-experimento.md).
+
+| Bloque | Qué corrige | Implementación principal |
+|---|---|---|
+| **A. Nicho fail-closed** | Fuga de temas fuera de núcleo en canal2–5; el veto por tokens no veía frases compuestas | `pipeline/niche_semantic.py` (caché `niche_semantic_cache`, `niche_pilar`), integrado en orquestador/shorts/sembrado; decisión persistida en drafts/errores/diferidos |
+| **B. Cohorte experiment/legacy** | Material previo contaminaba la medición de gates | `experiment_cohort` en `videos` y `shorts` (migración v77), backfill sellado; gates e informes filtran `experiment`; `scripts/purge_off_niche_planned.py` (dry-run por defecto) para cancelar no generados fuera de nicho; lo ya generado se mantiene y sube como `legacy` |
+| **F. Salvaguardas de gates** | Gate relativo disparado por medianas mínimas; bonus con drenaje; tick atrasado invisible | Suelos absolutos en gates, bonus de shorts bloqueado con `short_drain_mode`, frescura (`last_tick`, `tick_age_min`, `tick_stale`, alerta `growth_experiment_tick_stale`), CLI `--status` con fuente real (`env\|api\|dropin\|local`) |
+| **D. Tablero y informe semanal** | Seguimiento manual y sin comparativa de cohortes | `api/services/growth_weekly.py`, `GET /api/growth-experiment/dashboard`, `scripts/growth_experiment_weekly.py`, loop lunes `growth_experiment_weekly`, `reports/growth-experiment-weekly-<YYYY-WW>.md` |
+| **E. Intervenciones S2–S3** | Estado real de cada intervención no estaba declarado ni enlazado | `S2_S3_INTERVENTIONS` en `config/growth_experiment.py`, `GET /api/growth-experiment/interventions`; I-06 (`shorts_winner` al orquestador) e I-12 (`experiment_cluster_id`, migración v78) `auto`; I-09 activa; I-07/I-08/I-11 `manual` |
+| **C. Studio stats (horas YPP reales)** | Horas YPP vacías y proyección mezclable con Analytics | `pipeline/yt_studio_stats.py`, `system_state['studio_stats_<slug>']`, fase final de «Recolectar stats» (`source='studio'`, frescura 14 d, no sobrescribe si falla), `GET /api/growth-experiment/studio-stats`, `scripts/collect_yt_studio_stats.py`, `scripts/ypp_hours_compare.py`; el tablero solo usa Studio para YPP |
+| **G. Documentación** | Páginas desactualizadas tras las correcciones | Esta README, `03-seguimiento`, `02-registro-intervenciones`, `05-automatizacion`, `04-informe-final`, `docs/experiments/README.md` y ADR 2026-12-15 |
+
+Detalle operativo de Studio en [06-studio-stats](06-studio-stats.md) y del
+controlador/gates en [05-automatizacion](05-automatizacion.md).
 
 ## Relación con los experimentos E1–E5
 
@@ -79,6 +101,13 @@ mapeo está en [02-registro-intervenciones.md](02-registro-intervenciones.md#4-e
   lee la base de datos.
 - `scripts/growth_experiment_baseline.py` — baseline reproducible, solo lectura y
   solo lista cerrada.
+- `scripts/growth_experiment_weekly.py` y `api/services/growth_weekly.py` —
+  tablero e informe semanal automáticos (cohortes `experiment`/`legacy`, YPP
+  solo de origen Studio).
+- `scripts/purge_off_niche_planned.py` — purga de drafts/planificados fuera de
+  nicho (dry-run por defecto).
+- `pipeline/yt_studio_stats.py` — lectura de horas YPP y suscriptores desde
+  YouTube Studio.
 - `tests/test_growth_experiment_scope.py` — verifica que un canal ajeno nunca se
   considera participante.
 

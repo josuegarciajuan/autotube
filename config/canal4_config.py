@@ -45,12 +45,13 @@ PROD_SCRIPT_SCENES_MIN = 6
 PROD_SCRIPT_SCENES_MAX = 10
 PROD_SCRIPT_BLOCKS_MIN = 6
 PROD_SCRIPT_BLOCKS_MAX = 10
-PROD_VIDEO_DURATION_MIN = 6
-PROD_VIDEO_DURATION_MAX = 9
+PROD_VIDEO_DURATION_MIN = 10
+PROD_VIDEO_DURATION_MAX = 18
 # Duración objetivo ("Duración — Objetivo" del panel). Fuente autoritativa:
 # video_validator y _get_word_target usan este rango (no PROD_VIDEO_DURATION_*).
-# Alineado con el valor efectivo en la DB (canal4 = 20 ± 4 min → largo formato).
-VIDEO_AVERAGE_DURATION_MIN = 20
+# I-09 (experimento growth, S2–S3): duración alineada al objetivo 10–18 min
+# (14 ± 4), coherente con el valor efectivo de la DB y reversible.
+VIDEO_AVERAGE_DURATION_MIN = 14
 VIDEO_DURATION_DISCREPANCY_MIN = 4
 
 # Scene pacing — MIN is hard (never violated), MAX is soft (exceeded only

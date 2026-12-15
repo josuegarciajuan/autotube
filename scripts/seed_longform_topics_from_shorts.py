@@ -53,8 +53,33 @@ def main() -> int:
     ).fetchall()
 
     inserted = 0
+    _semantic_db = None
+    try:
+        from config.growth_experiment import is_participant
+        if is_participant(args.slug):
+            class _ConnAdapter:
+                def _connect(self):
+                    class _Ctx:
+                        def __enter__(self_inner):
+                            return conn
+                        def __exit__(self_inner, *a):
+                            return False
+                    return _Ctx()
+            _semantic_db = _ConnAdapter()
+    except Exception:
+        _semantic_db = None
     for row in rows:
         query = " ".join(str(row["title"]).split())[:200]
+        if _semantic_db is not None:
+            try:
+                from pipeline.niche_semantic import evaluate_topic, is_rejected
+                _ev = evaluate_topic(_semantic_db, args.slug, query)
+                if is_rejected(_ev):
+                    print(f"x fuera de nicho: {query[:70]} ({_ev.get('reason')})")
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                print(f"x guard semántico falló (fail-closed): {query[:70]} ({exc})")
+                continue
         exists = conn.execute(
             """SELECT 1 FROM topic_demand_candidates
                WHERE channel_id = ? AND lower(query) = lower(?)""",

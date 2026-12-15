@@ -94,6 +94,8 @@ def _fresh_state() -> dict:
         "completed_channels": 0,
         "total_channels": 0,
         "deadline_hit": False,
+        # Fase YouTube Studio (horas YPP + suscriptores reales, 0 cuota API).
+        "studio": None,
     }
 
 

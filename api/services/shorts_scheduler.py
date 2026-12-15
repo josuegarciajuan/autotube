@@ -5456,6 +5456,34 @@ def _native_fail(slot_id: int | None, job_id: int | None, reason: str) -> None:
                        slot_id, job_id, e)
 
 
+def _persist_short_niche_meta(short_id: int | None, meta: dict | None,
+                              conn=None) -> None:
+    """Persist semantic niche decision / experiment cohort on a short row."""
+    if not short_id or not meta:
+        return
+    try:
+        decision = str(meta.get("decision") or "")[:32]
+        fit = float(meta.get("fit") or 0.0)
+        stretch = int(meta.get("stretch") or 0)
+        pilar = str(meta.get("pilar") or "")[:120]
+        cohort = str(meta.get("cohort") or "")[:16]
+        sql = (
+            "UPDATE shorts SET niche_decision=?, niche_fit_score=?, "
+            "niche_stretch=?, niche_pilar=?, experiment_cohort=? WHERE id=?"
+        )
+        params = (decision, fit, stretch, pilar, cohort, short_id)
+        if conn is not None:
+            conn.execute(sql, params)
+            return
+        import sqlite3
+        from config.settings import DATABASE_PATH
+        with sqlite3.connect(str(DATABASE_PATH), timeout=15) as _c:
+            _c.execute(sql, params)
+            _c.commit()
+    except Exception as exc:  # noqa: BLE001 — metadata never blocks generation
+        logger.debug("short niche metadata persist failed (short=%s): %s", short_id, exc)
+
+
 def _native_defer_to_target(slot_id: int | None, job_id: int | None,
                             target, reason: str) -> None:
     """Reprogram a native short rendered too early for its franja.
@@ -5728,6 +5756,49 @@ def _dispatch_standalone_short(channel_id: int, channel_slug: str,
             logger.warning("[standalone] Todos los temas descubiertos ya están consumidos para %s", channel_slug)
             return None
 
+        # ── Guardia semántica de nicho (canal2-5, fail-closed) ──
+        try:
+            from config.growth_experiment import is_participant as _is_p_sem_so
+            if _is_p_sem_so(channel_slug):
+                from pipeline.niche_semantic import evaluate_topic as _eval_sem_so
+                _kept_sem = []
+                for _t in topics:
+                    _txt = f"{_t.get('title', '') or ''} {_t.get('tema', '') or ''}".strip()
+                    _ev = _eval_sem_so(_db_s, channel_slug, _txt)
+                    if _ev.get("applied") and not _ev.get("allowed"):
+                        logger.info(
+                            "[standalone] %s: tema fuera de nicho descartado '%s' (%s)",
+                            channel_slug, _txt[:60], _ev.get("reason") or _ev.get("decision"),
+                        )
+                        continue
+                    _t_copy = dict(_t)
+                    if _ev.get("applied"):
+                        _t_copy["_niche_meta"] = {
+                            "decision": str(_ev.get("decision") or ""),
+                            "fit": float(_ev.get("fit") or 0.0),
+                            "stretch": 1 if (
+                                _ev.get("allowed") and _ev.get("decision") == "stretch"
+                            ) else 0,
+                            "pilar": str(_ev.get("pilar") or ""),
+                            "cohort": "experiment" if _ev.get("allowed") else "",
+                        }
+                    _kept_sem.append(_t_copy)
+                topics = _kept_sem
+        except Exception as _sem_so_exc:  # noqa: BLE001
+            try:
+                from config.growth_experiment import is_participant as _is_p_sem_so2
+                if _is_p_sem_so2(channel_slug):
+                    logger.warning(
+                        "[standalone] %s: semantic niche guard error (fail-closed): %s",
+                        channel_slug, _sem_so_exc,
+                    )
+                    topics = []
+            except Exception:
+                pass
+        if not topics:
+            logger.warning("[standalone] Sin temas on-niche para %s", channel_slug)
+            return None
+
         def _classify_topic(candidate):
             from pipeline.content_safety import classify_topic_safety
             return classify_topic_safety(
@@ -5786,6 +5857,7 @@ def _dispatch_standalone_short(channel_id: int, channel_slug: str,
                     job_id=job_id,
                     target_upload_at=target_upload_at,
                     generate_only=generate_only,
+                    niche_meta=topic.get("_niche_meta"),
                 )
             except Exception as exc:  # noqa: BLE001
                 last_error = f"{type(exc).__name__}: {exc}"
@@ -5986,6 +6058,9 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
     MAX_SCRIPT_ATTEMPTS = 3
     conflict_feedback = ""
     script = None
+    _semantic_meta: dict = {
+        "decision": "", "fit": 0.0, "stretch": 0, "pilar": "", "cohort": "",
+    }
     for _attempt in range(MAX_SCRIPT_ATTEMPTS):
         _is_last = (_attempt == MAX_SCRIPT_ATTEMPTS - 1)
         try:
@@ -6254,6 +6329,72 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
             )
             _native_fail(slot_id, job_id, f"contenido no seguro: {_safety.reason}")
             return None
+
+        # ── Guardia semántica de nicho (canal2-5, fail-closed) ──
+        # Se evalúa ANTES de gastar TTS/render. Rechazo → regenerar con
+        # feedback si quedan intentos; si se agotan, el slot falla con motivo.
+        _semantic_meta = {
+            "decision": "", "fit": 0.0, "stretch": 0, "pilar": "", "cohort": "",
+        }
+        try:
+            from config.growth_experiment import is_participant as _is_p_sem
+            if _is_p_sem(channel_slug):
+                from pipeline.niche_semantic import evaluate_topic as _eval_sem
+                _sem_text = f"{_cs_topic} {_cs_title} {_cs_hook}".strip()
+                _ev = _eval_sem(dbx, channel_slug, _sem_text)
+                if _ev.get("applied"):
+                    _sem_decision = str(_ev.get("decision") or "off_niche")
+                    _semantic_meta = {
+                        "decision": _sem_decision,
+                        "fit": float(_ev.get("fit") or 0.0),
+                        "stretch": 1 if (
+                            _ev.get("allowed") and _sem_decision == "stretch"
+                        ) else 0,
+                        "pilar": str(_ev.get("pilar") or ""),
+                        "cohort": "experiment" if _ev.get("allowed") else "",
+                    }
+                    if not _ev.get("allowed"):
+                        if not _is_last:
+                            conflict_feedback = (
+                                f"\n\n❌ RECHAZADO por nicho: el tema "
+                                f"'{_cs_topic[:60]}' no encaja con el nicho del "
+                                f"canal ({_ev.get('reason') or _sem_decision}). "
+                                "Elige un tema de los pilares editoriales del "
+                                "canal, concreto y específico.\n"
+                            )
+                            logger.warning(
+                                "[%s] Tema fuera de nicho (semántico, intento %d/%d): "
+                                "'%s' (%s) — regenerando con feedback",
+                                channel_slug, _attempt + 1, MAX_SCRIPT_ATTEMPTS,
+                                _cs_title[:60], _ev.get("reason") or _sem_decision,
+                            )
+                            continue
+                        logger.warning(
+                            "[%s] Tema fuera de nicho (semántico): '%s' (%s)",
+                            channel_slug, _cs_title[:60],
+                            _ev.get("reason") or _sem_decision,
+                        )
+                        _native_fail(
+                            slot_id, job_id,
+                            f"tema fuera de nicho: {_ev.get('reason') or _sem_decision}",
+                        )
+                        return None
+        except Exception as _sem_exc:  # noqa: BLE001
+            try:
+                from config.growth_experiment import is_participant as _is_p_sem2
+                if _is_p_sem2(channel_slug):
+                    if not _is_last:
+                        conflict_feedback = (
+                            "\n\n❌ RECHAZADO por nicho: no se pudo verificar el "
+                            "tema contra el nicho del canal. Elige un tema de "
+                            "los pilares editoriales del canal.\n"
+                        )
+                        continue
+                    _native_fail(slot_id, job_id,
+                                 "tema fuera de nicho: semantic_guard_error")
+                    return None
+            except Exception:
+                pass
         break  # script válido, título sin conflicto y contenido seguro
 
     _update_short_job_progress(job_id, 10, "script")
@@ -6605,6 +6746,7 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
             logger.error("[%s] Failed to register generated native short: %s", channel_slug, e)
             _native_fail(slot_id, job_id, f"registro de short generado falló: {str(e)[:200]}")
             return None
+        _persist_short_niche_meta(short_id, _semantic_meta)
         # Record assets in short_asset_history for cross-short dedup
         if asset_items:
             try:
@@ -6783,6 +6925,7 @@ def _dispatch_native_short(channel_id: int, channel_slug: str,
     short_id = cursor.lastrowid
     conn.commit()
     conn.close()
+    _persist_short_niche_meta(short_id, _semantic_meta)
 
     # 6b. Record assets in short_asset_history for cross-short dedup
     if asset_items:

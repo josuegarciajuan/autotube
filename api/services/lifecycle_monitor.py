@@ -68,6 +68,10 @@ TASK_TIMEOUTS = {
     # las páginas liberadas de las arenas glibc. Duerme 600s; el timeout cubre
     # un gc.collect() ocasionalmente lento.
     "memory_hygiene": 1800,
+    # Informe semanal del experimento growth (lunes): loop que duerme ~1h y
+    # escribe el informe una vez por semana. Se añade AL FINAL para no desplazar
+    # los entity_id existentes.
+    "growth_experiment_weekly": 90000,
 }
 
 _TASK_HEARTBEATS_MONOTONIC: dict[str, float] = {}

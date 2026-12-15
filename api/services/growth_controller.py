@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
@@ -45,6 +46,55 @@ SHORTS_BONUS_WEEKDAYS = frozenset({0, 2, 5})  # lun, mié, sáb
 
 _REVOKE_DROP_PCT = int(dict(ge.BONUS_REVOKE_RULE).get("kpi_principal_max_drop_pct", 15))
 _REVOKE_WINDOWS = int(dict(ge.BONUS_REVOKE_RULE).get("consecutive_windows", 2))
+TICK_STALE_MIN_DEFAULT = 120
+YPP_STALE_DAYS_DEFAULT = 14
+
+
+def ypp_stale_days() -> float:
+    raw = os.getenv("STUDIO_STATS_STALE_DAYS")
+    try:
+        val = float(raw) if raw not in (None, "") else float(YPP_STALE_DAYS_DEFAULT)
+    except (TypeError, ValueError):
+        val = float(YPP_STALE_DAYS_DEFAULT)
+    return max(1.0, val)
+
+
+def _tick_stale_threshold_min() -> float:
+    raw = os.getenv("GROWTH_EXPERIMENT_TICK_STALE_MIN")
+    try:
+        val = float(raw) if raw is not None and str(raw).strip() != "" else float(TICK_STALE_MIN_DEFAULT)
+    except (TypeError, ValueError):
+        val = float(TICK_STALE_MIN_DEFAULT)
+    return max(1.0, val)
+
+
+def _tick_age_info(last_tick, now) -> dict:
+    """Edad del último tick en minutos + flag de frescura (stale > umbral)."""
+    threshold = _tick_stale_threshold_min()
+    dt = _parse_dt(last_tick)
+    if dt is None:
+        return {
+            "last_tick": last_tick,
+            "tick_age_min": None,
+            "tick_stale": False,
+            "tick_stale_threshold_min": threshold,
+        }
+    age_min = max(0.0, (_now(now) - dt).total_seconds() / 60.0)
+    return {
+        "last_tick": last_tick,
+        "tick_age_min": round(age_min, 1),
+        "tick_stale": bool(age_min > threshold),
+        "tick_stale_threshold_min": threshold,
+    }
+
+
+def _short_drain_active(db) -> bool:
+    """True si ``system_state['short_drain_mode'] == 'true'`` (bloquea bonus shorts)."""
+    try:
+        raw = db.get_system_state("short_drain_mode")
+    except Exception:  # noqa: BLE001
+        return False
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +171,14 @@ def _ensure_state(state: dict) -> dict:
         ch.setdefault("granted_at", None)
         ch.setdefault("revoked_at", None)
         state["ypp"].setdefault(
-            slug, {"hours": None, "confirmed_at": None, "source": None}
+            slug,
+            {
+                "hours": None,
+                "confirmed_at": None,
+                "source": None,
+                "available": None,
+                "reason": None,
+            },
         )
     # Elimina cualquier canal ajeno que se hubiera colado en el estado.
     for slug in list(state["channels"]):
@@ -291,34 +348,77 @@ def _aggregate_reach(db, channel_id: int, yt_ids: list[str]) -> list[dict]:
         return []
 
 
-def _long_ids_between(db, channel_id: int, start: str, end: str) -> list[str]:
-    sql = """SELECT yt_video_id FROM videos
+def _cohort_filter(cohort: str | None, alias: str = "") -> tuple[str, tuple]:
+    """Devuelve (cláusula SQL, params) para filtrar por ``experiment_cohort``.
+
+    ``cohort=None`` no filtra (baseline histórico / baseline congelado).
+    ``cohort="experiment"`` excluye legacy y filas vacías.
+    """
+    if cohort is None:
+        return "", ()
+    col = f"{alias}.experiment_cohort" if alias else "experiment_cohort"
+    return f" AND COALESCE({col}, '') = ?", (str(cohort),)
+
+
+def _long_ids_between(db, channel_id: int, start: str, end: str,
+                      cohort: str | None = None) -> list[str]:
+    clause, cparams = _cohort_filter(cohort)
+    sql = f"""SELECT yt_video_id FROM videos
              WHERE channel_id = ? AND yt_video_id IS NOT NULL
                AND date(coalesce(actual_published_at, published_at,
                                  target_public_at, uploaded_at))
-                   BETWEEN date(?) AND date(?)"""
+                   BETWEEN date(?) AND date(?){clause}"""
     try:
         with db._connect() as conn:
-            rows = conn.execute(sql, (channel_id, start, end)).fetchall()
+            rows = conn.execute(sql, (channel_id, start, end, *cparams)).fetchall()
         return [r["yt_video_id"] for r in rows]
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo leer cohorte long canal %s", channel_id)
         return []
 
 
-def _short_ids_between(db, channel_id: int, start: str, end: str) -> list[str]:
-    sql = """SELECT youtube_id FROM shorts
+def _short_ids_between(db, channel_id: int, start: str, end: str,
+                       cohort: str | None = None) -> list[str]:
+    clause, cparams = _cohort_filter(cohort)
+    sql = f"""SELECT youtube_id FROM shorts
              WHERE channel_id = ? AND youtube_id IS NOT NULL
                AND date(coalesce(actual_published_at, published_at,
                                  publish_at, created_at))
-                   BETWEEN date(?) AND date(?)"""
+                   BETWEEN date(?) AND date(?){clause}"""
     try:
         with db._connect() as conn:
-            rows = conn.execute(sql, (channel_id, start, end)).fetchall()
+            rows = conn.execute(sql, (channel_id, start, end, *cparams)).fetchall()
         return [r["youtube_id"] for r in rows]
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo leer cohorte short canal %s", channel_id)
         return []
+
+
+def _cohort_counts(db, channel_id: int) -> dict:
+    """Recuento por cohorte (separando ``experiment`` de ``legacy``)."""
+    out = {
+        "long": {"experiment": 0, "legacy": 0, "other": 0},
+        "short": {"experiment": 0, "legacy": 0, "other": 0},
+    }
+    try:
+        with db._connect() as conn:
+            for fmt, table in (("long", "videos"), ("short", "shorts")):
+                rows = conn.execute(
+                    f"""SELECT COALESCE(NULLIF(experiment_cohort, ''), '') AS c,
+                               COUNT(*) AS n
+                        FROM {table} WHERE channel_id = ?
+                        GROUP BY COALESCE(NULLIF(experiment_cohort, ''), '')""",
+                    (channel_id,),
+                ).fetchall()
+                for r in rows:
+                    key = str(r["c"] or "")
+                    if key in ("experiment", "legacy"):
+                        out[fmt][key] += int(r["n"] or 0)
+                    else:
+                        out[fmt]["other"] += int(r["n"] or 0)
+    except Exception:  # noqa: BLE001
+        logger.debug("No se pudieron contar cohortes del canal %s", channel_id)
+    return out
 
 
 def _metrics_from_rows(rows: list[dict]) -> dict:
@@ -456,7 +556,10 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
 
     try:
         lm = _metrics_from_rows(
-            _aggregate_reach(db, cid, _long_ids_between(db, cid, start, end))
+            _aggregate_reach(
+                db, cid,
+                _long_ids_between(db, cid, start, end, cohort="experiment"),
+            )
         )
         gate_long = {"passed": False, "reason": None, "metrics": lm, "delta": {}}
         if lm["n"] < 3:
@@ -480,25 +583,51 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
                 "ctr_drop_pct": ctr_drop,
                 "retention_drop_pct": ret_drop,
             }
-            ok = d_impr is not None and d_impr >= float(
+            pct_ok = d_impr is not None and d_impr >= float(
                 long_gates.get("impressions_median_7d_min_delta_pct", 15)
             )
+            # Suelo absoluto (además del +15 % relativo): evita gates falsos
+            # con medianas minúsculas (p.ej. 9 impresiones en canal2).
+            abs_ok = True
+            abs_impr_min = float(long_gates.get("impressions_median_7d_min_abs", 0) or 0)
+            abs_views_min = float(long_gates.get("views_median_7d_min_delta_abs", 0) or 0)
+            impr_abs = round(
+                float(lm["impressions_median"]) - float(baseline["long_impr_median"]), 1
+            )
+            gate_long["delta"]["impressions_abs"] = impr_abs
+            if abs_impr_min > 0 and impr_abs < abs_impr_min:
+                abs_ok = False
+            base_views = float(baseline.get("long_views_median") or 0)
+            if base_views > 0:
+                views_abs = round(float(lm["views_median"]) - base_views, 1)
+                gate_long["delta"]["views_abs"] = views_abs
+                if abs_views_min > 0 and views_abs < abs_views_min:
+                    abs_ok = False
+            ok = pct_ok and abs_ok
             if base_ctr > 0 and ctr_drop is not None:
                 ok = ok and ctr_drop <= float(long_gates.get("ctr_pct_max_drop", 10))
-            if float(baseline.get("long_views_median") or 0) > 0:
+            if base_views > 0:
                 ok = ok and d_views is not None and d_views >= float(
                     long_gates.get("views_median_7d_min_delta_pct", 15)
                 )
             if base_ret > 0 and ret_drop is not None:
                 ok = ok and ret_drop <= float(long_gates.get("retention_pct_max_drop", 10))
             gate_long["passed"] = bool(ok)
+            if not ok:
+                gate_long["reason"] = (
+                    "delta_abs_insuficiente" if (pct_ok and not abs_ok)
+                    else "gate_no_cumplido"
+                )
         result["long"] = gate_long
     except Exception:  # noqa: BLE001
         logger.exception("Fallo evaluando gate long de %s", slug)
 
     try:
         sm = _metrics_from_rows(
-            _aggregate_reach(db, cid, _short_ids_between(db, cid, start, end))
+            _aggregate_reach(
+                db, cid,
+                _short_ids_between(db, cid, start, end, cohort="experiment"),
+            )
         )
         gate_short = {"passed": False, "reason": None, "metrics": sm, "delta": {}}
         if sm["n"] < 3:
@@ -514,10 +643,25 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
                 "impressions_pct": d_impr,
                 "subs_per_1k_pct": subs_delta,
             }
-            ok = d_views is not None and d_views >= float(
+            pct_ok = d_views is not None and d_views >= float(
                 short_gates.get("views_median_7d_min_delta_pct", 15)
             )
-            if float(baseline.get("short_impr_median") or 0) > 0:
+            abs_ok = True
+            abs_impr_min = float(short_gates.get("impressions_median_7d_min_abs", 0) or 0)
+            abs_views_min = float(short_gates.get("views_median_7d_min_delta_abs", 0) or 0)
+            base_short_views = float(baseline["short_views_median"])
+            views_abs = round(float(sm["views_median"]) - base_short_views, 1)
+            gate_short["delta"]["views_abs"] = views_abs
+            if abs_views_min > 0 and views_abs < abs_views_min:
+                abs_ok = False
+            base_short_impr = float(baseline.get("short_impr_median") or 0)
+            if base_short_impr > 0:
+                impr_abs = round(float(sm["impressions_median"]) - base_short_impr, 1)
+                gate_short["delta"]["impressions_abs"] = impr_abs
+                if abs_impr_min > 0 and impr_abs < abs_impr_min:
+                    abs_ok = False
+            ok = pct_ok and abs_ok
+            if base_short_impr > 0:
                 ok = ok and d_impr is not None and d_impr >= float(
                     short_gates.get("impressions_median_7d_min_delta_pct", 15)
                 )
@@ -526,6 +670,11 @@ def evaluate_gates(db, state: dict, slug: str, now=None) -> dict:
                 # "no empeora"
                 ok = ok and float(sm["subs_per_1k"]) >= base_subs
             gate_short["passed"] = bool(ok)
+            if not ok:
+                gate_short["reason"] = (
+                    "delta_abs_insuficiente" if (pct_ok and not abs_ok)
+                    else "gate_no_cumplido"
+                )
         result["short"] = gate_short
     except Exception:  # noqa: BLE001
         logger.exception("Fallo evaluando gate short de %s", slug)
@@ -575,12 +724,26 @@ def _maybe_revoke(state: dict, slug: str, gate: dict, now, at: str) -> bool:
 # ---------------------------------------------------------------------------
 # Acciones de fase (idempotentes)
 # ---------------------------------------------------------------------------
-def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10) -> int:
-    """INSERT mínimo equivalente a ``scripts/seed_longform_topics_from_shorts``."""
+def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10,
+                             slug: str | None = None) -> int:
+    """INSERT mínimo equivalente a ``scripts/seed_longform_topics_from_shorts``.
+
+    Para participantes (canal2-5) los títulos de shorts pasan por la guardia
+    semántica de nicho: un tema off-niche no entra en ``topic_demand_candidates``.
+    """
     inserted = 0
+    if slug is None:
+        try:
+            with db._connect() as conn:
+                row = conn.execute(
+                    "SELECT slug FROM channels WHERE id = ?", (channel_id,)
+                ).fetchone()
+            slug = str(row["slug"] or "") if row else ""
+        except Exception:  # noqa: BLE001
+            slug = ""
     with db._connect() as conn:
         rows = conn.execute(
-            """SELECT s.title, COALESCE(MAX(ss.views), 0) AS views
+            """SELECT s.id AS short_id, s.title, COALESCE(MAX(ss.views), 0) AS views
                FROM shorts s
                LEFT JOIN short_stats ss ON ss.short_id = s.id
                WHERE s.channel_id = ? AND s.youtube_id IS NOT NULL
@@ -590,24 +753,94 @@ def _seed_topics_from_shorts(db, channel_id: int, limit: int = 10) -> int:
                LIMIT ?""",
             (channel_id, max(1, int(limit))),
         ).fetchall()
-        for row in rows:
-            query = " ".join(str(row["title"]).split())[:200]
+    cluster_enabled = True
+    try:
+        from config.growth_experiment import intervention_enabled as _iv_enabled
+        cluster_enabled = bool(_iv_enabled("I-12"))
+    except Exception:  # noqa: BLE001
+        cluster_enabled = True
+    for row in rows:
+        query = " ".join(str(row["title"]).split())[:200]
+        if slug:
+            try:
+                from config.growth_experiment import is_participant
+                from pipeline.niche_semantic import evaluate_topic, is_rejected
+                if is_participant(slug):
+                    ev = evaluate_topic(db, slug, query)
+                    if is_rejected(ev):
+                        logger.info(
+                            "seed_topics_from_shorts: descartado off-niche (%s): %s",
+                            slug, query[:70],
+                        )
+                        continue
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "seed_topics_from_shorts: semantic guard error (%s) — se omite '%s': %s",
+                    slug, query[:60], exc,
+                )
+                continue
+        try:
+            short_id = int(row["short_id"])
+        except Exception:  # noqa: BLE001
+            short_id = None
+        with db._connect() as conn:
+            existing_cols = {
+                r[1] for r in conn.execute(
+                    "PRAGMA table_info('topic_demand_candidates')"
+                )
+            }
+            has_cluster = "experiment_cluster_id" in existing_cols
+            cluster_sel = (
+                "experiment_cluster_id" if has_cluster
+                else "'' AS experiment_cluster_id"
+            )
             exists = conn.execute(
-                """SELECT 1 FROM topic_demand_candidates
-                   WHERE channel_id = ? AND lower(query) = lower(?)""",
+                f"""SELECT 1, {cluster_sel} FROM topic_demand_candidates
+                    WHERE channel_id = ? AND lower(query) = lower(?)""",
                 (channel_id, query),
             ).fetchone()
             if exists:
+                # Idempotente; si existía sin cluster y ahora aplica, lo asocia.
+                cluster_id = (
+                    f"{slug}:short:{short_id}"
+                    if cluster_enabled and slug and short_id is not None else ""
+                )
+                if has_cluster and cluster_id:
+                    try:
+                        existing_cluster = exists[1] if not isinstance(exists, dict) else exists.get("experiment_cluster_id")
+                    except Exception:  # noqa: BLE001
+                        existing_cluster = ""
+                    if not existing_cluster:
+                        conn.execute(
+                            """UPDATE topic_demand_candidates
+                               SET experiment_cluster_id = ?
+                               WHERE channel_id = ? AND lower(query) = lower(?)""",
+                            (cluster_id, channel_id, query),
+                        )
+                        conn.commit()
                 continue
             score = min(1.0, float(row["views"] or 0) / 1000.0)
-            conn.execute(
-                """INSERT INTO topic_demand_candidates
-                   (channel_id, query, source, demand_score, status)
-                   VALUES (?, ?, 'shorts_winner', ?, 'new')""",
-                (channel_id, query, score),
+            cluster_id = (
+                f"{slug}:short:{short_id}"
+                if cluster_enabled and slug and short_id is not None else ""
             )
+            if has_cluster:
+                conn.execute(
+                    """INSERT INTO topic_demand_candidates
+                       (channel_id, query, source, demand_score, status,
+                        experiment_cluster_id)
+                       VALUES (?, ?, 'shorts_winner', ?, 'new', ?)""",
+                    (channel_id, query, score, cluster_id),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO topic_demand_candidates
+                       (channel_id, query, source, demand_score, status)
+                       VALUES (?, ?, 'shorts_winner', ?, 'new')""",
+                    (channel_id, query, score),
+                )
+            conn.commit()
             inserted += 1
-        conn.commit()
     return inserted
 
 
@@ -616,13 +849,22 @@ def _phase_actions(db, state: dict, phase: str, now, at: str, dry_run: bool) -> 
     done = []
     cmap = _channel_map(db)
     if phase == "S2_S3":
+        # Registro declarativo de intervenciones S2–S3 visible en phase_summary.
+        state.setdefault("phase_summary", {})[ "S2_S3" ] = {
+            "updated_at": at,
+            "interventions": ge.s2_s3_interventions(),
+        }
         cid2 = _channel_id(cmap, "canal2")
-        if _record_action(state, phase, "canal2", "seed_topics_from_shorts", at):
+        i06_enabled = ge.intervention_enabled("I-06")
+        if not i06_enabled:
+            done.append({"slug": "canal2", "action": "seed_topics_from_shorts",
+                         "applied": False, "skipped": "kill_switch"})
+        elif _record_action(state, phase, "canal2", "seed_topics_from_shorts", at):
             if dry_run:
                 done.append({"slug": "canal2", "action": "seed_topics_from_shorts", "applied": False})
             else:
                 try:
-                    n = _seed_topics_from_shorts(db, cid2, 10) if cid2 else 0
+                    n = _seed_topics_from_shorts(db, cid2, 10, slug="canal2") if cid2 else 0
                     done.append({"slug": "canal2", "action": "seed_topics_from_shorts", "inserted": n})
                     _add_intervention(
                         state, f"S2_S3 canal2: sembrados {n} temas desde shorts ganadores.", at
@@ -769,6 +1011,45 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
         summary["skipped"] = "no_start"
         return summary
 
+    # ── Frescura del tick (alerta si el loop estuvo >umbral sin correr) ──
+    _prev_tick = state.get("last_tick")
+    _age_info = _tick_age_info(_prev_tick, now_dt)
+    summary["tick_age_min"] = _age_info["tick_age_min"]
+    summary["tick_stale"] = _age_info["tick_stale"]
+    if _age_info["tick_stale"] and not dry_run:
+        logger.warning(
+            "growth experiment tick atrasado: último tick hace %.1f min (umbral %.1f min)",
+            _age_info["tick_age_min"], _age_info["tick_stale_threshold_min"],
+        )
+        try:
+            from api.services.lifecycle_monitor import emit_alert
+            emit_alert(
+                db=db, entity_type="system", entity_id=0,
+                channel_id=None,
+                alert_type="growth_experiment_tick_stale",
+                severity="warning",
+                title="Experimento growth: tick atrasado",
+                message=(
+                    f"El controlador del experimento lleva "
+                    f"{_age_info['tick_age_min']:.0f} min sin ejecutar tick "
+                    f"(último: {_prev_tick}; umbral "
+                    f"{_age_info['tick_stale_threshold_min']:.0f} min)."
+                ),
+                metadata={
+                    "last_tick": _prev_tick,
+                    "age_min": _age_info["tick_age_min"],
+                    "threshold_min": _age_info["tick_stale_threshold_min"],
+                },
+            )
+            _add_intervention(
+                state,
+                f"Tick atrasado detectado: {_age_info['tick_age_min']:.0f} min "
+                f"desde {_prev_tick}.",
+                at,
+            )
+        except Exception as _alert_exc:  # noqa: BLE001
+            logger.debug("No se pudo emitir alerta de tick atrasado: %s", _alert_exc)
+
     # ── Baseline ────────────────────────────────────────────────────────
     _baselines(db, state)
     summary["baseline"] = state.get("baseline")
@@ -795,8 +1076,16 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
     # ── Gates (solo fases de bonus) ─────────────────────────────────────
     if phase in BONUS_PHASES:
         cmap = _channel_map(db)
+        _short_drain = _short_drain_active(db)
         for slug in ge.participants():
             gate = evaluate_gates(db, state, slug, now_dt)
+            if _short_drain and gate["short"].get("passed"):
+                # Salvaguarda S4: no se concede bonus de shorts mientras el
+                # modo drenaje esté activo; se conserva el motivo en el gate.
+                gate["short"]["raw_passed"] = True
+                gate["short"]["drain_blocked"] = True
+                gate["short"]["passed"] = False
+                gate["short"]["reason"] = "short_drain_mode_activo"
             ch = state["channels"][slug]
             ch["gate"] = {"long": gate.get("long"), "short": gate.get("short")}
             ch["last_eval"] = at
@@ -848,8 +1137,14 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 # YPP manual
 # ---------------------------------------------------------------------------
-def set_ypp_hours(db, slug, hours, source=None, note=None) -> dict:
-    """Registra horas YPP confirmadas de un canal participante (lanza si ajeno)."""
+def set_ypp_hours(db, slug, hours, source=None, note=None,
+                  available=True, reason=None, subscribers=None) -> dict:
+    """Registra horas YPP confirmadas de un canal participante (lanza si ajeno).
+
+    ``available``/``reason`` permiten distinguir una lectura válida de una
+    tentativa fallida sin romper el contrato previo (``hours``, ``confirmed_at``,
+    ``source``, ``note``). ``subscribers`` es opcional (dato de Studio).
+    """
     slug = ge.assert_participant(slug)  # ValueError si no participa
     state = load_state(db)
     at = _stamp()
@@ -858,11 +1153,37 @@ def set_ypp_hours(db, slug, hours, source=None, note=None) -> dict:
         "confirmed_at": at,
         "source": source,
         "note": note,
+        "available": bool(available),
+        "reason": reason,
     }
+    if subscribers is not None:
+        try:
+            entry["subscribers"] = int(subscribers)
+        except (TypeError, ValueError):
+            pass
     state["ypp"][slug] = entry
     _add_intervention(state, f"YPP {slug}: {entry['hours']} h (fuente={source}).", at)
     save_state(db, state)
     return entry
+
+
+def _ypp_status_entry(entry, now: datetime) -> dict:
+    """Entrada ypp del estado con frescura (``stale``) y disponibilidad."""
+    e = dict(entry or {})
+    e.setdefault("hours", None)
+    e.setdefault("confirmed_at", None)
+    e.setdefault("source", None)
+    e.setdefault("note", None)
+    e["checked_at"] = e.get("confirmed_at")
+    if "available" not in e:
+        e["available"] = e.get("hours") is not None
+    dt = _parse_dt(e.get("confirmed_at"))
+    e["stale"] = bool(
+        e.get("hours") is not None
+        and dt is not None
+        and (now - dt).total_seconds() > ypp_stale_days() * 86400.0
+    )
+    return e
 
 
 # ---------------------------------------------------------------------------
@@ -899,8 +1220,10 @@ def status(db) -> dict:
             "granted_at": ch.get("granted_at"),
             "revoked_at": ch.get("revoked_at"),
             "last_eval": ch.get("last_eval"),
+            "cohorts": _cohort_counts(db, cid) if cid is not None else None,
         }
     interventions = list(state.get("interventions", []))
+    tick_info = _tick_age_info(state.get("last_tick"), now)
     return {
         "experiment_id": ge.EXPERIMENT_ID,
         "enabled": enabled,
@@ -911,10 +1234,18 @@ def status(db) -> dict:
         "days_elapsed": days,
         "days_remaining": (max(0, EXPERIMENT_DAYS - days) if days is not None else None),
         "completed": bool(state.get("completed")),
+        "last_tick": tick_info["last_tick"],
+        "tick_age_min": tick_info["tick_age_min"],
+        "tick_stale": tick_info["tick_stale"],
+        "tick_stale_threshold_min": tick_info["tick_stale_threshold_min"],
         "baseline": state.get("baseline"),
         "channels": channels,
-        "ypp": {slug: state["ypp"].get(slug) for slug in ge.participants()},
+        "ypp": {
+            slug: _ypp_status_entry(state["ypp"].get(slug), now)
+            for slug in ge.participants()
+        },
         "phase_summary": state.get("phase_summary"),
+        "interventions_s2_s3": ge.s2_s3_interventions(),
         "interventions_recent": list(reversed(interventions))[:10],
         "actions_count": len(state.get("actions", [])),
     }

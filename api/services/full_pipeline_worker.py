@@ -977,17 +977,63 @@ def _maybe_requeue_transient(db, job_id: int, video_id: int,
 
 
 def _persist_niche_metadata(db, video_id: int, orch) -> None:
-    """Persist the soft-niche decision/score for later performance review."""
+    """Persist the niche decision/score (and experiment cohort) for a video.
+
+    Called on EVERY exit of the script phase (success, deferred draft, error) so
+    the decision is never lost. For experiment participants, an accepted new
+    entity is tagged ``experiment``; pre-existing rows already backfilled as
+    ``legacy`` are never overwritten.
+    """
     try:
-        score = float(getattr(orch, "_niche_score", 0.0) or 0.0)
+        score = float(
+            getattr(orch, "_niche_fit", None)
+            if getattr(orch, "_niche_fit", None) is not None
+            else getattr(orch, "_niche_score", 0.0)
+        ) or 0.0
         stretch = 1 if getattr(orch, "_niche_stretch", False) else 0
         decision = str(getattr(orch, "_niche_decision", "") or "")[:32]
+        pilar = str(getattr(orch, "_niche_pilar", "") or "")[:120]
+        cluster_id = str(getattr(orch, "_experiment_cluster_id", "") or "")[:120]
+        try:
+            from config.growth_experiment import is_participant
+            participant = bool(is_participant(getattr(orch, "canal", "")))
+        except Exception:
+            participant = False
+        allowed = decision in ("on_niche", "stretch") and not bool(
+            getattr(orch, "_script_deferred", False)
+        )
         with db._connect() as conn:
-            conn.execute(
-                "UPDATE videos SET niche_fit_score=?, niche_stretch=?, "
-                "niche_decision=? WHERE id=?",
-                (score, stretch, decision, video_id),
-            )
+            try:
+                conn.execute(
+                    "UPDATE videos SET niche_fit_score=?, niche_stretch=?, "
+                    "niche_decision=?, niche_pilar=? WHERE id=?",
+                    (score, stretch, decision, pilar, video_id),
+                )
+            except Exception:
+                # Older/test schemas may lack niche_pilar; keep the legacy columns.
+                conn.execute(
+                    "UPDATE videos SET niche_fit_score=?, niche_stretch=?, "
+                    "niche_decision=? WHERE id=?",
+                    (score, stretch, decision, video_id),
+                )
+            if participant and allowed:
+                try:
+                    conn.execute(
+                        "UPDATE videos SET experiment_cohort='experiment' "
+                        "WHERE id=? AND COALESCE(experiment_cohort, '')=''",
+                        (video_id,),
+                    )
+                except Exception:
+                    pass
+            if cluster_id:
+                try:
+                    conn.execute(
+                        "UPDATE videos SET experiment_cluster_id=? "
+                        "WHERE id=? AND COALESCE(experiment_cluster_id, '')=''",
+                        (cluster_id, video_id),
+                    )
+                except Exception:
+                    pass
             conn.commit()
     except Exception as exc:  # noqa: BLE001 — metadata never blocks generation
         logger.debug("Could not persist niche metadata for video %s: %s", video_id, exc)
@@ -1508,6 +1554,7 @@ def run_job(
                     db.update_job(job_id, status="failed", error_msg=defer_msg[:500])
                     db.update_video(video_id, status="draft", progress_phase="script",
                                     error_message=defer_msg)
+                    _persist_niche_metadata(db, video_id, orch)
                     log_phase_end(db, entity_type='video', entity_id=video_id,
                                   phase='script', channel_id=channel_id,
                                   message='Script diferido por nicho (sin fuentes on-niche)')
@@ -1524,6 +1571,7 @@ def run_job(
                 db.update_job(job_id, status="failed", error_msg=error_msg[:500])
                 db.update_video(video_id, status="error", progress_phase="script",
                                 error_message=error_msg)
+                _persist_niche_metadata(db, video_id, orch)
                 log_phase_error(db, entity_type='video', entity_id=video_id, phase='script',
                                 error=error_msg, channel_id=channel_id)
                 return False

@@ -23,11 +23,20 @@ def db_path() -> str:
     return os.getenv("DATABASE_PATH", str(ROOT / "autotube.db"))
 
 
-def cohort(conn, cid: int, start: str, end: str, fmt: str) -> dict:
+def cohort(conn, cid: int, start: str, end: str, fmt: str,
+           cohort_filter: str = "experiment") -> dict:
     if fmt == "long":
         join = "JOIN videos v ON v.channel_id = r.channel_id AND v.yt_video_id = r.yt_video_id"
+        cohort_col = "COALESCE(v.experiment_cohort, '')"
     else:
         join = "JOIN shorts s ON s.channel_id = r.channel_id AND s.youtube_id = r.yt_video_id"
+        cohort_col = "COALESCE(s.experiment_cohort, '')"
+    if cohort_filter == "all":
+        extra = ""
+        extra_params: tuple = ()
+    else:
+        extra = f" AND {cohort_col} = ?"
+        extra_params = (cohort_filter,)
     rows = conn.execute(
         f"""SELECT r.yt_video_id,
                    SUM(r.impressions) imp, SUM(r.views) views,
@@ -35,16 +44,17 @@ def cohort(conn, cid: int, start: str, end: str, fmt: str) -> dict:
                    SUM(CASE WHEN r.impressions > 0
                             THEN r.impressions * r.impressions_ctr ELSE 0 END) ctr_num
             FROM video_reach_daily r {join}
-            WHERE r.channel_id = ? AND r.date BETWEEN ? AND ?
+            WHERE r.channel_id = ? AND r.date BETWEEN ? AND ?{extra}
             GROUP BY r.yt_video_id""",
-        (cid, start, end),
+        (cid, start, end, *extra_params),
     ).fetchall()
     if not rows:
-        return {"videos": 0}
+        return {"videos": 0, "cohort": cohort_filter}
     imps = [int(r["imp"] or 0) for r in rows]
     total = sum(imps)
     return {
         "videos": len(rows),
+        "cohort": cohort_filter,
         "views": sum(int(r["views"] or 0) for r in rows),
         "impressions": total,
         "median_impressions": median(imps),
@@ -58,6 +68,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--slug", required=True)
     ap.add_argument("--format", choices=["long", "short"], default="long")
+    ap.add_argument("--cohort", choices=["experiment", "legacy", "all"],
+                    default="experiment",
+                    help="Cohorte del experimento (por defecto solo 'experiment')")
     ap.add_argument("--a", required=True, help="START:END")
     ap.add_argument("--b", required=True, help="START:END")
     args = ap.parse_args()
@@ -69,9 +82,9 @@ def main() -> int:
     ch = conn.execute("SELECT id, name FROM channels WHERE slug=?", (args.slug,)).fetchone()
     if not ch:
         raise SystemExit(f"channel {args.slug} not found")
-    print(f"# {ch['name']} — {args.format}\n")
+    print(f"# {ch['name']} — {args.format} — cohort={args.cohort}\n")
     for label, (start, end) in (("A", (a_start, a_end)), ("B", (b_start, b_end))):
-        data = cohort(conn, ch["id"], start, end, args.format)
+        data = cohort(conn, ch["id"], start, end, args.format, cohort_filter=args.cohort)
         print(f"## {label}: {start} → {end}")
         for k, v in data.items():
             print(f"- {k}: {v}")

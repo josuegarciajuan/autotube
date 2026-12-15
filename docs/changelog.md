@@ -1,3 +1,42 @@
+## 2026-12-15 — Experimento de crecimiento: nicho fail-closed, cohortes y YPP desde Studio
+
+Correcciones post-S1 del experimento `growth-identidad-clusters-2026-12`
+(canal2–canal5). Decisión: `docs/adr/ADR-20261215-nicho-fail-closed-cohorte-experimento.md`.
+
+- **Guardia semántica de nicho fail-closed** para canales participantes
+  (`pipeline/niche_semantic.py`): clasificación LLM contra `EDITORIAL_IDENTITY`
+  (`on_niche` / `stretch` / `off_niche`), rechazo de `off_niche`, `stretch` con
+  `fit < 0.5` y de cualquier fallo/timeout (fail-closed); caché persistente
+  `niche_semantic_cache`. Integrada en orquestador, shorts y sembrado; decisión
+  (`niche_pilar`) persistida en drafts, errores y diferidos. Purga de
+  planificación no generada: `scripts/purge_off_niche_planned.py` (dry-run por
+  defecto).
+- **Cohorte `experiment_cohort`** (`experiment` / `legacy` / `''`) en `videos` y
+  `shorts` (migración v77) con backfill sellado. Gates e informes filtran solo
+  `experiment`; lo ya generado se mantiene y sube como `legacy`.
+- **Salvaguardas de gates y controlador:** suelos absolutos de mediana
+  (`LONGFORM_BONUS_GATES`, `SHORTS_BONUS_GATES`), bloqueo del bonus de shorts con
+  `short_drain_mode`, frescura del tick (`last_tick`, `tick_age_min`,
+  `tick_stale`, alerta `growth_experiment_tick_stale`) y CLI `--status` con
+  `status_source` (`env|api|dropin|local`).
+- **Tablero e informe semanal automáticos:** `api/services/growth_weekly.py`,
+  `GET /api/growth-experiment/dashboard`, `scripts/growth_experiment_weekly.py`
+  y loop lunes `growth_experiment_weekly` →
+  `reports/growth-experiment-weekly-<YYYY-WW>.md`.
+- **Intervenciones S2–S3 declarativas** (`S2_S3_INTERVENTIONS`,
+  `GET /api/growth-experiment/interventions`): I-06 (`shorts_winner` al
+  orquestador) e I-12 (`experiment_cluster_id`, migración v78) automáticas;
+  I-09 activa (canal4 10–18 min); I-07/I-08/I-11 manuales con procedimiento.
+- **Lectura de horas YPP reales desde YouTube Studio** vía Playwright
+  (`pipeline/yt_studio_stats.py`, `system_state['studio_stats_<slug>']`), fase
+  final de «Recolectar stats» con `source='studio'`, frescura 14 días y sin
+  sobrescribir si falla; `GET /api/growth-experiment/studio-stats`,
+  `scripts/collect_yt_studio_stats.py`, `scripts/ypp_hours_compare.py`. El
+  tablero y la proyección YPP usan solo horas Studio, nunca mezcladas con la
+  aproximación de Analytics.
+- Docs actualizadas: `docs/growth-experiment-2026-12/{README,02-registro-intervenciones,03-seguimiento,04-informe-final,05-automatizacion,06-studio-stats}.md`,
+  `docs/experiments/README.md`.
+
 ## 2026-12-02 — Calidad de vídeo y packaging: narración, escenas, thumbnails y títulos
 
 Diagnóstico (3 mesas de expertos + datos de 30 guiones, 60 miniaturas y CTR real)

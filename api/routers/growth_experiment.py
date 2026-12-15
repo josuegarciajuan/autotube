@@ -18,7 +18,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.deps import get_db
-from api.services import growth_controller
+from api.services import growth_controller, growth_weekly
+from config import growth_experiment as ge
 
 logger = logging.getLogger("autotube.growth_experiment.api")
 
@@ -44,6 +45,45 @@ class PhaseBody(BaseModel):
 def get_status():
     db = get_db()
     return growth_controller.status(db)
+
+
+@router.get("/dashboard")
+def get_dashboard(end: str | None = None):
+    """Tablero semanal (canal2-5, datos cerrados a 72 h, exp vs legacy)."""
+    db = get_db()
+    try:
+        return growth_weekly.build_dashboard(db, end=end)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Fecha inválida: {exc}")
+
+
+@router.get("/studio-stats")
+def get_studio_stats():
+    """Última lectura de YouTube Studio por canal participante (0 cuota).
+
+    Incluye ``source``, ``checked_at``, ``stale`` (>14 días), ``available`` y
+    ``reason``. No sobrescribe valores previos cuando la lectura falló.
+    """
+    from pipeline.yt_studio_stats import get_stored_studio_stats
+    db = get_db()
+    return {
+        "ok": True,
+        "channels": {
+            slug: get_stored_studio_stats(db, slug) for slug in ge.participants()
+        },
+    }
+
+
+@router.get("/interventions")
+def get_interventions():
+    """Registro declarativo S2–S3 (I-06..I-12) con estado de implementación."""
+    db = get_db()
+    st = growth_controller.status(db)
+    return {
+        "experiment_id": st.get("experiment_id"),
+        "phase": st.get("phase"),
+        "interventions": st.get("interventions_s2_s3") or ge.s2_s3_interventions(),
+    }
 
 
 @router.post("/tick")

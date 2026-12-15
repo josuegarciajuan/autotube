@@ -38,12 +38,14 @@ def _schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE videos (
             id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER,
             yt_video_id TEXT, actual_published_at TEXT, published_at TEXT,
-            target_public_at TEXT, uploaded_at TEXT, created_at TEXT
+            target_public_at TEXT, uploaded_at TEXT, created_at TEXT,
+            experiment_cohort TEXT DEFAULT ''
         );
         CREATE TABLE shorts (
             id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER,
             youtube_id TEXT, actual_published_at TEXT, published_at TEXT,
-            publish_at TEXT, created_at TEXT, title TEXT, status TEXT DEFAULT 'published'
+            publish_at TEXT, created_at TEXT, title TEXT,
+            status TEXT DEFAULT 'published', experiment_cohort TEXT DEFAULT ''
         );
         CREATE TABLE short_stats (
             id INTEGER PRIMARY KEY AUTOINCREMENT, short_id INTEGER, yt_video_id TEXT,
@@ -202,20 +204,22 @@ def test_run_tick_s1_no_bonus_and_idempotent(tmp_path, enabled):
 # ---------------------------------------------------------------------------
 # S4_S6: gates sin muestra NO conceden; con muestra sí; cadencia por día
 # ---------------------------------------------------------------------------
-def _seed_good_cohort(conn, channel_id, now, prefix="C"):
+def _seed_good_cohort(conn, channel_id, now, prefix="C", cohort="experiment"):
     pub = (now - timedelta(days=10)).date().isoformat()
     for i in range(3):
         yt = f"{prefix}L{i}"
         conn.execute(
-            "INSERT INTO videos(channel_id, yt_video_id, published_at) VALUES (?,?,?)",
-            (channel_id, yt, pub),
+            "INSERT INTO videos(channel_id, yt_video_id, published_at, experiment_cohort) "
+            "VALUES (?,?,?,?)",
+            (channel_id, yt, pub, cohort),
         )
         _seed_reach(conn, channel_id, yt, pub, 2000, 5.0, 200, 0, 50)
     for i in range(3):
         yt = f"{prefix}S{i}"
         conn.execute(
-            "INSERT INTO shorts(channel_id, youtube_id, published_at, title) VALUES (?,?,?,?)",
-            (channel_id, yt, pub, f"cshort {i}"),
+            "INSERT INTO shorts(channel_id, youtube_id, published_at, title, experiment_cohort) "
+            "VALUES (?,?,?,?,?)",
+            (channel_id, yt, pub, f"cshort {i}", cohort),
         )
         _seed_reach(conn, channel_id, yt, pub, 10000, 0, 2000, 20, 0)
 
@@ -294,8 +298,9 @@ def test_revoke_restores_baseline(tmp_path, enabled):
     for i in range(3):
         yt = f"D{i}"
         conn.execute(
-            "INSERT INTO videos(channel_id, yt_video_id, published_at) VALUES (?,?,?)",
-            (1, yt, pub),
+            "INSERT INTO videos(channel_id, yt_video_id, published_at, experiment_cohort) "
+            "VALUES (?,?,?,?)",
+            (1, yt, pub, "experiment"),
         )
         _seed_reach(conn, 1, yt, pub, 500, 5.0, 100, 0, 50)
     conn.commit()
@@ -373,3 +378,181 @@ def test_status_is_read_only(tmp_path):
     after = conn.execute("SELECT COUNT(*) FROM system_state").fetchone()[0]
     conn.close()
     assert after == before
+
+
+# ---------------------------------------------------------------------------
+# Cohorte legacy excluida de gates (solo experiment_cohort='experiment')
+# ---------------------------------------------------------------------------
+def test_gates_ignore_legacy_cohort(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    now = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    state = gc.load_state(db)
+    state["baseline"]["canal2"] = {
+        "long_impr_median": 1000, "long_ctr_pct": 5.0, "long_views_median": 100,
+        "long_retention_pct": 50, "short_views_median": 1000, "short_subs_per_1k": 10,
+        "short_impr_median": 5000, "short_retention_pct": 0,
+        "longs_per_day": 2, "shorts_per_day": 3,
+    }
+    gc.save_state(db, state)
+    conn = sqlite3.connect(path)
+    # Solo legacy en la ventana de gates (aunque con métricas buenas) → sin_muestra.
+    _seed_good_cohort(conn, 1, now, prefix="OLD", cohort="legacy")
+    conn.commit()
+    conn.close()
+    gate = gc.evaluate_gates(db, gc.load_state(db), "canal2", now=now)
+    assert gate["long"]["passed"] is False
+    assert gate["long"]["reason"] == "sin_muestra"
+    assert gate["short"]["passed"] is False
+    assert gate["short"]["reason"] == "sin_muestra"
+
+
+def test_gates_count_only_experiment_not_legacy(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    now = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    state = gc.load_state(db)
+    state["baseline"]["canal2"] = {
+        "long_impr_median": 1000, "long_ctr_pct": 5.0, "long_views_median": 100,
+        "long_retention_pct": 50, "short_views_median": 1000, "short_subs_per_1k": 10,
+        "short_impr_median": 5000, "short_retention_pct": 0,
+        "longs_per_day": 2, "shorts_per_day": 3,
+    }
+    gc.save_state(db, state)
+    conn = sqlite3.connect(path)
+    _seed_good_cohort(conn, 1, now, prefix="EXP", cohort="experiment")
+    # Legacy con métricas malísimas no debe hundir la mediana experiment.
+    _seed_good_cohort(conn, 1, now, prefix="LEG", cohort="legacy")
+    conn.execute("UPDATE video_reach_daily SET impressions=1, views=1 WHERE yt_video_id LIKE 'LEG%'")
+    conn.execute("UPDATE video_reach_daily SET views=1 WHERE yt_video_id LIKE 'LEG%'")
+    conn.commit()
+    conn.close()
+    gate = gc.evaluate_gates(db, gc.load_state(db), "canal2", now=now)
+    assert gate["long"]["passed"] is True
+    assert gate["long"]["metrics"]["n"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Salvaguardas S4: suelo absoluto, drenaje de shorts, frescura del tick
+# ---------------------------------------------------------------------------
+def _seed_cohort_metrics(conn, channel_id, now, prefix, imps, ctr, views, ret):
+    pub = (now - timedelta(days=10)).date().isoformat()
+    for i in range(3):
+        yt = f"{prefix}{i}"
+        conn.execute(
+            "INSERT INTO videos(channel_id, yt_video_id, published_at, experiment_cohort) "
+            "VALUES (?,?,?, 'experiment')",
+            (channel_id, yt, pub),
+        )
+        _seed_reach(conn, channel_id, yt, pub, imps, ctr, views, 0, ret)
+
+
+def test_long_gate_absolute_floor_blocks_tiny_median(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    now = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    state = gc.load_state(db)
+    state["baseline"]["canal2"] = {
+        "long_impr_median": 9.0, "long_ctr_pct": 2.39, "long_views_median": 1.0,
+        "long_retention_pct": 36.6, "short_views_median": 380.0,
+        "short_subs_per_1k": 1.73, "short_impr_median": 53.0,
+        "short_retention_pct": 51.9, "longs_per_day": 2, "shorts_per_day": 3,
+    }
+    gc.save_state(db, state)
+    conn = sqlite3.connect(path)
+    # +33 % de 9 → 12 impresiones, pero absoluto +3 < suelo 50.
+    _seed_cohort_metrics(conn, 1, now, "TINY", 12, 2.39, 2, 36.6)
+    conn.commit()
+    conn.close()
+    gate = gc.evaluate_gates(db, gc.load_state(db), "canal2", now=now)
+    assert gate["long"]["passed"] is False
+    assert gate["long"]["reason"] == "delta_abs_insuficiente"
+    assert gate["long"]["delta"]["impressions_abs"] == 3.0
+
+
+def test_long_gate_absolute_floor_does_not_block_canal5_normal_case(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    now = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    state = gc.load_state(db)
+    state["baseline"]["canal5"] = {
+        "long_impr_median": 578.5, "long_ctr_pct": 1.21, "long_views_median": 11.0,
+        "long_retention_pct": 25.8, "short_views_median": 86.5,
+        "short_subs_per_1k": 0.8, "short_impr_median": 54.0,
+        "short_retention_pct": 29.3, "longs_per_day": 2, "shorts_per_day": 3,
+    }
+    gc.save_state(db, state)
+    conn = sqlite3.connect(path)
+    _seed_cohort_metrics(conn, 4, now, "C5", 700, 1.21, 14, 25.8)
+    conn.commit()
+    conn.close()
+    gate = gc.evaluate_gates(db, gc.load_state(db), "canal5", now=now)
+    assert gate["long"]["passed"] is True
+
+
+def test_short_drain_mode_blocks_shorts_bonus(tmp_path, enabled):
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    conn = sqlite3.connect(path)
+    _seed_baseline_long(conn, 1, "B", "2025-12-15")
+    _seed_baseline_short(conn, 1, "B", "2025-12-15")
+    now = datetime(2026, 1, 27, 12, 0, tzinfo=timezone.utc)
+    _seed_good_cohort(conn, 1, now)
+    conn.commit()
+    conn.close()
+    db.set_system_state("short_drain_mode", "true")
+
+    summary = gc.run_tick(db, now=now, dry_run=False)
+    assert summary["phase"] == "S4_S6"
+    granted = {(g["slug"], g["format"]) for g in summary["granted"]}
+    assert ("canal2", "longs") in granted
+    assert ("canal2", "shorts") not in granted
+    state = gc.load_state(db)
+    ch = state["channels"]["canal2"]
+    assert ch["bonus"]["shorts"] is False
+    assert ch["gate"]["short"]["reason"] == "short_drain_mode_activo"
+    assert ch["gate"]["short"].get("drain_blocked") is True
+    assert ch["gate"]["short"].get("raw_passed") is True
+    assert summary["gates"]["canal2"]["short_reason"] == "short_drain_mode_activo"
+
+
+def test_status_exposes_tick_freshness(tmp_path):
+    db, _ = _make_db(tmp_path)
+    _set_started(db)
+    state = gc.load_state(db)
+    state["last_tick"] = "2020-01-01T00:00:00"
+    gc.save_state(db, state)
+    st = gc.status(db)
+    assert st["last_tick"] == "2020-01-01T00:00:00"
+    assert st["tick_age_min"] is not None and st["tick_age_min"] > 120
+    assert st["tick_stale"] is True
+
+
+def test_cli_status_uses_api_then_dropin(monkeypatch, tmp_path):
+    from scripts import growth_experiment_control as cli
+
+    db, _ = _make_db(tmp_path)
+    _set_started(db)
+    monkeypatch.delenv("GROWTH_EXPERIMENT_ENABLED", raising=False)
+    monkeypatch.setattr(
+        cli, "_fetch_api_status", lambda timeout=3.0: {"enabled": True, "phase": "S4_S6"}
+    )
+    st = cli._status_live(db, gc)
+    assert st["enabled"] is True
+    assert st["status_source"] == "api"
+
+    monkeypatch.setattr(cli, "_fetch_api_status", lambda timeout=3.0: None)
+    dropin = tmp_path / "30-growth-experiment.conf"
+    dropin.write_text(
+        "[Service]\nEnvironment=GROWTH_EXPERIMENT_ENABLED=true\n", encoding="utf-8"
+    )
+    _orig_read_dropin = cli._read_dropin_enabled
+    monkeypatch.setattr(
+        cli, "_read_dropin_enabled",
+        lambda path=cli.DROPIN_PATH: _orig_read_dropin(dropin),
+    )
+    from config import growth_experiment as ge2
+    monkeypatch.setattr(ge2, "EXPERIMENT_ENABLED", False)
+    st2 = cli._status_live(db, gc)
+    assert st2["enabled"] is True
+    assert st2["status_source"] == "dropin"

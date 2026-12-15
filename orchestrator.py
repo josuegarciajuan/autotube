@@ -103,8 +103,12 @@ class PipelineOrchestrator:
         self._last_ranking: list = []  # Fase 4: desglose del último ranking
         # Soft niche guard state (persisted by the worker).
         self._niche_score: float = 0.0
+        self._niche_fit: float = 0.0
         self._niche_stretch: bool = False
         self._niche_decision: str = ""
+        self._niche_pilar: str = ""
+        self._niche_reason: str = ""
+        self._experiment_cluster_id: str = ""
 
         # Load config via bridge (DB-aware) or fall back to Python module
         if canal not in CHANNEL_CONFIGS:
@@ -606,6 +610,7 @@ class PipelineOrchestrator:
         self._script_deferred = False
         # Motivo detallado del último fallo de generación de guion (diagnóstico).
         self._script_failure_reason = ""
+        self._experiment_cluster_id = ""
 
         # ── Fase 2/3: seeding de demanda en TODAS las rutas (0 cuota) ──
         # Antes solo se ejecutaba en la ruta normal; viral y maratón salían por
@@ -639,6 +644,7 @@ class PipelineOrchestrator:
         except (TypeError, ValueError):
             _pool = 12
         content_items = self.db.get_unused_content(canal=self.canal, limit=_pool)
+        _had_scraped_content = bool(content_items)
         if not content_items:
             # Fallback por demanda de búsqueda (Fase 2, 0 cuota): cubre el caso de
             # scrapers externos bloqueados (Reddit 403/429, Atlas Obscura 403,
@@ -650,7 +656,45 @@ class PipelineOrchestrator:
                 logger.warning(
                     "[%s] Sin fuentes scrapeadas — usando %d candidato(s) de "
                     "demanda de búsqueda como respaldo", self.canal, len(content_items))
+        # ── I-06: largos sembrados desde shorts ganadores ──────────────
+        # Si había fuentes scrapeadas, se añaden ADEMÁS los temas sembrados
+        # desde shorts (topic_demand_candidates source='shorts_winner') para que
+        # no queden inertes en la tabla. El ranking y el guard semántico siguen
+        # aplicando después.
+        if _had_scraped_content:
+            try:
+                from config.growth_experiment import intervention_enabled as _iv_en
+                _i06_on = bool(_iv_en("I-06"))
+            except Exception:  # noqa: BLE001
+                _i06_on = True
+            if _i06_on:
+                _shorts_items = self._shorts_winner_items(limit=3)
+                if _shorts_items:
+                    _existing = {
+                        " ".join(str((ci.get("title") or ci.get("text") or "")).lower().split())
+                        for ci in content_items
+                    }
+                    _extra = [
+                        it for it in _shorts_items
+                        if " ".join(str(it.get("title") or "").lower().split()) not in _existing
+                    ]
+                    if _extra:
+                        content_items = _extra + content_items
+                        logger.info(
+                            "[%s] I-06: añadidos %d tema(s) sembrado(s) desde shorts ganadores",
+                            self.canal, len(_extra),
+                        )
         if not content_items:
+            if getattr(self, "_last_demand_all_off_niche", False):
+                logger.warning(
+                    "[%s] Sin fuentes y todos los candidatos de demanda son "
+                    "off-niche (semántico) — difiriendo", self.canal,
+                )
+                self._emit_niche_defer_alert("candidatos de demanda off-niche")
+                if not self._niche_decision:
+                    self._niche_decision = "off_niche"
+                self._script_deferred = True
+                return None
             logger.warning(f"[{self.canal}] No unused content available for script generation")
             self.db.log_pipeline(self.canal, "script", "skipped",
                                  "No unused content")
@@ -748,6 +792,60 @@ class PipelineOrchestrator:
         except Exception as _ng_exc:  # noqa: BLE001
             logger.warning(f"[{self.canal}] niche-guard error (fail-open): {_ng_exc}")
 
+        # ── W4bis: guardia SEMÁNTICA de nicho (canal2-5, fail-closed) ──
+        # El guard de tokens no detecta deriva de nicho (p.ej. "psicología"
+        # genérica en canal5). Para participantes del experimento se clasifica
+        # cada candidato con EDITORIAL_IDENTITY; un rechazo o un fallo del
+        # clasificador descarta el candidato. Si no queda ninguno se DIFIERE.
+        try:
+            from config.growth_experiment import is_participant as _is_growth_participant
+            _sem_participant = bool(_is_growth_participant(self.canal))
+        except Exception:
+            _sem_participant = False
+        if _sem_participant and content_items:
+            _sem_kept = []
+            _sem_rejected = 0
+            _sem_last_reject = None
+            for _ci in content_items:
+                _ctext = f"{_ci.get('title') or ''} {_ci.get('text') or ''}"[:400]
+                _ev = self._semantic_niche_eval(_ctext)
+                if _ev.get("applied") and not _ev.get("allowed"):
+                    _sem_rejected += 1
+                    _sem_last_reject = _ev
+                    try:
+                        self.db.mark_content_used(_ci.get("id"))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                _sem_kept.append(_ci)
+            content_items = _sem_kept
+            if _sem_last_reject is not None:
+                self._set_niche_state_from_eval(_sem_last_reject)
+            if not content_items:
+                _demand_fallback = self._demand_items_as_content(limit=_pool)
+                for _ci in _demand_fallback:
+                    _ctext = f"{_ci.get('title') or ''} {_ci.get('text') or ''}"[:400]
+                    _ev = self._semantic_niche_eval(_ctext)
+                    if _ev.get("applied") and not _ev.get("allowed"):
+                        self._set_niche_state_from_eval(_ev)
+                        continue
+                    content_items.append(_ci)
+            if not content_items:
+                logger.warning(
+                    "[%s] niche-guard semántico: sin fuentes on-niche — difiriendo",
+                    self.canal,
+                )
+                self._emit_niche_defer_alert("sin fuentes on-niche (semántico)")
+                if not self._niche_decision:
+                    self._niche_decision = "off_niche"
+                self._script_deferred = True
+                return None
+            if _sem_rejected:
+                logger.info(
+                    "[%s] niche-guard semántico: %d fuente(s) fuera de nicho descartadas",
+                    self.canal, _sem_rejected,
+                )
+
         # ── Anti-strike: filtro de seguridad de contenido ─────────────
         # Rechaza temas sensibles (menores, autolesión, claims médicos, violencia
         # gráfica, desinformación sanitaria) antes de guionar. Itera sobre los
@@ -837,6 +935,9 @@ class PipelineOrchestrator:
         # ── Marca de consumo del candidato de demanda (evita repetición) ──
         if content_item.get("source") == "topic_demand" and content_item.get("demand_query"):
             try:
+                self._experiment_cluster_id = str(
+                    content_item.get("experiment_cluster_id") or ""
+                )
                 _cid = self._get_channel_id()
                 if _cid is not None:
                     self.db.mark_topic_demand_used(_cid, content_item["demand_query"])
@@ -1124,16 +1225,62 @@ class PipelineOrchestrator:
             logger.debug("[%s] niche quota check failed (fail-open): %s", self.canal, exc)
             return True
 
+    def _semantic_niche_eval(self, text: str) -> dict:
+        """Evalúa el nicho semánticamente (fail-closed para canal2-5)."""
+        try:
+            from pipeline.niche_semantic import evaluate_topic
+            return evaluate_topic(self.db, getattr(self, "canal", ""), text)
+        except Exception as _exc:  # noqa: BLE001
+            logger.warning("[%s] semantic niche guard error: %s", self.canal, _exc)
+            try:
+                from config.growth_experiment import is_participant, EXPERIMENT_SLUGS
+                if is_participant(getattr(self, "canal", "")):
+                    return {
+                        "applied": True, "allowed": False, "decision": "off_niche",
+                        "fit": 0.0, "pilar": None,
+                        "reason": "semantic_guard_error", "cached": False,
+                    }
+            except Exception:
+                pass
+            return {
+                "applied": False, "allowed": True, "decision": "",
+                "fit": None, "pilar": None, "reason": "no_participante",
+                "cached": False,
+            }
+
+    def _set_niche_state_from_eval(self, ev: dict) -> None:
+        if not ev:
+            return
+        try:
+            fit = float(ev.get("fit") or 0.0)
+        except (TypeError, ValueError):
+            fit = 0.0
+        self._niche_score = fit
+        self._niche_fit = fit
+        self._niche_pilar = str(ev.get("pilar") or "")
+        self._niche_reason = str(ev.get("reason") or "")
+        if ev.get("allowed"):
+            decision = str(ev.get("decision") or "on_niche")
+        else:
+            decision = "off_niche"
+        self._niche_decision = decision
+        self._niche_stretch = bool(
+            ev.get("allowed") and decision == "stretch"
+        )
+
     def _defer_if_off_niche(self, result) -> bool:
         """Difiere un guion fuera de nicho; en modo soft permite adyacentes.
 
         - ``on_niche``: se publica.
         - ``stretch`` y queda cupo semanal: se publica marcado como exploración.
         - ``off_niche`` o sin cupo: se difiere (no se publica random).
+
+        Para participantes del experimento (canal2-5) se aplica además la
+        guardia semántica fail-closed: ``off_niche``, ``stretch`` con
+        ``fit < NICHE_SEMANTIC_STRETCH_MIN_FIT`` o fallo del clasificador se
+        difieren.
         """
         if not result or self.db is None:
-            return False
-        if not bool(getattr(self.config, "NICHE_GUARD_STRICT", False)):
             return False
         title = (result.get("viral_original_title")
                  or result.get("titulo")
@@ -1141,29 +1288,73 @@ class PipelineOrchestrator:
         if not title:
             return False
         try:
-            from pipeline.niche_guard import is_on_niche, niche_decision
-            # Keep the legacy hook for callers/tests that monkeypatch
-            # is_on_niche; soft mode only refines an already-allowed theme.
-            if not is_on_niche(str(title), self.config):
-                decision, score = "off_niche", 0.0
-            else:
-                decision, score = niche_decision(str(title), self.config)
-        except Exception:  # noqa: BLE001 — fail-open
+            from config.growth_experiment import is_participant
+            participant = bool(is_participant(getattr(self, "canal", "")))
+        except Exception:
+            participant = False
+        strict = bool(getattr(self.config, "NICHE_GUARD_STRICT", False))
+        if not strict and not participant:
             return False
-        self._niche_score = float(score or 0.0)
+        decision, score = "on_niche", 0.0
+        if strict:
+            try:
+                from pipeline.niche_guard import is_on_niche, niche_decision
+                # Keep the legacy hook for callers/tests that monkeypatch
+                # is_on_niche; soft mode only refines an already-allowed theme.
+                if not is_on_niche(str(title), self.config):
+                    decision, score = "off_niche", 0.0
+                else:
+                    decision, score = niche_decision(str(title), self.config)
+            except Exception:  # noqa: BLE001
+                if not participant:
+                    return False  # legacy fail-open for non-participants
+                decision, score = "", 0.0
+        sem = self._semantic_niche_eval(str(title)) if participant else None
+        if sem and sem.get("applied"):
+            self._set_niche_state_from_eval(sem)
+            if not sem.get("allowed"):
+                logger.warning(
+                    "[%s] Tema fuera de nicho (semántico, fit=%.2f, pilar=%s) — "
+                    "guion diferido: '%s' (%s)",
+                    self.canal, float(sem.get("fit") or 0.0),
+                    sem.get("pilar") or "-", str(title)[:90],
+                    sem.get("reason") or "",
+                )
+                self._emit_niche_defer_alert("tema fuera de nicho (semántico)")
+                self._script_deferred = True
+                return True
+            if decision == "off_niche":
+                self._niche_decision = "off_niche"
+                self._niche_stretch = False
+                logger.warning(
+                    "[%s] Tema fuera de nicho (veto de nicho) — guion diferido: '%s'",
+                    self.canal, str(title)[:90],
+                )
+                self._emit_niche_defer_alert("tema fuera de nicho")
+                self._script_deferred = True
+                return True
+            sem_decision = str(sem.get("decision") or "on_niche")
+            decision = "stretch" if (
+                sem_decision == "stretch" or decision == "stretch"
+            ) else "on_niche"
+        else:
+            self._niche_score = float(score or 0.0)
+            self._niche_fit = float(score or 0.0)
         self._niche_decision = decision
         if decision == "on_niche":
+            self._niche_stretch = False
             return False
         if decision == "stretch" and self._niche_exploration_allowed():
             self._niche_stretch = True
             logger.info(
                 "[%s] niche stretch allowed (score=%.2f): '%s'",
-                self.canal, score, str(title)[:90],
+                self.canal, self._niche_score, str(title)[:90],
             )
             return False
+        self._niche_stretch = False
         logger.warning(
             "[%s] Tema fuera de nicho (%s, score=%.2f) — guion diferido: '%s'",
-            self.canal, decision, score, str(title)[:90])
+            self.canal, decision, self._niche_score, str(title)[:90])
         self._emit_niche_defer_alert("tema fuera de nicho")
         self._script_deferred = True
         return True
@@ -2733,9 +2924,15 @@ class PipelineOrchestrator:
         vía ``mark_topic_demand_used``.
         """
         items: list[dict] = []
+        _rejected = 0
         for c in (getattr(self, "_demand_candidates", []) or []):
             q = " ".join(str(c.get("query") or "").split())
             if not q:
+                continue
+            _ev = self._semantic_niche_eval(q)
+            if _ev.get("applied") and not _ev.get("allowed"):
+                _rejected += 1
+                self._set_niche_state_from_eval(_ev)
                 continue
             items.append({
                 "id": None,
@@ -2746,15 +2943,87 @@ class PipelineOrchestrator:
                 "subreddit": None,
                 "score": float(c.get("demand_score") or 0.0),
                 "demand_query": q,
+                "experiment_cluster_id": str(c.get("experiment_cluster_id") or ""),
+            })
+            if len(items) >= limit:
+                break
+        if _rejected and not items:
+            self._last_demand_all_off_niche = True
+        else:
+            self._last_demand_all_off_niche = False
+        return items
+
+    def _shorts_winner_items(self, limit: int = 3) -> list[dict]:
+        """I-06: content_items a partir de candidatos sembrados desde shorts."""
+        items: list[dict] = []
+        for c in (getattr(self, "_demand_candidates", []) or []):
+            if str(c.get("source") or "") != "shorts_winner":
+                continue
+            q = " ".join(str(c.get("query") or "").split())
+            if not q:
+                continue
+            _ev = self._semantic_niche_eval(q)
+            if _ev.get("applied") and not _ev.get("allowed"):
+                self._set_niche_state_from_eval(_ev)
+                continue
+            items.append({
+                "id": None,
+                "source": "topic_demand",
+                "url": "",
+                "title": q[:200],
+                "text": q,
+                "subreddit": None,
+                "score": float(c.get("demand_score") or 0.0),
+                "demand_query": q,
+                "experiment_cluster_id": str(c.get("experiment_cluster_id") or ""),
             })
             if len(items) >= limit:
                 break
         return items
 
+    def _load_persisted_demand_candidates(self) -> list[dict]:
+        """Lee candidatos ``new`` ya persistidos en ``topic_demand_candidates``.
+
+        Sin esto los temas sembrados por ``_seed_topics_from_shorts`` (I-06)
+        quedaban en la tabla y nunca llegaban al guion.
+        """
+        try:
+            cid = self._get_channel_id()
+            if cid is None or not hasattr(self.db, "get_recent_topic_demand_candidates"):
+                return []
+            rows = self.db.get_recent_topic_demand_candidates(
+                cid, limit=50, min_score=0.0
+            ) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] persisted demand candidates error: %s", self.canal, exc)
+            return []
+        out: list[dict] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                try:
+                    r = dict(r)
+                except Exception:  # noqa: BLE001
+                    continue
+            status = str(r.get("status") or "new").strip().lower()
+            if status == "used":
+                continue
+            q = " ".join(str(r.get("query") or "").split())
+            if not q:
+                continue
+            out.append({
+                "query": q,
+                "source": str(r.get("source") or "autocomplete"),
+                "demand_score": float(r.get("demand_score") or 0.0),
+                "experiment_cluster_id": str(r.get("experiment_cluster_id") or ""),
+            })
+        return out
+
     def _seed_topics_from_demand(self) -> list[dict]:
         """Fase 2: recolecta y persiste candidatos de tema por demanda de búsqueda.
 
         0 cuota (autocompletado público). Fail-open: sin red no cambia nada.
+        Incluye los candidatos ya persistidos (p. ej. ``shorts_winner``) para
+        que lleguen a la selección de guion.
         """
         try:
             from pipeline.topic_seeding import seed_channel
@@ -2763,8 +3032,37 @@ class PipelineOrchestrator:
             if cid is None or cfg is None:
                 self._demand_candidates = []
                 return []
-            candidates = seed_channel(self.db, cid, cfg, persist=True)
-            self._demand_candidates = candidates
+            try:
+                candidates = seed_channel(self.db, cid, cfg, persist=True) or []
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[{self.canal}] seed_channel error (fail-open): {exc}")
+                candidates = []
+            persisted = self._load_persisted_demand_candidates()
+            merged: dict[str, dict] = {}
+            for c in list(persisted) + list(candidates):
+                if not isinstance(c, dict):
+                    continue
+                q = " ".join(str(c.get("query") or "").split())
+                if not q:
+                    continue
+                key = q.lower()
+                cur = merged.get(key)
+                if cur is None:
+                    merged[key] = dict(c)
+                    continue
+                if not cur.get("experiment_cluster_id") and c.get("experiment_cluster_id"):
+                    cur["experiment_cluster_id"] = c.get("experiment_cluster_id")
+                if float(c.get("demand_score") or 0.0) > float(cur.get("demand_score") or 0.0):
+                    cur["demand_score"] = c.get("demand_score")
+                # Preferir etiqueta shorts_winner si existe (I-06).
+                if c.get("source") == "shorts_winner":
+                    cur["source"] = "shorts_winner"
+            merged_list = sorted(
+                merged.values(),
+                key=lambda c: float(c.get("demand_score") or 0.0),
+                reverse=True,
+            )
+            self._demand_candidates = merged_list
             if candidates:
                 try:
                     self.db.bump_system_counter(
@@ -2772,16 +3070,20 @@ class PipelineOrchestrator:
                     )
                 except Exception:  # noqa: BLE001
                     pass
+            if merged_list:
                 logger.info(
                     "[%s] Fase 2: %d candidatos de demanda de búsqueda (top: %s)",
-                    self.canal, len(candidates),
-                    ", ".join(c.get("query", "") for c in candidates[:3]),
+                    self.canal, len(merged_list),
+                    ", ".join(c.get("query", "") for c in merged_list[:3]),
                 )
-            return candidates
+            return merged_list
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[{self.canal}] topic seeding error (fail-open): {exc}")
-            self._demand_candidates = []
-            return []
+            try:
+                self._demand_candidates = self._load_persisted_demand_candidates()
+            except Exception:  # noqa: BLE001
+                self._demand_candidates = []
+            return self._demand_candidates
 
     def _rebuild_video_data_from_db(self, fallback: dict | None = None) -> dict | None:
         """Reconstruct video_data from the DB when the checkpoint lacks 'video'.

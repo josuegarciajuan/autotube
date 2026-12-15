@@ -3,8 +3,10 @@
 Cómo se mide el experimento mientras está en marcha. El objetivo es que cualquier
 persona (o agente) pueda responder «¿cómo va?» sin reconstruir consultas.
 
-- **Última revisión:** 2026-12-11
-- **Estado:** plantilla preparada; sin datos de experimento (no ha comenzado).
+- **Última revisión:** 2026-12-15
+- **Estado:** en curso desde 2026-12-11 (fase S1). El tablero y el informe semanal
+  son automáticos (ver §4 y [05-automatizacion](05-automatizacion.md)); las
+  cifras por canal se escriben en la instantánea §2.2 a medida que se extraen.
 
 ## 1. Reglas de lectura
 
@@ -16,12 +18,20 @@ persona (o agente) pueda responder «¿cómo va?» sin reconstruir consultas.
 4. **Cierre de ventana con 72 h de margen** por la latencia de la Reporting API
    (hasta 48 h). Se anota siempre la fecha de extracción.
 5. **Las horas de largos son una aproximación de Analytics.** No son horas YPP. Se
-   etiquetan como tales en todos los informes.
+   etiquetan como tales en todos los informes. Las **horas YPP** se leen de YouTube
+   Studio (`source='studio'`, frescura 14 días; ver
+   [06-studio-stats](06-studio-stats.md)) y nunca se mezclan con la aproximación;
+   la proyección de monetización usa **solo** Studio provisto por
+   `collect_yt_studio_stats.py` o la fase `studio` de «Recolectar stats».
 6. **El CTR de shorts no se deriva de vistas/impresiones** y no se compara con el de
    largos.
 7. **Nunca se agregan canales fuera de la lista cerrada.** Si una herramienta
    incluye «canales activos», se filtra a `canal2`, `canal3`, `canal4`, `canal5`
    antes de mirar el resultado.
+8. **Cohorte `experiment_cohort`** (`experiment` | `legacy` | vacío). Los gates y
+   las comparativas puntúan solo `experiment`; lo generado antes de la
+   corrección (backfill v77) es `legacy`, se sube pero no puntúa. La instantánea
+   muestra las métricas separadas `exp / legacy`.
 
 ## 2. Tablero mínimo por canal
 
@@ -32,8 +42,8 @@ persona (o agente) pueda responder «¿cómo va?» sin reconstruir consultas.
 | Audiencia | Subs actuales | Snapshot de suscriptores del canal a la fecha de corte |
 | Audiencia | Subs netos 28 d | Altas − bajas en la ventana de 28 días |
 | Horas | Horas públicas de largos 28 d | Minutos vistos de largos / 60 (aproximación; Reporting API o Analytics según la fuente, se declara cuál) |
-| Horas | Horas YPP confirmadas | Consulta manual en Studio o registro por canal; **no** Analytics |
-| Horas | Fecha proyectada de monetización | Proyección con rango a partir de horas YPP; marcada como estimación |
+| Horas | Horas YPP confirmadas | Lectura real de YouTube Studio (`source='studio'`, frescura 14 d), registrada vía «Recolectar stats» o `collect_yt_studio_stats.py` (o `--set-ypp` manual); **no** Analytics |
+| Horas | Fecha proyectada de monetización | Proyección con rango a partir de horas YPP **solo Studio**; marcada como estimación |
 | Largos | Impresiones por vídeo a 7 d | Mediana de impresiones de la cohorte que cumple 7 días |
 | Largos | Horas por vídeo a 7 d | Mediana de minutos / 60 de la misma cohorte |
 | Largos | CTR ponderado | `Σ(impresiones × CTR) / Σ(impresiones)` |
@@ -49,26 +59,38 @@ persona (o agente) pueda responder «¿cómo va?» sin reconstruir consultas.
 ### 2.2 Instantánea por canal
 
 Rellenar en cada revisión semanal. Los guiones largos son «pendiente de la primera
-medición»; no son ceros.
+medición»; no son ceros. El bloque entre marcadores puede actualizarse con
+`python3 scripts/growth_experiment_weekly.py --write --update-doc` (el loop
+semanal escribe solo `reports/`, no modifica el doc).
 
+**Automático:** `GET /api/growth-experiment/dashboard` y
+`scripts/growth_experiment_weekly.py` producen el tablero JSON/Markdown; el loop
+`growth_experiment_weekly` (cada lunes, 0 cuota, fail-open, kill-switch
+`GROWTH_EXPERIMENT_WEEKLY_ENABLED=false`) escribe
+`reports/growth-experiment-weekly-<YYYY-WW>.md` y su `.json`. Las métricas se
+separan por cohorte `experiment`/`legacy` y el corte aplica 72 h.
+
+<!-- WEEKLY_SNAPSHOT_START -->
 | Campo | canal2 | canal3 | canal4 | canal5 |
 |---|---|---|---|---|
 | Subs actuales | — | — | — | — |
+| Subs netos 7 d | — | — | — | — |
 | Subs netos 28 d | — | — | — | — |
-| Horas públicas largos 28 d | — | — | — | — |
+| Horas públicas largos 7 d (aprox. Analytics, no YPP) | — | — | — | — |
+| Horas públicas largos 28 d (aprox. Analytics, no YPP) | — | — | — | — |
 | Horas YPP confirmadas | sin registro | sin registro | sin registro | sin registro |
 | Fecha proyectada monetización | pendiente | pendiente | pendiente | pendiente |
-| Largos: impresiones/vídeo 7 d | — | — | — | — |
-| Largos: horas/vídeo 7 d | — | — | — | — |
-| Largos: CTR ponderado | — | — | — | — |
-| Largos: retención | — | — | — | — |
-| Shorts: vistas/vídeo 7 d | — | — | — | — |
-| Shorts: subs/1.000 vistas | — | — | — | — |
-| Shorts: duración media vista | — | — | — | — |
-| Afinidad temática | — | — | — | — |
-| Duplicados (cooldown) | — | — | — | — |
-| Cluster: mejor / peor | — | — | — | — |
-| Strikes / eliminaciones / alertas | — | — | — | — |
+| Largos: impresiones/vídeo 7 d (exp / legacy) | — | — | — | — |
+| Largos: CTR ponderado 7 d (exp / legacy) | — | — | — | — |
+| Largos: retención 7 d (exp / legacy) | — | — | — | — |
+| Shorts: vistas/vídeo 7 d (exp / legacy) | — | — | — | — |
+| Shorts: subs/1.000 vistas 7 d (exp / legacy) | — | — | — | — |
+| Afinidad temática (exp / legacy) | — | — | — | — |
+| Duplicados (cooldown 45 d) | — | — | — | — |
+| Cluster: mejor / peor | no disponible | no disponible | no disponible | no disponible |
+| Riesgo: alertas abiertas | — | — | — | — |
+| Riesgo: tick atrasado (`tick_stale` / `tick_age_min`) | — | — | — | — |
+<!-- WEEKLY_SNAPSHOT_END -->
 
 **Referencia de partida** (ventana 2026-11-11 → 2026-12-08): ver
 [01-baseline](01-baseline.md). La instantánea no sustituye al baseline; se compara
@@ -80,10 +102,14 @@ Se actualiza cuando cambia, no cada semana si no cambia.
 
 | Canal | Gate común | Bonus largos | Bonus shorts | Bonus activo |
 |---|---|---|---|---|
-| canal2 | pendiente | pendiente (suelo sin fijar) | pendiente | no |
+| canal2 | pendiente | pendiente (suelo 50 impr. / +2 vistas) | pendiente (suelo 15 impr. / +15 vistas) | no |
 | canal3 | pendiente | pendiente | pendiente | no |
 | canal4 | pendiente | pendiente | pendiente | no |
 | canal5 | pendiente | pendiente (afinidad) | pendiente | no |
+
+Suelos absolutos y bloqueo por `short_drain_mode`: ver [05-automatizacion §5](05-automatizacion.md#5-gates-cuándo-se-concede-y-cuándo-se-retira).
+Si el tick está atrasado (`tick_stale`), tratar los gates como no superados hasta
+reanudar el controlador.
 
 ## 3. Cadencia de informes
 
@@ -140,6 +166,27 @@ python3 scripts/global_growth_analysis.py --end 2026-12-08 --days 28
 # Cohorte pre/post de un canal y formato (edad equivalente)
 python3 scripts/growth_experiment_report.py --slug canal3 --format long \
   --a 2026-10-14:2026-11-10 --b 2026-11-11:2026-12-08
+
+# Tablero e informe semanal (canal2-5, corte 72h, cohortes experiment/legacy)
+python3 scripts/growth_experiment_weekly.py                 # Markdown stdout
+python3 scripts/growth_experiment_weekly.py --json --end 2026-12-08
+python3 scripts/growth_experiment_weekly.py --write         # reports/growth-experiment-weekly-AAAA-WWW.md (+json)
+```
+
+API: `GET /api/growth-experiment/dashboard` (mismo contenido JSON que el script),
+`GET /api/growth-experiment/studio-stats` (última lectura Studio de canal2-5) y
+`GET /api/growth-experiment/status` (incluye `tick_stale`, `tick_age_min` y
+`ypp` por canal con `source`).
+El loop `growth_experiment_weekly` lo ejecuta cada lunes (0 cuota, fail-open;
+kill-switch `GROWTH_EXPERIMENT_WEEKLY_ENABLED=false`).
+
+```bash
+# Horas YPP reales desde YouTube Studio (solo lectura; --apply para persistir)
+python3 scripts/collect_yt_studio_stats.py --canal canal2
+# Comparativa Analytics (aprox.) vs Studio (horas YPP reales)
+python3 scripts/ypp_hours_compare.py --json
+# Diagnóstico de la guardia de nicho en planificación no generada (dry-run)
+python3 scripts/purge_off_niche_planned.py
 ```
 
 Advertencias de uso:
@@ -177,6 +224,15 @@ falta congelar algo, debe ser un flag local del experimento, no el perfil global
 
 - La instantánea §2.2 se considera **obsoleta** si tiene más de 7 días sin
   actualizar durante el experimento.
+- **Frescura de los datos:**
+  - **Studio (YPP y suscriptores):** una lectura con `checked_at` de más de 14 días
+    se marca `stale=true` (`STUDIO_STATS_STALE_DAYS`). Si Studio falla, el último
+    valor válido se conserva y se reporta `available=false` + `reason`.
+  - **Tick del controlador:** `status` expone `last_tick`, `tick_age_min` y
+    `tick_stale` (umbral `GROWTH_EXPERIMENT_TICK_STALE_MIN`, default 120 min); un
+    atraso emite la alerta `growth_experiment_tick_stale`.
+  - **Tablero semanal:** corte a 72 h (`--end`); el loop semanal escribe un informe
+    por semana ISO (`reports/growth-experiment-weekly-<YYYY-WW>.md`).
 - El baseline de [01-baseline](01-baseline.md) **no caduca**: es una foto congelada.
 - Si se corrige una cifra del baseline, se anota la corrección en
   [02-registro](02-registro-intervenciones.md) y se mantiene el valor original
