@@ -49,26 +49,30 @@ persona (o agente) pueda responder «¿cómo va?» sin reconstruir consultas.
 ### 2.2 Instantánea por canal
 
 Rellenar en cada revisión semanal. Los guiones largos son «pendiente de la primera
-medición»; no son ceros.
+medición»; no son ceros. El bloque entre marcadores puede actualizarse con
+`python3 scripts/growth_experiment_weekly.py --write --update-doc` (el loop
+semanal escribe solo `reports/`, no modifica el doc).
 
+<!-- WEEKLY_SNAPSHOT_START -->
 | Campo | canal2 | canal3 | canal4 | canal5 |
 |---|---|---|---|---|
 | Subs actuales | — | — | — | — |
+| Subs netos 7 d | — | — | — | — |
 | Subs netos 28 d | — | — | — | — |
-| Horas públicas largos 28 d | — | — | — | — |
+| Horas públicas largos 7 d (aprox. Analytics, no YPP) | — | — | — | — |
+| Horas públicas largos 28 d (aprox. Analytics, no YPP) | — | — | — | — |
 | Horas YPP confirmadas | sin registro | sin registro | sin registro | sin registro |
 | Fecha proyectada monetización | pendiente | pendiente | pendiente | pendiente |
-| Largos: impresiones/vídeo 7 d | — | — | — | — |
-| Largos: horas/vídeo 7 d | — | — | — | — |
-| Largos: CTR ponderado | — | — | — | — |
-| Largos: retención | — | — | — | — |
-| Shorts: vistas/vídeo 7 d | — | — | — | — |
-| Shorts: subs/1.000 vistas | — | — | — | — |
-| Shorts: duración media vista | — | — | — | — |
-| Afinidad temática | — | — | — | — |
-| Duplicados (cooldown) | — | — | — | — |
-| Cluster: mejor / peor | — | — | — | — |
-| Strikes / eliminaciones / alertas | — | — | — | — |
+| Largos: impresiones/vídeo 7 d (exp / legacy) | — | — | — | — |
+| Largos: CTR ponderado 7 d (exp / legacy) | — | — | — | — |
+| Largos: retención 7 d (exp / legacy) | — | — | — | — |
+| Shorts: vistas/vídeo 7 d (exp / legacy) | — | — | — | — |
+| Shorts: subs/1.000 vistas 7 d (exp / legacy) | — | — | — | — |
+| Afinidad temática (exp / legacy) | — | — | — | — |
+| Duplicados (cooldown 45 d) | — | — | — | — |
+| Cluster: mejor / peor | no disponible | no disponible | no disponible | no disponible |
+| Riesgo: alertas abiertas | — | — | — | — |
+<!-- WEEKLY_SNAPSHOT_END -->
 
 **Referencia de partida** (ventana 2026-11-11 → 2026-12-08): ver
 [01-baseline](01-baseline.md). La instantánea no sustituye al baseline; se compara
@@ -140,7 +144,16 @@ python3 scripts/global_growth_analysis.py --end 2026-12-08 --days 28
 # Cohorte pre/post de un canal y formato (edad equivalente)
 python3 scripts/growth_experiment_report.py --slug canal3 --format long \
   --a 2026-10-14:2026-11-10 --b 2026-11-11:2026-12-08
+
+# Tablero e informe semanal (canal2-5, corte 72h, cohortes experiment/legacy)
+python3 scripts/growth_experiment_weekly.py                 # Markdown stdout
+python3 scripts/growth_experiment_weekly.py --json --end 2026-12-08
+python3 scripts/growth_experiment_weekly.py --write         # reports/growth-experiment-weekly-AAAA-WWW.md (+json)
 ```
+
+API: `GET /api/growth-experiment/dashboard` (mismo contenido JSON que el script).
+El loop `growth_experiment_weekly` lo ejecuta cada lunes (0 cuota, fail-open;
+kill-switch `GROWTH_EXPERIMENT_WEEKLY_ENABLED=false`).
 
 Advertencias de uso:
 

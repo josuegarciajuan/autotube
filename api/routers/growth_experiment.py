@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from api.deps import get_db
-from api.services import growth_controller
+from api.services import growth_controller, growth_weekly
 
 logger = logging.getLogger("autotube.growth_experiment.api")
 
@@ -44,6 +44,16 @@ class PhaseBody(BaseModel):
 def get_status():
     db = get_db()
     return growth_controller.status(db)
+
+
+@router.get("/dashboard")
+def get_dashboard(end: str | None = None):
+    """Tablero semanal (canal2-5, datos cerrados a 72 h, exp vs legacy)."""
+    db = get_db()
+    try:
+        return growth_weekly.build_dashboard(db, end=end)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Fecha inválida: {exc}")
 
 
 @router.post("/tick")
