@@ -8,6 +8,14 @@ Las celdas vacías de las tablas son **campos a rellenar por el responsable del
 informe** en el cierre, con la extracción del día 60. No son datos ausentes ni
 ceros.
 
+> **Recordatorio (revisión 2026-12-15).** La proyección YPP y la columna «Horas
+> YPP registradas» usan **solo** lecturas de YouTube Studio (`source='studio'`;
+> ver [06-studio-stats](06-studio-stats.md)) y nunca la aproximación de Analytics
+> de horas de largos. El informe debe comparar **cohorte `experiment` frente a
+> baseline**, indicando aparte lo que sea `legacy` (material previo a la
+> migración v77, que no puntúa en gates). Ver
+> [ADR-20261215](../adr/ADR-20261215-nicho-fail-closed-cohorte-experimento.md).
+
 ## Metadatos
 
 | Campo | Valor |

@@ -7,7 +7,7 @@ considera experimento: es un cambio sin medición.
 
 | Experimento | Ámbito | Estado | Documentación |
 |---|---|---|---|
-| Crecimiento por identidad temática y clusters (nov–dic 2026) | `canal2`, `canal3`, `canal4`, `canal5` (lista cerrada) | diseñado, no iniciado | [docs/growth-experiment-2026-12/](../growth-experiment-2026-12/README.md) |
+| Crecimiento por identidad temática y clusters (nov–dic 2026) | `canal2`, `canal3`, `canal4`, `canal5` (lista cerrada) | en curso desde 2026-12-11 (fase S1; correcciones post-S1 2026-12-15) | [docs/growth-experiment-2026-12/](../growth-experiment-2026-12/README.md) · [ADR](../adr/ADR-20261215-nicho-fail-closed-cohorte-experimento.md) |
 | E1–E5 (CTR, rescate de largos, duración, puente shorts→largo) | por canal y conjunto | pendiente (absorbidos por el experimento de crecimiento) | [E1-E5.md](E1-E5.md) |
 
 > El experimento de crecimiento usa la lista cerrada `canal2`…`canal5`. Sus
