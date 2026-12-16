@@ -1051,12 +1051,16 @@ def _check_generation_progress_freeze(db) -> int:
     ``phase|pipeline_phase|progress`` de cada job y se alerta si no cambia en
     ``GENERATION_STALL_MIN`` minutos, sin mirar el heartbeat.
 
-    Al avanzar (o desaparecer el job) se resuelve la alerta previa. Nunca mata
-    nada: la limpieza de huérfanos la hacen los barridos existentes.
+    Al avanzar (o desaparecer el job) se resuelve la alerta previa. Pasado
+    ``WORKER_STALL_TIMEOUT_MIN`` (default 60 min) con un worker vivo verificado,
+    se mata el worker y el job se marca reintentable (ver
+    ``api/services/worker_stall_guard.py``); el kill se ejecuta fuera de la
+    conexión del snapshot para no retener el lock de escritura de SQLite.
     """
     if not GENERATION_STALL_WATCH:
         return 0
     created = 0
+    kill_candidates: list[tuple[int, int | None, float]] = []
     try:
         now = _utcnow()
         with db._connect() as conn:
@@ -1130,6 +1134,36 @@ def _check_generation_progress_freeze(db) -> int:
                          "progress": row["progress"],
                          "stalled_minutes": int(stalled_min)},
                     )
+                # ── Kill + requeue a long-frozen job with a verified live worker ──
+                # El heartbeat del worker sigue latiendo aunque su hilo principal
+                # esté colgado, así que el detector de huérfanos no lo toca. Si la
+                # firma de progreso no cambia durante WORKER_STALL_TIMEOUT_MIN
+                # (default 60 min), matamos el worker y marcamos el job como
+                # reintentable (bounded por MAX_RETRY_ATTEMPTS).
+                try:
+                    from api.services import worker_stall_guard as _wsg
+                    kill_at = _wsg.effective_timeout_min(stall_threshold)
+                    if _wsg.kill_enabled() and stalled_min >= kill_at:
+                        # Evita reintentos de kill cada 90s si el PID no es
+                        # verificable o el kill no cambió el estado.
+                        last_kill = entry.get("kill_attempt_at", "")
+                        try:
+                            last_kill_age = (
+                                now - datetime.strptime(last_kill[:19], "%Y-%m-%d %H:%M:%S")
+                            ).total_seconds()
+                        except Exception:
+                            last_kill_age = 1e9
+                        if last_kill_age >= 300:
+                            entry["kill_attempt_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+                            snap[jid] = entry
+                            kill_candidates.append((
+                                row["job_id"], row["video_id"], stalled_min,
+                            ))
+                except Exception as _kill_exc:
+                    logger.warning(
+                        "Stalled-worker kill check failed for job #%s: %s",
+                        row["job_id"], _kill_exc,
+                    )
 
             # Olvida jobs que ya no están running y cierra su alerta de
             # estancamiento. Antes solo se borraba la entrada: si el job fallaba
@@ -1168,6 +1202,22 @@ def _check_generation_progress_freeze(db) -> int:
                 (json.dumps(snap),),
             )
             conn.commit()
+
+        # Kill + requeue AFTER releasing the snapshot connection (avoids
+        # SQLite write-lock contention with the guard's own DB updates).
+        if kill_candidates:
+            from api.services import worker_stall_guard as _wsg
+            for _job_id, _video_id, _stalled_min in kill_candidates:
+                try:
+                    _wsg.handle_stalled_job(
+                        db, {"job_id": _job_id, "video_id": _video_id},
+                        _stalled_min,
+                    )
+                except Exception as _kill_exc:
+                    logger.warning(
+                        "Stalled-worker kill failed for job #%s: %s",
+                        _job_id, _kill_exc,
+                    )
     except Exception as exc:
         logger.warning("Generation progress freeze check failed: %s", exc)
     return created
