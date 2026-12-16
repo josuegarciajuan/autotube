@@ -4777,6 +4777,13 @@ def _spawn_short_worker(*, short_type: str, channel_id: int, channel_slug: str,
     except Exception:
         pass
 
+    # Optional cgroup isolation (opt-in via WORKER_SYSTEMD_SCOPE=true).
+    try:
+        from api.services.worker_isolation import wrap_worker_command
+        cmd = wrap_worker_command(cmd, job_id)
+    except Exception:
+        pass
+
     try:
         proc = subprocess.Popen(
             cmd, start_new_session=True,

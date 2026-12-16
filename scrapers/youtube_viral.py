@@ -21,6 +21,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1671,7 +1672,22 @@ class YouTubeViralScraper(BaseScraper):
         if text and len(text.split()) >= 50:
             return text
 
-        audio_path = self._download_audio(video_url, video_id)
+        # Corta antes de descargar si el candidato ya declara una duración
+        # superior al máximo transcribible (evita descargar 1-2h de audio).
+        try:
+            dur_sec = float(candidate.get("duration_sec") or 0)
+        except (TypeError, ValueError):
+            dur_sec = 0.0
+        max_audio_sec = self._transcribe_max_audio_min() * 60.0
+        if dur_sec > max_audio_sec:
+            logger.warning(
+                "[%s] Candidate duration %.0f min > max %.0f min for "
+                "transcription — skipping audio download, using title+description",
+                self.canal, dur_sec / 60.0, max_audio_sec / 60.0,
+            )
+            audio_path = None
+        else:
+            audio_path = self._download_audio(video_url, video_id)
         if audio_path:
             try:
                 text = self._transcribe(audio_path)
@@ -1809,16 +1825,87 @@ class YouTubeViralScraper(BaseScraper):
             logger.error("[%s] Audio download error: %s", self.canal, e)
             return None
 
-    def _transcribe(self, audio_path: str) -> str | None:
-        """Transcribe audio to English text using faster-whisper (local, no API cost)."""
-        logger.info("[%s] Transcribing audio: %s", self.canal, Path(audio_path).name)
+    # ── Transcription limits (env-configurable, fail-open) ──────────────
+    # Un audio de 2h en CPU (faster-whisper small) bloquea el worker horas y
+    # dispara RSS >5 GB (incidente 16-dic-2026). Cotamos duración, ejecutamos
+    # con timeout duro en subproceso (kill real) y nunca dejamos el proceso
+    # colgado: ante cualquier límite se devuelve None (fallback a
+    # título+descripción en _fetch_transcript).
+    DEFAULT_TRANSCRIBE_MAX_AUDIO_MIN = 45
+    DEFAULT_TRANSCRIBE_TIMEOUT_SEC = 2700  # 45 min duros
+
+    @classmethod
+    def _transcribe_max_audio_min(cls) -> float:
         try:
-            from faster_whisper import WhisperModel
+            val = float(os.environ.get(
+                "VIRAL_TRANSCRIBE_MAX_AUDIO_MIN",
+                cls.DEFAULT_TRANSCRIBE_MAX_AUDIO_MIN,
+            ))
+            return val if val > 0 else float(cls.DEFAULT_TRANSCRIBE_MAX_AUDIO_MIN)
+        except (TypeError, ValueError):
+            return float(cls.DEFAULT_TRANSCRIBE_MAX_AUDIO_MIN)
 
-            # Use small model for speed (good enough for viral scripts)
-            model_size = "small"
-            model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    @classmethod
+    def _transcribe_timeout_sec(cls) -> float:
+        try:
+            val = float(os.environ.get(
+                "VIRAL_TRANSCRIBE_TIMEOUT_SEC",
+                cls.DEFAULT_TRANSCRIBE_TIMEOUT_SEC,
+            ))
+            return val if val > 0 else float(cls.DEFAULT_TRANSCRIBE_TIMEOUT_SEC)
+        except (TypeError, ValueError):
+            return float(cls.DEFAULT_TRANSCRIBE_TIMEOUT_SEC)
 
+    @staticmethod
+    def _transcribe_use_subprocess() -> bool:
+        return os.environ.get(
+            "VIRAL_TRANSCRIBE_SUBPROCESS", "true"
+        ).strip().lower() not in ("0", "false", "no", "off")
+
+    @staticmethod
+    def _audio_duration_sec(audio_path: str) -> float | None:
+        """Return audio duration in seconds via ffprobe (None if unknown)."""
+        try:
+            proc = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            if proc.returncode == 0:
+                out = (proc.stdout or "").strip().splitlines()
+                if out:
+                    return float(out[-1].strip())
+        except Exception as exc:  # noqa: BLE001 — best-effort probe
+            logger.debug("ffprobe duration failed for %s: %s", audio_path, exc)
+        return None
+
+    @classmethod
+    def _transcribe_cmd(cls, audio_path: str, output_path: str,
+                        model_size: str = "small") -> list[str]:
+        """Command for the transcription subprocess (overridable in tests)."""
+        return [
+            sys.executable, "-m", "scrapers.youtube_viral",
+            "--transcribe-worker", str(audio_path),
+            "--transcribe-output", str(output_path),
+            "--transcribe-model", str(model_size),
+        ]
+
+    @staticmethod
+    def _load_and_transcribe(audio_path: str, model_size: str = "small",
+                             deadline: float | None = None) -> str | None:
+        """Load Whisper and transcribe, enforcing an optional monotonic deadline.
+
+        Returns transcript text or None. Raises on missing dependency/errors.
+        Releases the model explicitly before returning/raising.
+        """
+        from faster_whisper import WhisperModel
+
+        model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        try:
             segments, info = model.transcribe(
                 audio_path,
                 language="en",
@@ -1826,29 +1913,148 @@ class YouTubeViralScraper(BaseScraper):
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 500},
             )
-
-            text_parts = []
+            text_parts: list[str] = []
             for segment in segments:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("transcription deadline exceeded")
                 text_parts.append(segment.text.strip())
-
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("transcription deadline exceeded")
             transcript = " ".join(text_parts)
-
             if not transcript or len(transcript) < 50:
-                logger.warning("[%s] Transcription too short (%d chars) — likely failed", self.canal, len(transcript))
+                logger.warning(
+                    "Transcription too short (%d chars) — likely failed",
+                    len(transcript),
+                )
                 return None
-
-            word_count = len(transcript.split())
-            logger.info("[%s] Transcription complete: %d words, detected language: %s",
-                        self.canal, word_count, info.language)
-
+            logger.debug(
+                "Transcription complete: %d words, detected language: %s",
+                len(transcript.split()), getattr(info, "language", "?"),
+            )
             return transcript
+        finally:
+            try:
+                del model
+            except Exception:
+                pass
+            import gc
+            gc.collect()
 
+    def _run_transcribe_subprocess(self, audio_path: str, timeout_sec: float,
+                                   model_size: str = "small") -> str | None:
+        """Run transcription in a child process with a hard timeout + kill."""
+        import tempfile
+        out_fd, out_path = tempfile.mkstemp(prefix="viral_transcript_", suffix=".json")
+        os.close(out_fd)
+        try:
+            cmd = self._transcribe_cmd(audio_path, out_path, model_size)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout_sec,
+                cwd=str(Path(__file__).resolve().parent.parent),
+            )
+            data = None
+            try:
+                raw = Path(out_path).read_text(encoding="utf-8")
+                if raw.strip():
+                    data = json.loads(raw)
+            except Exception:
+                data = None
+            if proc.returncode != 0 or not isinstance(data, dict):
+                tail = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()[-400:]
+                logger.error(
+                    "[%s] Transcription subprocess failed (rc=%s): %s",
+                    self.canal, proc.returncode, tail.replace("\n", " "),
+                )
+                return None
+            if not data.get("ok"):
+                logger.error(
+                    "[%s] Transcription failed in subprocess: %s",
+                    self.canal, str(data.get("error", "unknown"))[:300],
+                )
+                return None
+            transcript = data.get("transcript")
+            if not transcript or len(transcript) < 50:
+                logger.warning(
+                    "[%s] Transcription too short (%d chars) — likely failed",
+                    self.canal, len(transcript or ""),
+                )
+                return None
+            logger.info(
+                "[%s] Transcription complete: %d words, detected language: %s",
+                self.canal, len(transcript.split()), data.get("language", "?"),
+            )
+            return transcript
+        except subprocess.TimeoutExpired:
+            logger.error(
+                "[%s] Transcription timed out after %.0fs — killed subprocess; "
+                "falling back to title+description",
+                self.canal, timeout_sec,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 — always fail-open
+            logger.error("[%s] Transcription subprocess error: %s", self.canal, exc)
+            return None
+        finally:
+            try:
+                Path(out_path).unlink()
+            except OSError:
+                pass
+
+    def _transcribe_in_process(self, audio_path: str, timeout_sec: float,
+                               model_size: str = "small") -> str | None:
+        """Legacy in-process path with deadline + explicit model release."""
+        deadline = time.monotonic() + timeout_sec
+        try:
+            transcript = self._load_and_transcribe(
+                audio_path, model_size=model_size, deadline=deadline,
+            )
+            if transcript:
+                return transcript
+            return None
         except ImportError:
-            logger.error("[%s] faster-whisper not installed. Install with: pip install faster-whisper", self.canal)
+            logger.error(
+                "[%s] faster-whisper not installed. Install with: pip install faster-whisper",
+                self.canal,
+            )
             return None
-        except Exception as e:
-            logger.error("[%s] Transcription failed: %s", self.canal, e)
+        except TimeoutError:
+            logger.error(
+                "[%s] Transcription timed out after %.0fs (in-process deadline) — "
+                "falling back to title+description",
+                self.canal, timeout_sec,
+            )
             return None
+        except Exception as exc:  # noqa: BLE001 — always fail-open
+            logger.error("[%s] Transcription failed: %s", self.canal, exc)
+            return None
+
+    def _transcribe(self, audio_path: str) -> str | None:
+        """Transcribe audio to English text using faster-whisper (local, no API cost).
+
+        Enforces duration cap and hard timeout (child process + kill by
+        default). Fail-open: returns None on any limit/error.
+        """
+        logger.info("[%s] Transcribing audio: %s", self.canal, Path(audio_path).name)
+
+        max_audio_sec = self._transcribe_max_audio_min() * 60.0
+        duration = self._audio_duration_sec(audio_path)
+        if duration is not None and duration > max_audio_sec:
+            logger.warning(
+                "[%s] Audio too long for transcription: %.0f min > max %.0f min "
+                "(VIRAL_TRANSCRIBE_MAX_AUDIO_MIN) — skipping (fallback title+description)",
+                self.canal, duration / 60.0, max_audio_sec / 60.0,
+            )
+            return None
+
+        timeout_sec = self._transcribe_timeout_sec()
+        model_size = "small"
+        if self._transcribe_use_subprocess():
+            return self._run_transcribe_subprocess(
+                audio_path, timeout_sec, model_size=model_size,
+            )
+        return self._transcribe_in_process(
+            audio_path, timeout_sec, model_size=model_size,
+        )
 
     # ── Translation + Paraphrasing + Adaptation ─────────────────
 
@@ -2589,6 +2795,37 @@ def search_viral_candidates(
 
 if __name__ == "__main__":
     import argparse
+
+    # ── Subproceso de transcripción (invocado por _run_transcribe_subprocess) ──
+    # Escribe el resultado JSON en --transcribe-output; el padre impone el
+    # timeout duro y mata este proceso si se cuelga.
+    if "--transcribe-worker" in sys.argv:
+        wparser = argparse.ArgumentParser(description="Viral transcription worker")
+        wparser.add_argument("--transcribe-worker", required=True)
+        wparser.add_argument("--transcribe-output", required=True)
+        wparser.add_argument("--transcribe-model", default="small")
+        wargs, _ = wparser.parse_known_args()
+        result = {"ok": False, "error": "unknown"}
+        try:
+            from faster_whisper import WhisperModel  # noqa: F401 — fail early if missing
+            transcript = YouTubeViralScraper._load_and_transcribe(
+                wargs.transcribe_worker, model_size=wargs.transcribe_model,
+            )
+            if transcript:
+                result = {"ok": True, "transcript": transcript, "language": "en"}
+            else:
+                result = {"ok": False, "error": "empty_or_too_short_transcript"}
+        except ImportError:
+            result = {"ok": False, "error": "faster-whisper not installed"}
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            Path(wargs.transcribe_output).write_text(
+                json.dumps(result, ensure_ascii=False), encoding="utf-8",
+            )
+        except Exception:
+            pass
+        sys.exit(0 if result.get("ok") else 1)
 
     parser = argparse.ArgumentParser(description="Test Viral Candidate Search")
     parser.add_argument("--keywords", nargs="+", default=["medical mysteries"],

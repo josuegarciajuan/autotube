@@ -39,6 +39,23 @@ logger = logging.getLogger(__name__)
 # callers built with ``object.__new__``) from an explicit ``None`` (flag OFF).
 _VISUAL_SNAPSHOT_UNSET = object()
 
+
+def _ram_cap_should_abort(video_ok: int, max_absolute_videos: int,
+                          was_video_priority: bool) -> bool:
+    """Whether to abort the job (retryable) at the RAM safety cap.
+
+    Opt-in via ``MEDIA_RAM_CAP_ABORT=true``. Default behavior (False) keeps the
+    historical graceful degradation to image-only for remaining scenes. When
+    enabled, abort as soon as a video-priority scene would exceed the cap so
+    the job requeues instead of silently degrading (and potentially continuing
+    under memory pressure).
+    """
+    if not was_video_priority or video_ok < max_absolute_videos:
+        return False
+    return os.environ.get("MEDIA_RAM_CAP_ABORT", "false").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
 # ── Pollinations circuit breaker (oct 2026) ───────────────────────────────
 # The free Pollinations endpoint is frequently walled with HTTP 402 (Payment
 # Required). Retrying it for every AI scene floods logs/alerts and wastes the
@@ -1487,6 +1504,11 @@ class MediaFetcher:
             # ── RAM safety: hard-cap video assets ────────────────
             _force_images = False
             if video_ok >= MAX_ABSOLUTE_VIDEOS:
+                if _ram_cap_should_abort(video_ok, MAX_ABSOLUTE_VIDEOS, is_video_priority):
+                    raise RuntimeError(
+                        f"RAM safety cap reached ({MAX_ABSOLUTE_VIDEOS} videos) — "
+                        f"aborting job (MEDIA_RAM_CAP_ABORT=true)"
+                    )
                 is_video_priority = False
                 _force_images = True
                 if video_ok == MAX_ABSOLUTE_VIDEOS:

@@ -1368,6 +1368,7 @@ def _auto_retry_if_transient(job_id: int, video_id: int):
         "timeout", "memory guard", "broken pipe", "brokenpipe",
         "orphaned: process lost", "memory", "abortado: memoria",
         "dist_repair_exhausted", "local_fallback_deferred",
+        "ram safety cap",
         # TTS de edge-tts: un bloque sin WordBoundary coherente o un fallo de
         # red puntual se resuelve al reintentar (nov 2026: 71 vídeos quedaron
         # muertos en fase tts sin que nadie los reintentase).
@@ -4106,6 +4107,12 @@ async def start_generation_job_subprocess(
         cmd.extend(["--viral-candidate-id", str(viral_candidate_id)])
 
     # ── Spawn worker ──────────────────────────────────────────
+    # Optional cgroup isolation (opt-in via WORKER_SYSTEMD_SCOPE=true).
+    try:
+        from api.services.worker_isolation import wrap_worker_command
+        cmd = wrap_worker_command(cmd, job_id)
+    except Exception:
+        pass
     log_path = settings.LOGS_DIR / f"worker_{job_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 

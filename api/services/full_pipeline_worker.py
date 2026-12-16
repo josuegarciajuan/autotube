@@ -924,6 +924,7 @@ _TRANSIENT_ERROR_PATTERNS = (
     "dist_repair_exhausted", "local_fallback_deferred",
     "alguna escena no reproducible", "ensamblaje local devolvio vacio",
     "interrupted", "server restarted", "sigterm",
+    "ram safety cap",
     # Un rechazo del verificador ASR no invalida el audio: el reintento lo
     # re-verifica (checkpoint parcial) sin re-sintetizar. Acotado por
     # MAX_RETRY_ATTEMPTS como el resto.
@@ -1244,6 +1245,40 @@ def run_job(
             _heartbeat_stop.wait(30)
     _heartbeat_thread = threading.Thread(target=_global_heartbeat, daemon=True)
     _heartbeat_thread.start()
+
+    # ── 6c. Per-worker RSS self-guard ─────────────────────────
+    # Workers live in the API service cgroup (MemoryHigh=5G). A runaway
+    # worker (e.g. whisper on a long audio) throttles the cgroup and stalls
+    # the API. Abort ourselves before crossing WORKER_MAX_RSS_MB and mark the
+    # job retryable (bounded). Kill-switch: WORKER_RSS_GUARD_ENABLED=false.
+    _mem_guard_stop = None
+    try:
+        from api.services.worker_memory_guard import start_memory_guard
+
+        def _on_memory_guard_exceeded(rss_mb, limit_mb):
+            msg = (
+                f"memory guard: worker RSS {rss_mb:.0f}MB exceeded limit "
+                f"{limit_mb:.0f}MB — self-terminated"
+            )
+            try:
+                db.update_video(
+                    video_id, status="error", progress_phase="memory_guard",
+                    error_message=msg[:500],
+                )
+            except Exception:
+                pass
+            try:
+                db.update_job(job_id, status="failed", error_msg=msg[:500])
+            except Exception:
+                pass
+            _maybe_requeue_transient(db, job_id, video_id, msg)
+
+        _mem_guard_stop = start_memory_guard(
+            job_id=job_id, video_id=video_id, db=db,
+            logger_override=logger, on_exceed=_on_memory_guard_exceeded,
+        )
+    except Exception as _mem_guard_exc:
+        logger.warning("Could not start memory guard: %s", _mem_guard_exc)
 
     # ── 7. Set up progress callback ───────────────────────────
     _last_detail_write = [0.0]  # throttle detail counters to ~1 write/s
@@ -2886,8 +2921,10 @@ def run_job(
         success = False
 
     finally:
-        # ── Stop global heartbeat ───────────────────────────
+        # ── Stop global heartbeat / memory guard ────────────
         _heartbeat_stop.set()
+        if _mem_guard_stop is not None:
+            _mem_guard_stop.set()
         # ── Final DB update (wrapped in try/except so DB failure
         # doesn't crash the finally block itself) ──────────────
         try:
