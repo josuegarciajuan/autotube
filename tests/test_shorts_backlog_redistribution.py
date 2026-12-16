@@ -295,3 +295,45 @@ def test_redistribute_assigns_slot_to_orphan_generated_short(tmp_path):
     assert datetime.strptime(
         str(row["target_publish_at"])[:19], "%Y-%m-%d %H:%M:%S"
     ) > now.replace(tzinfo=None)
+
+
+def test_promote_backlog_into_due_slot_fills_todays_gap(tmp_path):
+    """Con drenaje activo, un short de la cola (franja futura) cubre el hueco de hoy."""
+    from api.services import shorts_scheduler as ss
+
+    db = _db(tmp_path)
+    now = datetime.now(timezone.utc)
+    future = (now + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+    past = (now - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+
+    sid = _short(db, "generated", 1)
+    future_slot = _generated_slot(db, sid, future)
+    with db._connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO shorts_planned_slots
+               (channel_id, date_key, scheduled_at, target_upload_at,
+                target_publish_at, short_type, status, slot_rank)
+               VALUES (1, ?, ?, ?, ?, 'native', 'pending', 1)""",
+            (past[:10], past, past, past),
+        )
+        pending_slot = int(cur.lastrowid)
+        conn.commit()
+
+    assert ss._promote_backlog_into_due_slot(1, db) is True
+
+    with db._connect() as conn:
+        moved = conn.execute(
+            "SELECT target_publish_at, status FROM shorts_planned_slots WHERE id=?",
+            (future_slot,),
+        ).fetchone()
+        pend = conn.execute(
+            "SELECT status FROM shorts_planned_slots WHERE id=?",
+            (pending_slot,),
+        ).fetchone()
+    assert moved["status"] == "generated"
+    assert datetime.strptime(
+        str(moved["target_publish_at"])[:19], "%Y-%m-%d %H:%M:%S"
+    ) <= datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=1)
+    assert pend["status"] == "cancelled"
+    # Sin otro hueco due, no hace nada.
+    assert ss._promote_backlog_into_due_slot(1, db) is False

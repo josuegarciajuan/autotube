@@ -7525,6 +7525,87 @@ def _spawn_background_short_upload(db=None, max_per_pass: int = 2) -> None:
     thread.start()
 
 
+def _promote_backlog_into_due_slot(channel_id: int, db=None) -> bool:
+    """Con modo drenaje, usa un short YA generado de la cola para cubrir el
+    hueco de HOY en vez de dejarlo vacío.
+
+    Contexto (dic 2026): con ``short_drain_mode`` activo, los canales con cola
+    >= piso NO despachan sus slots ``pending`` del día (se suprime la
+    generación), y la válvula solo sube shorts cuya franja propia ya llegó.
+    Los shorts de la cola tienen sus franjas en días FUTUROS (horizonte), así
+    que el hueco de hoy quedaba sin publicar (incidente canal3 13-dic: 0/3).
+
+    Toma el primer slot ``pending`` nativo ya vencido del canal, el ``generated``
+    más antiguo de la cola con franja futura, mueve la franja de ese short a
+    "ahora" (el slot vacío se cancela) y devuelve True para que la válvula lo
+    suba en esta pasada. No se publica nada a ciegas ni fuera del plan diario.
+    """
+    import sqlite3
+
+    if db is None:
+        from database.db_extended import ExtendedDatabase
+        db = ExtendedDatabase()
+    try:
+        with db._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            pend = conn.execute(
+                """SELECT id, target_publish_at, target_upload_at
+                     FROM shorts_planned_slots
+                    WHERE channel_id = ? AND short_type = 'native'
+                      AND status = 'pending' AND short_id IS NULL
+                      AND COALESCE(target_publish_at, target_upload_at)
+                          <= datetime('now')
+                    ORDER BY COALESCE(target_publish_at, target_upload_at) ASC
+                    LIMIT 1""",
+                (channel_id,),
+            ).fetchone()
+            if not pend:
+                return False
+            sh = conn.execute(
+                """SELECT s.id AS short_id, sps.id AS slot_id
+                     FROM shorts s
+                     JOIN shorts_planned_slots sps ON sps.short_id = s.id
+                    WHERE s.channel_id = ? AND s.type = 'native'
+                      AND s.status = 'generated'
+                      AND s.file_path IS NOT NULL AND s.file_path != ''
+                      AND (s.youtube_id IS NULL OR s.youtube_id = '')
+                      AND sps.status = 'generated'
+                      AND sps.target_publish_at > datetime('now')
+                    ORDER BY sps.target_publish_at ASC, s.id ASC
+                    LIMIT 1""",
+                (channel_id,),
+            ).fetchone()
+            if not sh:
+                return False
+            now_utc = datetime.now(UTC)
+            now_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            day_key = now_utc.astimezone(DEFAULT_TIMEZONE).date().isoformat()
+            conn.execute(
+                """UPDATE shorts_planned_slots
+                      SET scheduled_at = ?, target_upload_at = ?,
+                          target_publish_at = ?, date_key = ?,
+                          updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?""",
+                (now_str, now_str, now_str, day_key, int(sh["slot_id"])),
+            )
+            conn.execute(
+                "UPDATE shorts_planned_slots SET status = 'cancelled', "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (int(pend["id"]),),
+            )
+            conn.commit()
+        logger.info(
+            "[channel %s] Drenaje: short #%s promovido a franja de hoy (slot %s) "
+            "para cubrir el hueco del día",
+            channel_id, sh["short_id"], sh["slot_id"],
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Promote backlog short failed (channel %s): %s",
+                       channel_id, exc)
+        return False
+
+
 def _upload_queued_shorts(db=None, max_per_pass: int = 3) -> int:
     """Válvula de goteo: sube shorts en cola (todos los tipos) gradualmente.
 
@@ -7544,6 +7625,9 @@ def _upload_queued_shorts(db=None, max_per_pass: int = 3) -> int:
         channels = db.get_channels(active_only=True) or []
     except Exception:
         return 0
+
+    # Canales con generación suprimida por el modo drenaje (tienen cola >= piso).
+    _drain_suppressed = _drain_suppressed_channel_ids(db)
 
     uploaded = 0
     for ch in channels:
@@ -7601,6 +7685,16 @@ def _upload_queued_shorts(db=None, max_per_pass: int = 3) -> int:
                 continue
         except Exception:
             pass
+        # Modo drenaje: si el canal tiene cola >= piso, su slot pending de hoy
+        # NO se despacha (se suprime la generación) y los shorts de la cola
+        # tienen franja en días futuros → el hueco del día quedaba vacío.
+        # Promovemos un short ya generado al hueco de hoy antes de consultar.
+        if cid in _drain_suppressed:
+            try:
+                _promote_backlog_into_due_slot(cid, db=db)
+            except Exception as exc:
+                logger.warning("[%s] promote backlog short error: %s", slug, exc)
+
         # Siguiente short en cola CUYA FRANJA YA LLEGÓ (orden por target, no
         # por id). No se drena inventario futuro en cada tick.
         # Se evalúan varios candidatos en orden: si el primero lo retiene un
