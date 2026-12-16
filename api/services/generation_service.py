@@ -1109,25 +1109,56 @@ async def _run_video_in_subprocess(
         canal, video_id, job_id, _bloque_count, len(_assets_list), test_mode,
     )
 
-    ctx = multiprocessing.get_context("spawn")
-    # Use a multiprocessing.Queue so the child can send the result back.
-    result_queue: multiprocessing.Queue = ctx.Queue(maxsize=1)
-
-    from api.services.pipeline_worker import run_video_render
-
-    p = ctx.Process(
-        target=run_video_render,
-        args=(
-            canal, video_id, job_id,
-            bloques_json, media_assets_json,
-            audio_path, ts_path,
-            scene_ranges_json, cta_audio,
-            test_mode, result_queue,
-        ),
-        daemon=False,  # we join() explicitly
-        name=f"autotube-render-{job_id}",
+    # ── Isolated subprocess via CLI + optional systemd scope ──
+    # multiprocessing.Process children inherit the API cgroup
+    # (autotube-panel.service MemoryHigh/MemoryMax). A heavy reassembly
+    # render there throttles the API and can hang it until the systemd
+    # watchdog sends SIGABRT. Launch a standalone Python process instead
+    # and wrap it with systemd-run --scope when scope isolation is enabled.
+    import tempfile
+    _payload_fd, _payload_path = tempfile.mkstemp(
+        prefix=f"autotube_render_{job_id}_", suffix=".json"
     )
-    p.start()
+    with os.fdopen(_payload_fd, "w", encoding="utf-8") as _pf:
+        _json.dump({
+            "canal": canal,
+            "video_id": video_id,
+            "job_id": job_id,
+            "bloques_json": bloques_json,
+            "media_assets_json": media_assets_json,
+            "audio_path": audio_path,
+            "timestamps_path": ts_path,
+            "scene_ranges_json": scene_ranges_json,
+            "cta_audio_path": cta_audio,
+            "test_mode": test_mode,
+        }, _pf, ensure_ascii=False)
+    _result_path = _payload_path + ".result"
+
+    cmd = [
+        sys.executable, "-m", "api.services.pipeline_worker",
+        "--payload", _payload_path,
+        "--result", _result_path,
+    ]
+    try:
+        from api.services.worker_isolation import wrap_worker_command
+        cmd = wrap_worker_command(cmd, job_id)
+    except Exception:
+        pass
+
+    try:
+        _render_log = settings.LOGS_DIR / f"render_worker_{job_id}.log"
+        _render_log.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        _render_log = Path("logs") / f"render_worker_{job_id}.log"
+        _render_log.parent.mkdir(parents=True, exist_ok=True)
+
+    p = subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdout=open(_render_log, "w"),
+        stderr=subprocess.STDOUT,
+        env=dict(os.environ, AUTOTUBE_JOB_ID=str(job_id)),
+    )
     logger.info("Render subprocess started: PID=%d", p.pid)
 
     # ── 2b. Release serialized data from parent RAM ────────────
@@ -1183,24 +1214,36 @@ async def _run_video_in_subprocess(
     _deadline = time.time() + _MAX_RENDER_SEC
 
     try:
-        while p.is_alive():
+        while p.poll() is None:
             if time.time() > _deadline:
                 logger.error("Render subprocess timed out after %ds — killing PID %d",
                              _MAX_RENDER_SEC, p.pid)
                 p.terminate()
                 await asyncio.sleep(5)
-                if p.is_alive():
+                if p.poll() is None:
                     p.kill()
                 break
             await asyncio.sleep(2)
-        p.join(timeout=10)
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
     except asyncio.CancelledError:
         logger.warning("Job cancelled — terminating render subprocess PID %d", p.pid)
         p.terminate()
         await asyncio.sleep(3)
-        if p.is_alive():
+        if p.poll() is None:
             p.kill()
-        p.join(timeout=5)
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+        for _tmp in (_payload_path, _result_path):
+            try:
+                os.unlink(_tmp)
+            except OSError:
+                pass
         raise  # re-raise so the caller's async with releases the semaphore
     except Exception:
         pass
@@ -1213,24 +1256,30 @@ async def _run_video_in_subprocess(
             except asyncio.CancelledError:
                 pass
 
-    # ── 4b. Read Queue result (IPC, more reliable) ──────────────
+    # ── 4b. Read result JSON written by the isolated worker ────
     _queue_result = None
     _queue_err = None
     try:
-        _queue_result = result_queue.get_nowait()
+        _queue_result = _Path(_result_path).read_text(encoding="utf-8")
         if _queue_result:
             _qr = _json.loads(_queue_result)
             if _qr.get("success") and _qr.get("video_path"):
-                logger.info("Got video_path from Queue: %s", _qr["video_path"])
+                logger.info("Got video_path from result file: %s", _qr["video_path"])
             elif _qr.get("error"):
                 _queue_err = _qr["error"]
-                logger.warning("Render subprocess reported error via Queue: %s",
+                logger.warning("Render subprocess reported error via result file: %s",
                                _queue_err[:300])
     except Exception:
         pass
+    finally:
+        for _tmp in (_payload_path, _result_path):
+            try:
+                os.unlink(_tmp)
+            except OSError:
+                pass
 
     # ── 5. Collect result ──────────────────────────────────────
-    exit_code = p.exitcode if p.exitcode is not None else -1
+    exit_code = p.returncode if p.returncode is not None else -1
 
     def _real_render_error() -> str:
         """Surface the REAL render error instead of a generic message.

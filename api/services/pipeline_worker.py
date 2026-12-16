@@ -107,6 +107,7 @@ def run_video_render(
     cta_audio_path: str,
     test_mode: bool,
     result_queue=None,  # multiprocessing.Queue for IPC back to parent
+    result_path: str | None = None,  # optional JSON result file for CLI execution
 ) -> str:
     """Render the video body in a subprocess and return the result as JSON.
 
@@ -314,6 +315,16 @@ def run_video_render(
             except Exception as _q_exc:
                 logger.error("Failed to put result on Queue: %s", _q_exc)
 
+        if result_path:
+            try:
+                tmp_path = f"{result_path}.tmp"
+                Path(tmp_path).write_text(
+                    json.dumps(result, ensure_ascii=False), encoding="utf-8"
+                )
+                os.replace(tmp_path, result_path)
+            except Exception as _rp_exc:
+                logger.error("Failed to write result file: %s", _rp_exc)
+
     if not result["success"]:
         # ── Signal failure with a non-zero exit code ──────────────
         # The parent's success branch (exit_code == 0) assumed exit 0 == render
@@ -326,3 +337,49 @@ def run_video_render(
         sys.exit(1)
 
     return json.dumps(result, ensure_ascii=False)
+
+
+# ── Standalone CLI entry point ──────────────────────────────────────
+# Used by generation_service._run_video_in_subprocess so the render can be
+# launched via subprocess (optionally wrapped in a transient systemd scope),
+# instead of multiprocessing.Process which always stays in the API cgroup.
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Autotube isolated render worker")
+    parser.add_argument("--payload", required=True, help="JSON payload file")
+    parser.add_argument("--result", required=True, help="JSON result output file")
+    args = parser.parse_args(argv)
+
+    payload_path = Path(args.payload)
+    try:
+        payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    finally:
+        try:
+            payload_path.unlink()
+        except OSError:
+            pass
+
+    try:
+        run_video_render(
+            canal=payload["canal"],
+            video_id=int(payload["video_id"]),
+            job_id=int(payload["job_id"]),
+            bloques_json=payload.get("bloques_json", ""),
+            media_assets_json=payload.get("media_assets_json", ""),
+            audio_path=payload.get("audio_path", ""),
+            timestamps_path=payload.get("timestamps_path", ""),
+            scene_ranges_json=payload.get("scene_ranges_json", ""),
+            cta_audio_path=payload.get("cta_audio_path", ""),
+            test_mode=bool(payload.get("test_mode", False)),
+            result_queue=None,
+            result_path=args.result,
+        )
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
