@@ -365,3 +365,46 @@ def classify_topic_safety(
     if not use_llm:
         return SafetyVerdict(safe=True, reason="", categories=[], source="default")
     return _llm_check(topic, title, script_texts or [])
+
+
+# ── Barandillas de packaging (dic 2026) ────────────────────────────────
+# El filtro de política se aplica también a lo que se ve en el feed: título y
+# texto pintado de la miniatura. Qué comprueba y qué NO:
+#   * bloquea claims médicos de cura, violencia gráfica, autolesión y los
+#     marcadores de clickbait de alto riesgo ACUMULADOS (>=2) en el título;
+#   * NO bloquea temas médicos ni «niño» en el título (es el nicho de canal5):
+#     el filtro de menores duro se queda en el guion (classify_topic_safety);
+#   * exige que el texto no repita 2+ clichés vacíos (genérico).
+_PACKAGING_BLOCK_CATEGORIES = (
+    "claims_medicos", "violencia_grafica", "autolesion", "consejo_medico",
+)
+
+
+def packaging_policy_reasons(title: str = "", overlay: str = "") -> list[str]:
+    """Motivos de política para el packaging visible (vacío = OK)."""
+    reasons: list[str] = []
+    try:
+        from pipeline.title_tokens import BANNED_TOKENS as _BT, normalize as _tn
+    except Exception:  # pragma: no cover - defensivo
+        _BT, _tn = _SHARED_BANNED_TOKENS, _normalize
+    title_norm = _normalize(title or "")
+    overlay_norm = _normalize(overlay or "")
+    combined = f"{title_norm} {overlay_norm}".strip()
+    if not combined:
+        return reasons
+    for category in _PACKAGING_BLOCK_CATEGORIES:
+        for pattern in _BLOCK_PATTERNS.get(category, []):
+            if _normalize(pattern) in combined:
+                reasons.append(f"policy:{category}")
+                break
+    clickbait_markers = [
+        p for p in _BLOCK_PATTERNS.get("clickbait_riesgo", [])
+        if _normalize(p) in title_norm
+    ]
+    if len(clickbait_markers) >= 2:
+        reasons.append("policy:clickbait_riesgo")
+    for token in _BT:
+        if _tn(token) and _tn(token) in _normalize(f"{title or ''} {overlay or ''}"):
+            reasons.append("policy:banned_token")
+            break
+    return list(dict.fromkeys(reasons))

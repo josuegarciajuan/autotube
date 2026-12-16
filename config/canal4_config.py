@@ -479,6 +479,14 @@ THUMBNAIL_CONCEPT_DIRECTIVE = (
     "con emoción intensa pero creíble. En el resto de casos la cara es, como "
     "mucho, un elemento secundario y pequeño; nunca la imagen entera."
 )
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'bright cold daylight, vivid colors, high key, strong rim light',
+    "palette_phrase": 'rescue orange and cyan palette',
+    "anomaly_marker": 'rescue orange arrow marker',
+}
+
 THUMBNAIL_MANUAL_STYLE = {
     "visual_style": "distress_signal",
     "color_palette": {"primary": "#0F2841", "accent": "#FF5C00", "text": "#FFFFFF", "shadow": "#060C18"},

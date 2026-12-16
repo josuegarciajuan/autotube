@@ -612,6 +612,16 @@ REGLAS OBLIGATORIAS:
 - Curiosidad honesta: tensión, contradicción o consecuencia real. Power words
   permitidas: nadie, secreto, oculto, prohibido, verdad, desapareció, sin rastro.
   Prohibido: maldito, increíble, imposible, milagro, cura, superlativos sin dato.
+- FÓRMULAS DE ALTO CTR (elige la que mejor encaje; el vídeo DEBE cumplir lo que
+  la fórmula promete, es la frontera con el clickbait engañoso de YouTube):
+  (1) cifra/plazo + duda: «9 años escondida: ¿por qué nadie la buscó?»;
+  (2) contradicción: «El remedio que alivió el dolor y mató a 3 pacientes»;
+  (3) pregunta imposible: «¿Qué vio el piloto 12 minutos antes de desaparecer?»;
+  (4) objeto clave: «La caja que nadie abrió en 80 años»;
+  (5) negación sorpresa: «No era un tumor: los médicos se equivocaron 7 años».
+  Coloca la palabra clave al inicio (primeros 40 caracteres) y el hueco de
+  curiosidad al final. El título y el texto de la miniatura se COMPLEMENTAN:
+  nunca digas lo mismo en ambos.
 
 Responde SOLO con JSON: {{"candidates": ["título 1", "título 2", ...]}}"""
 

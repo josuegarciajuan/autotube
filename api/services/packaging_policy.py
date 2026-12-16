@@ -71,6 +71,14 @@ def validate_title(title: str, config) -> ValidationResult:
     if is_all_caps(text):
         reasons.append("all_caps")
 
+    # Barandillas de política visible (dic 2026): claims médicos de cura,
+    # violencia gráfica, autolesión y clickbait acumulado (>=2 marcadores).
+    try:
+        from pipeline.content_safety import packaging_policy_reasons
+        reasons.extend(packaging_policy_reasons(title=text))
+    except Exception:  # pragma: no cover - defensivo
+        pass
+
     return ValidationResult(not reasons, tuple(dict.fromkeys(reasons)))
 
 
@@ -81,14 +89,28 @@ _OVERLAY_CLICHES = {
 }
 
 
-def validate_thumbnail_overlay(overlay: str, max_chars: int = 32) -> ValidationResult:
+def validate_thumbnail_overlay(overlay: str, max_chars: int = 32, config=None) -> ValidationResult:
     text = " ".join(str(overlay or "").split())
     reasons: list[str] = []
     # A "L1 | L2" overlay is two independent lines: the char budget applies to
     # each line, not to the joined string (otherwise every 2-line overlay would
     # be rejected at the fail-closed upload gate).
     lines = [part.strip() for part in text.split("|")] if "|" in text else [text]
-    if any(len(line) > max_chars for line in lines if line):
+    if config is not None:
+        # Dic 2026: un único tope por línea — THUMBNAIL_OVERLAY_BUDGETS
+        # (l1/l2), la misma fuente que usan el generador y el pintor.
+        try:
+            from pipeline.packaging_brief import overlay_budgets
+            budgets = overlay_budgets(config)
+        except Exception:  # pragma: no cover - defensivo
+            budgets = {}
+        limits = [int(budgets.get("l1", max_chars)), int(budgets.get("l2", max_chars))]
+        if any(
+            len(line) > limits[min(i, len(limits) - 1)]
+            for i, line in enumerate(lines) if line
+        ):
+            reasons.append("length")
+    elif any(len(line) > max_chars for line in lines if line):
         reasons.append("length")
     tokens = [t.strip("|,:;.!?()[]").casefold() for t in text.split()]
     if len(set(tokens) & _OVERLAY_CLICHES) >= 2:
@@ -204,6 +226,7 @@ def validate_video_packaging(video: dict, config) -> ValidationResult:
     results.append(validate_thumbnail_overlay(
         video.get("thumbnail_text", ""),
         int(getattr(config, "THUMBNAIL_MAX_OVERLAY_CHARS", 32)),
+        config=config,
     ))
     results.append(validate_packaging_coherence(video, config))
     results.append(validate_thumbnail_file(video.get("thumbnail_path", "")))

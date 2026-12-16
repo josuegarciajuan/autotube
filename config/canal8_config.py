@@ -152,6 +152,14 @@ THUMBNAIL_VISUAL_STYLE = (
     "central eerie object, bold white text, VHS/CRT texture, high contrast, "
     "mystery and depth."
 )
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'neon bright glow, vivid colors, high key, strong rim light',
+    "palette_phrase": 'neon green and magenta palette',
+    "anomaly_marker": 'neon green glitch frame around the detail',
+}
+
 THUMBNAIL_MANUAL_STYLE = "Liminal/glitch, neon green/magenta, bold text, VHS texture."
 THUMBNAIL_BORDER_COLOR = (0, 220, 180)
 THUMBNAIL_TEXT_STROKE_COLOR = (0, 0, 0)

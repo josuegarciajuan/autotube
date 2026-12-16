@@ -958,8 +958,22 @@ THUMBNAIL_SALIENT_CROP = True         # recorte 16:9 centrado en el sujeto
 THUMBNAIL_TEXT_PANEL_MODE = "auto"    # auto | always | never
 THUMBNAIL_TEXT_PANEL_OPACITY = 120
 THUMBNAIL_BADGE_FONT_PX = 40          # ~5,5 px a 100 px de alto (legible)
+# "quota" (dic 2026): reparto mixto ~40 % con rostro por canal, racha máx. 2,
+#   ventana de 20 vídeos; rostro real de stock solo para person/medical.
 # "person_only": la cara solo protagoniza si la persona ES la historia.
-THUMBNAIL_FACE_ROLE_POLICY = "person_only"
+THUMBNAIL_FACE_ROLE_POLICY = "quota"
+THUMBNAIL_FACE_TARGET_RATIO = 0.4    # fracción objetivo de miniaturas con rostro
+THUMBNAIL_FACE_WINDOW = 20           # ventana móvil de vídeos del canal
+THUMBNAIL_FACE_MAX_STREAK = 2        # racha máxima seguidas con/sin rostro
+# Identidad visual propia por canal (se sobrescribe en config/{slug}_config.py).
+#   light: descripción de la luz/atmósfera (eje único, siempre brillante)
+#   palette_phrase: combinación de color de la identidad
+#   anomaly_marker: marcador visual del detalle extraño de la escena
+THUMBNAIL_IDENTITY = {
+    "light": "bright vivid colors, high key lighting, strong rim light, high contrast",
+    "palette_phrase": "",
+    "anomaly_marker": "",
+}
 # Sellos de credibilidad que NO se pueden pintar sin evidencia en el guion.
 THUMBNAIL_BADGE_CLICHES = [
     "oculto", "oculta", "real", "prohibido", "impactante", "increible",

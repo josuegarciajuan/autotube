@@ -536,6 +536,14 @@ THUMBNAIL_LAYOUT_POOL = [
 ]
 
 THUMBNAIL_VISUAL_STYLE = "ancient_mystery"
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'sun-drenched golden daylight, bright vivid colors, high key, strong rim light',
+    "palette_phrase": 'turquoise and ochre palette',
+    "anomaly_marker": 'glowing cyan circle',
+}
+
 THUMBNAIL_MANUAL_STYLE = {
     "visual_style": "ancient_mystery",
     "color_palette": {"primary": "#6B4C3B", "accent": "#D4A843", "text": "#D4A843", "shadow": "#1A0F08"},

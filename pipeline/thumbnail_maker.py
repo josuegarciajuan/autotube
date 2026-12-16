@@ -261,6 +261,17 @@ class ThumbnailMaker:
         self.face_role_policy = str(
             getattr(config, "THUMBNAIL_FACE_ROLE_POLICY", "person_only")
         ).lower()
+        # Dic 2026: cuota mixta de rostros por canal (~40 %) e identidad visual.
+        self.face_target_ratio = float(getattr(config, "THUMBNAIL_FACE_TARGET_RATIO", 0.4))
+        try:
+            self.face_window = max(1, int(getattr(config, "THUMBNAIL_FACE_WINDOW", 20)))
+        except (TypeError, ValueError):
+            self.face_window = 20
+        try:
+            self.face_max_streak = max(1, int(getattr(config, "THUMBNAIL_FACE_MAX_STREAK", 2)))
+        except (TypeError, ValueError):
+            self.face_max_streak = 2
+        self.identity = dict(getattr(config, "THUMBNAIL_IDENTITY", None) or {})
 
         self.font = _find_font(self.font_size, bold=True,
                                font_name=self.font_family)
@@ -607,7 +618,13 @@ class ThumbnailMaker:
                 preferred_layout=getattr(brief, "layout", "") or "",
                 video_id=video_id,
                 face_role_policy=self.face_role_policy,
+                **self._face_policy_kwargs(recent_context),
             )
+        from pipeline.thumbnail_face_policy import face_stats
+        logger.info(
+            "[Thumbnail v3] face quota: %s",
+            face_stats(recent_context.get("faces") or [], window=self.face_window),
+        )
         # Make the chosen layout authoritative for the recompose.
         brief.layout = art_direction.layout
         self._last_art_direction = art_direction
@@ -852,6 +869,7 @@ class ThumbnailMaker:
             preferred_layout=getattr(variant_briefs[0], "layout", "") or "",
             video_id=video_id,
             face_role_policy=self.face_role_policy,
+            **self._face_policy_kwargs(recent_context),
         )
         self._last_art_direction = art
         base_image = self._generate_subject_image(
@@ -1144,6 +1162,29 @@ class ThumbnailMaker:
 
     # ── v3: recent-thumbnail context (diversity memory) ──────────
 
+    def _face_policy_kwargs(self, recent_context: dict | None) -> dict:
+        """Argumentos de cuota de rostros para ``art_director.plan``."""
+        ctx = recent_context or {}
+        return {
+            "recent_face_roles": ctx.get("faces") or [],
+            "face_target_ratio": self.face_target_ratio,
+            "face_window": self.face_window,
+            "face_max_streak": self.face_max_streak,
+        }
+
+    def _prompt_identity(self) -> dict:
+        """Identidad visual del canal (THUMBNAIL_IDENTITY) o vacío."""
+        return dict(self.identity or {})
+
+    @staticmethod
+    def _face_mode_for(art) -> str:
+        """Modo de cara para el prompt: la IA nunca dibuja un rostro identificable."""
+        if str(getattr(art, "provider_main", "")) != "ai":
+            return "none"
+        if str(getattr(art, "subject_type", "")) in ("person", "medical"):
+            return "no_face"
+        return "none"
+
     def _load_recent_context(self, slug: str, video_id: int = 0) -> dict:
         """Fetch the last N thumbnails of this channel for the diversity guard."""
         if not slug or not video_id:
@@ -1164,7 +1205,7 @@ class ThumbnailMaker:
             if not channel_id:
                 return {}
             rows = db.get_recent_thumbnail_context(
-                channel_id, limit=max(3, self.layout_history_depth)
+                channel_id, limit=max(3, self.layout_history_depth, self.face_window)
             )
             return build_recent_context(rows)
         except Exception as exc:
@@ -1258,34 +1299,50 @@ class ThumbnailMaker:
         brief: "ThumbnailBrief",
         style: dict,
         slug: str,
+        *,
+        layout: str = "",
+        face_mode: str = "none",
     ) -> Path:
-        """Generate a thumbnail base image with 3-stage retry logic.
+        """Generate a thumbnail base image with 2-stage retry logic.
 
-        Pipeline:
-        1. Attempt 1: Original Pollo AI prompt (unchanged).
-        2. Attempt 2 (retry 1): Content-filter-safe rewrite of the original prompt.
-        3. Attempt 3 (retry 2): Generic style-based prompt (no specific subject).
-        4. Final fallback: Rich gradient canvas from channel color palette
-           (never a black image — always visually presentable).
+        Pipeline (dic 2026, ahorro de créditos Pollo):
+        1. Attempt 1: prompt del contrato único (escena clave + layout + luz).
+        2. Attempt 2 (retry 1): reescritura segura para el filtro de contenido.
+        3. Final fallback: gradiente del canal (nunca negro).
 
-        Returns a Path to the image (Pollo-generated or gradient fallback).
+        Se eliminó el tercer intento «genérico»: gastaba un crédito más y su
+        prompt contradecía el eje luminoso («mysterious mood, cinematic
+        lighting» contra ``BRIGHT_SUFFIX``). Ahora 1 generación + 1 reintento.
         """
         from pipeline.thumbnail_style_engine import build_pollo_prompt
         from pipeline.ai_image_generator import AIImageGenerator, PolloAIError
+        from pipeline.thumbnail_prompt import validate_prompt
 
-        # ── Build base prompt and alternative prompts ──────────
-        original_prompt = build_pollo_prompt(brief.image_concept, style)
-        safe_prompt = self._prompt_safe_rewrite(original_prompt)
-
-        # Generic prompt: only style suffix + neutral scene, no specific subject
-        style_suffix = style.get("pollo_prompt_suffix", "")
-        generic_prompt = (
-            "Dramatic atmospheric cinematic scene, mysterious mood, "
-            "professional documentary photography. "
-            f"{style_suffix}. "
-            "high contrast, cinematic lighting, photorealistic, 8K resolution. "
-            "--no text, watermark, logo, signature, low quality, nudity"
+        # ── Build base prompt and alternative prompt ───────────
+        original_prompt = build_pollo_prompt(
+            brief.image_concept,
+            style,
+            layout=layout or getattr(brief, "layout", "") or "",
+            identity=self._prompt_identity(),
+            face_mode=face_mode,
         )
+        problems = validate_prompt(original_prompt)
+        if problems:
+            logger.warning(
+                "[Thumbnail v3] prompt contract violations: %s — rebuilt without style suffix",
+                ", ".join(problems),
+            )
+            original_prompt = build_pollo_prompt(
+                brief.image_concept,
+                {"pollo_prompt_suffix": ""},
+                layout=layout or getattr(brief, "layout", "") or "",
+                identity=self._prompt_identity(),
+                face_mode=face_mode,
+            )
+            problems = validate_prompt(original_prompt)
+            if problems:
+                logger.error("[Thumbnail v3] prompt still invalid: %s", ", ".join(problems))
+        safe_prompt = self._prompt_safe_rewrite(original_prompt)
 
         ai_gen = None  # lazy init — reuse across attempts
 
@@ -1323,12 +1380,6 @@ class ThumbnailMaker:
                 return result
         else:
             logger.info("[Thumbnail v2] F3: Safe rewrite identical to original — skipping retry 1")
-
-        # ── Attempt 3: Generic style-based prompt ──────────────
-        logger.info("[Thumbnail v2] F3: Retrying with generic style-based prompt")
-        result = _try_generate("generic", generic_prompt, "a3_generic")
-        if result:
-            return result
 
         # ── Final fallback: gradient canvas (NEVER black) ──────
         logger.warning("[Thumbnail v2] F3: All Pollo AI attempts failed — using gradient fallback")
@@ -1477,7 +1528,13 @@ class ThumbnailMaker:
                     logger.info("[Thumbnail v3] subject from stock: %s", stock)
                     return stock
             logger.info("[Thumbnail v3] stock subject unavailable — falling back to AI")
-        return self._generate_with_quality_control(brief=brief, style=style, slug=slug)
+        return self._generate_with_quality_control(
+            brief=brief,
+            style=style,
+            slug=slug,
+            layout=getattr(art, "layout", "") or "",
+            face_mode=self._face_mode_for(art),
+        )
 
     def _fetch_stock_image(
         self, query: str, slug: str, tag: str = "img", n: int = 3,

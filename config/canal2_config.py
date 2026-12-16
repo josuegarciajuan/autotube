@@ -738,6 +738,14 @@ THUMBNAIL_LAYOUT_POOL = [
 
 THUMBNAIL_VISUAL_STYLE = "moody_atmospheric"
 
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'warm golden light, bright vivid colors, high key, strong rim light',
+    "palette_phrase": 'teal and warm amber palette',
+    "anomaly_marker": 'bright yellow hand-drawn circle',
+}
+
 THUMBNAIL_MANUAL_STYLE = {
     "visual_style": "moody_atmospheric",
     "color_palette": {
