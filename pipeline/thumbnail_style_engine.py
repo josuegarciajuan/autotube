@@ -384,37 +384,42 @@ def _decide_style_via_llm(
     return merged
 
 
-def build_pollo_prompt(image_concept: str, style_profile: dict) -> str:
+def build_pollo_prompt(
+    image_concept: str,
+    style_profile: dict,
+    *,
+    layout: str = "",
+    identity: dict | None = None,
+    face_mode: str = "none",
+) -> str:
     """Combine an image concept with the channel style profile into a Pollo AI prompt.
 
-    Structure: [focal subject] + [composition (rule of thirds, lower-third empty)]
-    + [lighting/lens] + [mood/atmosphere] + [style suffix] + [quality booster] + [negative prompt].
+    Delegado en :func:`pipeline.thumbnail_prompt.build_thumbnail_prompt`, que es
+    el contrato único (dic 2026): un solo eje de luz, zona de texto según el
+    layout, léxico seguro y presupuesto de caracteres. Antes esta función
+    concatenaba «viral YouTube thumbnail», «negative space in lower third» y
+    «cinematic depth of field» sin mirar el layout ni el sufijo del canal, que
+    podían pedir lo contrario.
 
     Args:
         image_concept: Description of what the thumbnail should show
             (e.g. "abandoned hospital corridor with a half-open door at the end").
         style_profile: Dict from ``get_channel_style()``.
+        layout: Layout chosen by the art director (decides the text-free zone).
+        identity: Optional per-channel visual identity (``THUMBNAIL_IDENTITY``).
+        face_mode: ``none`` | ``no_face`` (AI person without visible face) | ``face``.
 
     Returns:
         A complete prompt string ready for Pollo AI.
     """
-    suffix = style_profile.get("pollo_prompt_suffix", "")
+    from pipeline.thumbnail_prompt import build_thumbnail_prompt
 
-    quality_suffix = (
-        "photorealistic, vivid colors, viral YouTube thumbnail, 8K, "
-        "professional, " + BRIGHT_SUFFIX
-    )
-
-    negative_prompt = (
-        "flat lighting, dull colors, boring, generic, low contrast, washed out, "
-        "mundane, ordinary, amateur, blurry, pixelated, overexposed, underexposed, "
-        "text, watermark, logo, signature"
-    )
-
-    return (
-        f"{image_concept}. Rule of thirds composition, single dominant focal point, "
-        f"negative space in lower third reserved for text, cinematic depth of field. "
-        f"{suffix}. {quality_suffix}. --no {negative_prompt}"
+    return build_thumbnail_prompt(
+        image_concept,
+        style_profile,
+        layout=layout,
+        identity=identity,
+        face_mode=face_mode,
     )
 
 

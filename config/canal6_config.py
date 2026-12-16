@@ -156,6 +156,14 @@ THUMBNAIL_VISUAL_STYLE = (
     "text, high contrast, documentary news aesthetic. Never use URGENT/breaking "
     "news red-yellow alert styling: it mimics disinformation channels."
 )
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'studio bright light, vivid colors, high key, strong rim light',
+    "palette_phrase": 'red and white palette',
+    "anomaly_marker": 'bold red underline marker',
+}
+
 THUMBNAIL_MANUAL_STYLE = "Claim + VERIFICADO/FALSO seal, evidence, magnifying glass, bold sans-serif, no clutter."
 THUMBNAIL_BORDER_COLOR = (200, 30, 45)
 THUMBNAIL_TEXT_STROKE_COLOR = (0, 0, 0)

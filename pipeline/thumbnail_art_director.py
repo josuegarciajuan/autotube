@@ -31,13 +31,21 @@ FACE_ROLES = ("protagonist", "secondary", "none")
 #   main  : "ai" (Pollo) | "stock" (Unsplash/Pexels/Pixabay)
 #   face  : "stock" | "none"   (human faces are NEVER AI-generated)
 #   inset : "stock" | "scene_image" | "none"
+#
+# Dic 2026 (ronda clickbait): `person`, `object_artifact` y `event` iban a
+# STOCK y eso produjo las miniaturas irrelevantes (una playa para «236.000
+# ¿POR QUÉ NADIE GRITA?», una cámara para «OSCURO») y la caída de CTR del 1,55 %
+# al 1,24 % al entrar el pipeline v3 (11-nov). Por defecto todo se genera con
+# IA (escena clave del tema). Única excepción: cuando la cara es PROTAGONISTA
+# (`face_role == "protagonist"`), la imagen principal es el rostro humano real
+# de stock — nunca una cara generada por IA.
 PROVIDER_TABLE: dict[str, dict[str, str]] = {
-    "person": {"main": "stock", "face": "stock", "inset": "none"},
+    "person": {"main": "ai", "face": "stock", "inset": "none"},
     "place": {"main": "ai", "face": "none", "inset": "stock"},
-    "object_artifact": {"main": "stock", "face": "none", "inset": "scene_image"},
+    "object_artifact": {"main": "ai", "face": "none", "inset": "scene_image"},
     "concept": {"main": "ai", "face": "none", "inset": "stock"},
     "medical": {"main": "ai", "face": "stock", "inset": "stock"},
-    "event": {"main": "stock", "face": "none", "inset": "stock"},
+    "event": {"main": "ai", "face": "none", "inset": "stock"},
 }
 
 # ── Topic-first creative directive (replaces the MrBeast face directive) ──
@@ -162,7 +170,13 @@ def resolve_provider_plan(subject_type: str, face_role: str,
                           explicit_main: str = "", explicit_face: str = "") -> dict:
     """Return a validated provider plan for the given subject/face role."""
     base = PROVIDER_TABLE.get(subject_type, PROVIDER_TABLE["concept"])
-    main = explicit_main if explicit_main in ("ai", "stock") else base["main"]
+    # La cara protagonista es SIEMPRE un rostro real de stock (nunca IA).
+    # El resto es SIEMPRE escena clave generada por IA: se ignora un
+    # `explicit_main="stock"` del brainstorm (producía la playa/cámara).
+    if face_role == "protagonist":
+        main = "stock"
+    else:
+        main = "ai"
     if face_role == "none":
         face = "none"
     else:
@@ -208,17 +222,19 @@ def build_recent_context(rows: list[dict] | None) -> dict:
     """Summarise recent thumbnails (newest first) for prompt injection.
 
     ``rows`` come from ``ExtendedDatabase.get_recent_thumbnail_context`` and are
-    expected to contain ``thumbnail_layout``, ``thumbnail_color_key`` and
-    ``thumbnail_subject``.
+    expected to contain ``thumbnail_layout``, ``thumbnail_color_key``,
+    ``thumbnail_subject`` y ``thumbnail_face_role`` (cuota de rostros).
     """
     rows = rows or []
     layouts = [str(r.get("thumbnail_layout") or "") for r in rows]
     colors = [str(r.get("thumbnail_color_key") or "") for r in rows]
     subjects = [str(r.get("thumbnail_subject") or "") for r in rows]
+    faces = [str(r.get("thumbnail_face_role") or "") for r in rows]
     return {
         "layouts": [layout for layout in layouts if layout],
         "colors": [color for color in colors if color],
         "subjects": [subject for subject in subjects if subject],
+        "faces": [face for face in faces if face],
     }
 
 
@@ -258,17 +274,42 @@ class ThumbnailArtDirector:
         preferred_layout: str = "",
         video_id: int = 0,
         face_role_policy: str = "auto",
+        recent_face_roles: list[str] | None = None,
+        face_target_ratio: float | None = None,
+        face_window: int | None = None,
+        face_max_streak: int | None = None,
     ) -> ArtDirection:
+        from pipeline.thumbnail_face_policy import (
+            DEFAULT_MAX_STREAK,
+            DEFAULT_TARGET_RATIO,
+            DEFAULT_WINDOW,
+            decide_face_role,
+        )
+
         subject_type = normalize_subject_type(raw_subject_type, title=title,
                                                script=script_text)
         face_role = resolve_face_role(subject_type, allow_faces=allow_faces)
         policy = str(face_role_policy or "auto").strip().lower()
-        if policy == "person_only" and subject_type != "person":
+        if policy in ("none", "deny", "off", "false", "no"):
+            face_role = "none"
+        elif policy == "person_only" and subject_type != "person":
             # Nov 2026: aggregate CTR shows generic/secondary faces underperform.
             # A face is only allowed when the video is about a person.
             face_role = "none"
         elif policy in ("no_protagonist", "no_protagonist_faces"):
             face_role = "none" if face_role == "protagonist" else face_role
+        else:
+            # Dic 2026: cuota mixta (~40 % con rostro) por canal, con racha cap.
+            face_role = decide_face_role(
+                subject_type,
+                recent_face_roles,
+                allow_faces=allow_faces,
+                target_ratio=(
+                    DEFAULT_TARGET_RATIO if face_target_ratio is None else float(face_target_ratio)
+                ),
+                window=DEFAULT_WINDOW if face_window is None else int(face_window),
+                max_streak=DEFAULT_MAX_STREAK if face_max_streak is None else int(face_max_streak),
+            )
         providers = resolve_provider_plan(subject_type, face_role,
                                           explicit_main=raw_main,
                                           explicit_face=raw_face)

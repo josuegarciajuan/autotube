@@ -143,6 +143,14 @@ THUMBNAIL_VISUAL_STYLE = (
     "Vertical dramatic close-up, red and yellow palette, bold white text with "
     "black stroke, one clear emotion, high contrast, sense of urgency."
 )
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'high energy bright light, vivid colors, high key, strong rim light',
+    "palette_phrase": 'red and yellow palette',
+    "anomaly_marker": 'bold yellow arrow marker',
+}
+
 THUMBNAIL_MANUAL_STYLE = "Vertical close-up, red/yellow, bold text, urgency, one face or object."
 THUMBNAIL_BORDER_COLOR = (255, 70, 40)
 THUMBNAIL_TEXT_STROKE_COLOR = (0, 0, 0)

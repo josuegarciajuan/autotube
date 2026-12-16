@@ -474,6 +474,14 @@ THUMBNAIL_CONCEPT_DIRECTIVE = (
     "el sujeto principal con emocion intensa pero creible. En el resto de casos "
     "la cara es secundaria y pequena. SIN sangre visible."
 )
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'clean clinical bright light, vivid colors, high key, strong rim light',
+    "palette_phrase": 'cyan and crimson palette',
+    "anomaly_marker": 'bold red circle',
+}
+
 THUMBNAIL_MANUAL_STYLE = {
     "visual_style": "clinical_mystery",
     "color_palette": {"primary": "#E63946", "accent": "#00B4D8", "text": "#FFFFFF", "shadow": "#0A0A0F"},

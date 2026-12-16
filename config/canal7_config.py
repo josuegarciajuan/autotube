@@ -153,6 +153,14 @@ THUMBNAIL_VISUAL_STYLE = (
     "palette, clean infographic style, white text with dark stroke, high "
     "curiosity, no clutter."
 )
+# Identidad visual propia de miniatura (dic 2026): eje de luz único,
+# paleta y marcador de anomalía para el prompt de imagen.
+THUMBNAIL_IDENTITY = {
+    "light": 'sunny bright light, vivid colors, high key, strong rim light',
+    "palette_phrase": 'yellow and blue palette',
+    "anomaly_marker": 'bold yellow question highlight',
+}
+
 THUMBNAIL_MANUAL_STYLE = "Yellow/blue, big number, question mark, bold sans-serif, high contrast."
 THUMBNAIL_BORDER_COLOR = (250, 200, 40)
 THUMBNAIL_TEXT_STROKE_COLOR = (20, 35, 70)

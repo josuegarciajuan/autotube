@@ -182,6 +182,14 @@ REQUISITOS:
      devuélvela vacía.**
    - **NUNCA termines una línea en artículo/preposición/conjunción** (DE, DEL, LA,
      EL, LOS, QUE, SIN, BAJO, CON, POR, Y...). Si no cabe, usa menos palabras.
+   - FÓRMULAS DE ALTO CTR para la pareja L1+L2 (el guion DEBE poder pagarlas):
+     (1) cifra/plazo + pregunta: «9 AÑOS | ¿POR QUÉ NADIE LA BUSCÓ?»;
+     (2) contradicción: «LO CURÓ | Y LO MATÓ» (solo si es literal);
+     (3) negación sorpresa: «NO ERA UN TUMOR | 7 AÑOS DE ERROR»;
+     (4) objeto clave: «LA CAJA | NADIE LA ABRIÓ»;
+     (5) antes/después: «ANTES | DESPUÉS DE LA CIRUGÍA».
+     Usa cifras concretas del guion siempre que existan; son el gancho más
+     fuerte del feed.
 2. Indica la PALABRA DE ÉNFASIS (emphasis_word): una sola palabra (1-2 máximo) de L1 o L2
    que se resaltará en la miniatura. En minúsculas, sin puntuación.
 3. Define el BADGE/SELLO de confianza (badge_text): DOCUMENTAL, CASO REAL, ARCHIVO,

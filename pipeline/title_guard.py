@@ -105,6 +105,58 @@ def title_problem(title: str, *, max_chars: int = MAX_TITLE_CHARS) -> str | None
     return None
 
 
+# ── Limpieza de sufijos basura (dic 2026) ────────────────────────────
+# Regresión medida en producción: muchos títulos salían con un sufijo
+# inventado en Title Case pegado por el generador de turnos:
+#   «… | La Historia Perturbador», «… — El Misterio Pronóstico»,
+#   «… | Real para Siempre», «… | ¿La Verdad Severa?», «(CASO REAL) (CASO REAL)».
+# Antes title_problem los RECHAZABA y se perdía el título entero (caía a
+# fallback). Aquí se elimina el sufijo basura conservando la frase buena.
+_GARBAGE_SEGMENT_WORDS: frozenset[str] = frozenset({
+    "real", "caso", "documental", "increible", "severo", "severa", "siempre",
+    "pronostico", "remision", "perturbador", "perturbadora", "permanente",
+    "definitiva", "definitivo", "historia", "verdad", "secreto", "secreta",
+    "misterio", "oculto", "oculta", "asombroso", "asombrosa", "unico", "unica",
+    "grabado", "enterrado", "filtrado", "primera", "primero", "para", "fin",
+    "la", "el", "lo", "los", "las", "que", "unica", "definitiva", "historia",
+    "increible", "verdadero", "increibles", "asombrosas", "impactante",
+})
+_SEGMENT_STOPWORDS = frozenset({
+    "de", "del", "la", "el", "lo", "los", "las", "y", "para", "que", "un",
+    "una", "al", "en", "con", "por", "a", "o", "su",
+})
+_REPEATED_PAREN_RE = re.compile(r"\s*\(([^)]{2,40})\)(?:\s*\(\s*\1\s*\))+", re.IGNORECASE)
+
+
+def _looks_like_garbage_segment(segment: str) -> bool:
+    raw = str(segment or "").strip().strip("¿?¡!.,;:-—–")
+    if not raw:
+        return False
+    words = re.findall(r"[\wáéíóúñüÁÉÍÓÚÑÜ']+", raw)
+    if not words or len(words) > 6:
+        return False
+    normalized = [normalize(w) for w in words]
+    if not any(w in _GARBAGE_SEGMENT_WORDS for w in normalized):
+        return False
+    return all(w in _SEGMENT_STOPWORDS or word[:1].isupper() for word, w in zip(words, normalized))
+
+
+def clean_title(title: str) -> str:
+    """Quita sufijos basura Title Case y paréntesis repetidos, sin tocar la frase."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text:
+        return text
+    text = _REPEATED_PAREN_RE.sub(r" (\1)", text).strip()
+    for separator in (" | ", " — ", " – ", " - "):
+        if separator not in text:
+            continue
+        head, tail = text.rsplit(separator, 1)
+        head = head.strip()
+        if len(head) >= MIN_TITLE_CHARS and _looks_like_garbage_segment(tail):
+            text = head
+    return text.strip()
+
+
 def is_publishable_title(title: str, *, max_chars: int = MAX_TITLE_CHARS) -> bool:
     return title_problem(title, max_chars=max_chars) is None
 
@@ -121,16 +173,18 @@ def finalize_title(
 
     Order: the candidate itself → ``fallback`` → ``previous``. Nothing is
     truncated by characters: an invalid candidate is rejected, never patched,
-    so a half sentence can't slip into the upload.
+    so a half sentence can't slip into the upload. Antes de validar se pasan
+    los sufijos basura inventados (``clean_title``).
     """
-    for candidate in (title, fallback, previous):
-        if not candidate:
+    for raw in (title, fallback, previous):
+        if not raw:
             continue
+        candidate = clean_title(raw)
         problem = title_problem(candidate, max_chars=max_chars)
         if problem is None:
-            return str(candidate).strip()
+            return candidate
         logger.warning(
-            "%s: título rechazado (%s): %r", label, problem, str(candidate)[:120],
+            "%s: título rechazado (%s): %r", label, problem, str(raw)[:120],
         )
     return None
 
