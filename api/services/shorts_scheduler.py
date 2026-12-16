@@ -2817,6 +2817,60 @@ def realign_backlog_shorts_slots(db=None, now=None) -> dict:
     return result
 
 
+def _assign_slots_to_orphan_shorts(db, now=None) -> int:
+    """Crea un slot ``generated`` (vencido) para cada short generado SIN slot.
+
+    Un short ``generated`` sin ninguna fila en ``shorts_planned_slots`` no
+    tiene franja: la válvula lo retiene (no se publica a ciegas) y, al no
+    existir como slot, ningún replan lo recoloca → se queda en cola para
+    siempre (incidente canal5 dic-2026: 11 huérfanos bloqueaban 44 shorts).
+    Se crea un slot con target vencido para que ``redistribute`` lo reparta en
+    las próximas franjas respetando el cap diario.
+    """
+    import sqlite3
+
+    now_utc = now or datetime.now(UTC)
+    past = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+    created = 0
+    try:
+        with db._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT s.id, s.channel_id
+                     FROM shorts s
+                    WHERE s.type = 'native' AND s.status = 'generated'
+                      AND s.file_path IS NOT NULL AND s.file_path != ''
+                      AND (s.youtube_id IS NULL OR s.youtube_id = '')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM shorts_planned_slots sps
+                           WHERE sps.short_id = s.id
+                             AND sps.status IN ('pending','running','completed','generated')
+                      )"""
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    """INSERT INTO shorts_planned_slots
+                       (channel_id, date_key, scheduled_at, target_upload_at,
+                        target_publish_at, short_type, status, short_id,
+                        slot_position, slot_rank, franja_dup_index, source_mode,
+                        created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, 'native', 'generated', ?, 0, 0, 0,
+                               'original', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                    (int(row["channel_id"]), past[:10], past, past, past,
+                     int(row["id"])),
+                )
+                created += 1
+            if created:
+                conn.commit()
+    except Exception as exc:
+        logger.warning("Asignación de franja a shorts huérfanos falló: %s", exc)
+        return 0
+    if created:
+        logger.info("Shorts huérfanos (sin franja): %d slot(s) created para replanificar",
+                    created)
+    return created
+
+
 def redistribute_backlog_shorts_slots(db=None, now=None, *,
                                       stale_after_min: int = 10,
                                       cancel_orphans: bool = True,
@@ -2846,6 +2900,12 @@ def redistribute_backlog_shorts_slots(db=None, now=None, *,
 
     now_utc = now or datetime.now(UTC)
     result = {"retimed": 0, "cancelled_orphans": 0, "channels": {}}
+
+    # ── 0. Shorts generados sin slot: darles franja para que entren al reparto ──
+    try:
+        result["orphan_slots_created"] = _assign_slots_to_orphan_shorts(db, now_utc)
+    except Exception as exc:
+        logger.warning("redistribute backlog: assign orphan slots failed: %s", exc)
 
     # ── 1. Cancelar slots fantasma (short cancelled/failed) ──────────
     if cancel_orphans:
@@ -7543,14 +7603,20 @@ def _upload_queued_shorts(db=None, max_per_pass: int = 3) -> int:
             pass
         # Siguiente short en cola CUYA FRANJA YA LLEGÓ (orden por target, no
         # por id). No se drena inventario futuro en cada tick.
-        queued = db.get_queued_shorts(cid, limit=1, due_only=True)
+        # Se evalúan varios candidatos en orden: si el primero lo retiene un
+        # gate (huérfano sin franja, ASR, formato...), no debe bloquear a los
+        # demás (head-of-line) hasta el siguiente tick.
+        queued = db.get_queued_shorts(cid, limit=10, due_only=True)
         if not queued:
             continue
-        try:
-            if _upload_queued_short(queued[0], db=db):
-                uploaded += 1
-        except Exception as exc:
-            logger.warning("[%s] Queued short upload error: %s", slug, exc)
+        for _cand in queued:
+            try:
+                if _upload_queued_short(_cand, db=db):
+                    uploaded += 1
+                    break
+            except Exception as exc:
+                logger.warning("[%s] Queued short upload error: %s", slug, exc)
+                break
 
     if uploaded:
         logger.info("Cola de shorts: %d subido(s) esta pasada", uploaded)
