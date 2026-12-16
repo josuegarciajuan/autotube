@@ -228,6 +228,7 @@ def main():
     # live subprocess (survives API restart). Heartbeat keeps it from being
     # reaped as an orphan.
     heartbeat_stop = threading.Event()
+    mem_guard_stop = None
     if job_id:
         try:
             db.update_job(job_id, status="running", worker_pid=os.getpid(),
@@ -235,6 +236,34 @@ def main():
             heartbeat_stop = _start_heartbeat(db, job_id)
         except Exception as exc:
             log.warning("could not register worker_pid/heartbeat: %s", exc)
+        try:
+            from api.services.worker_memory_guard import start_memory_guard
+
+            def _on_short_memory_guard(rss_mb, limit_mb):
+                msg = (
+                    f"memory guard: worker RSS {rss_mb:.0f}MB exceeded limit "
+                    f"{limit_mb:.0f}MB — self-terminated"
+                )
+                try:
+                    from api.services.shorts_scheduler import _finalize_short_dispatch
+                    _finalize_short_dispatch(
+                        args.slot_id or None, job_id, args.channel_id,
+                        short_id=None, exc=RuntimeError(msg),
+                        generate_only=args.generate_only,
+                    )
+                except Exception as _fin_exc:
+                    log.error("memory guard finalize failed: %s", _fin_exc)
+                    try:
+                        db.update_job(job_id, status="failed", error_msg=msg[:500])
+                    except Exception:
+                        pass
+
+            mem_guard_stop = start_memory_guard(
+                job_id=job_id, video_id=None, db=db,
+                logger_override=log, on_exceed=_on_short_memory_guard,
+            )
+        except Exception as exc:
+            log.warning("could not start memory guard: %s", exc)
 
     short_id = None
     exc = None
@@ -265,6 +294,8 @@ def main():
             except Exception as _fin_exc:
                 log.error("could not finalize short dispatch: %s", _fin_exc)
         heartbeat_stop.set()
+        if mem_guard_stop is not None:
+            mem_guard_stop.set()
         try:
             import gc
             gc.collect()
