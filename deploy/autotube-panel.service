@@ -42,6 +42,10 @@ Environment=AUTOTUBE_DIST_IMAGES=1
 # huérfano hasta el bucle de "database is locked" del 14-dic-2026.
 # El script toma además un flock exclusivo, de modo que jamás corren dos
 # migraciones a la vez. El `-` mantiene el arranque tolerante a fallos.
+# Limpia hijos huérfanos que sigan dentro del cgroup del servicio (workers
+# antiguos sin scope, ffmpeg/Xvfb sueltos). Los workers en scopes transitorios
+# `autotube-worker-*.scope` están fuera de este cgroup y NO se tocan.
+ExecStartPre=-/usr/bin/python3 /root/autotube/scripts/cleanup_cgroup_leftovers.py
 ExecStartPre=-/usr/bin/python3 /root/autotube/scripts/migrate_db_once.py
 ExecStart=/usr/bin/python3 -m uvicorn api.main:app --host 0.0.0.0 --port 8000 --log-level info
 
