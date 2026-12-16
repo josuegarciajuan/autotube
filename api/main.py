@@ -142,6 +142,23 @@ async def lifespan(app: FastAPI):
         root_logger.addHandler(fh)
     logging.getLogger("autotube").info("File logging enabled → logs/api.log")
 
+    # ── Limpieza de huérfanos en el cgroup del servicio ──
+    # KillMode=process permite que hijos sin scope sobrevivan a reinicios.
+    # Los workers reales viven en autotube-worker-*.scope fuera de este cgroup;
+    # cualquier otro proceso aquí (Xvfb/ffmpeg/workers legacy) es un resto que
+    # hay que retirar antes de arrancar la nueva instancia.
+    try:
+        from api.services.cgroup_cleanup import cleanup_leftover_processes
+        _cleaned = cleanup_leftover_processes()
+        if _cleaned:
+            logging.getLogger("autotube.startup").warning(
+                "Cgroup leftovers terminated at startup: %s", _cleaned
+            )
+    except Exception as _cg_exc:
+        logging.getLogger("autotube.startup").warning(
+            "Cgroup leftover cleanup skipped: %s", _cg_exc
+        )
+
     # ── Observabilidad estructurada (JSONL correlacionado) ──
     try:
         from pipeline.observability import setup_obs_logging
