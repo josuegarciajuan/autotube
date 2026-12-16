@@ -244,3 +244,54 @@ def test_stable_minute_is_deterministic():
 
     assert _stable_minute(3, 12) == _stable_minute(3, 12)
     assert 0 <= _stable_minute(3, 12) <= 59
+
+
+def test_due_queue_does_not_head_of_line_block_on_orphan(tmp_path):
+    """Un huérfano (sin franja) no debe ir antes que un due con franja real.
+
+    Incidente canal5 (dic 2026): 11 shorts sin slot, ordenados por created_at,
+    iban primero en `due_only`; la válvula cogía 1, lo retenía (sin franja) y
+    el resto de la cola no se intentaba nunca.
+    """
+    db = _db(tmp_path)
+    now = datetime.now(timezone.utc)
+    orphan = _short(db, "generated", 1)
+    due_sid = _short(db, "generated", 2)
+    _generated_slot(db, due_sid, (now - timedelta(minutes=1)).strftime(
+        "%Y-%m-%d %H:%M:%S"))
+    # El huérfano es más antiguo que la franja due.
+    with db._connect() as conn:
+        conn.execute(
+            "UPDATE shorts SET created_at = ? WHERE id = ?",
+            ((now - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S"), orphan),
+        )
+        conn.commit()
+
+    queued = db.get_queued_shorts(1, limit=1, due_only=True)
+    assert [q["id"] for q in queued] == [due_sid]
+    assert queued[0]["slot_id"] is not None
+
+
+def test_redistribute_assigns_slot_to_orphan_generated_short(tmp_path):
+    """Un short generado sin slot recibe franja y se reparte (no queda atrapado)."""
+    from api.services import shorts_scheduler as ss
+
+    db = _db(tmp_path)
+    _franjas(db)
+    now = datetime(2026, 10, 20, 6, 0, tzinfo=timezone.utc)
+    sid = _short(db, "generated", 1)
+
+    res = ss.redistribute_backlog_shorts_slots(db, now=now, stale_after_min=10)
+
+    assert res["orphan_slots_created"] == 1
+    assert res["retimed"] == 1
+    with db._connect() as conn:
+        row = conn.execute(
+            """SELECT status, target_publish_at FROM shorts_planned_slots
+               WHERE short_id = ?""",
+            (sid,),
+        ).fetchone()
+    assert row["status"] == "generated"
+    assert datetime.strptime(
+        str(row["target_publish_at"])[:19], "%Y-%m-%d %H:%M:%S"
+    ) > now.replace(tzinfo=None)

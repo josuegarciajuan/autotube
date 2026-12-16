@@ -11882,8 +11882,18 @@ class ExtendedDatabase(Database):
                 # exigía slot y esos shorts quedaban atrapados para siempre.
                 query += (" AND (sps.target_publish_at IS NULL"
                           " OR sps.target_publish_at <= datetime('now'))")
-            query += (" ORDER BY COALESCE(sps.target_publish_at, s.created_at) ASC,"
-                      " s.id ASC LIMIT ?")
+                # Los huérfanos (sin franja) NO pueden publicarse
+                # (`_upload_queued_short` los retiene) y, ordenados por fecha
+                # de creación, iban primero y bloqueaban toda la cola del canal
+                # (head-of-line). Se devuelven al final: los due con franja
+                # real salen primero.
+                query += (" ORDER BY CASE WHEN sps.target_publish_at IS NULL"
+                          " THEN 1 ELSE 0 END ASC,"
+                          " COALESCE(sps.target_publish_at, s.created_at) ASC,"
+                          " s.id ASC LIMIT ?")
+            else:
+                query += (" ORDER BY COALESCE(sps.target_publish_at, s.created_at) ASC,"
+                          " s.id ASC LIMIT ?")
             rows = conn.execute(query, (channel_id, limit)).fetchall()
         return [dict(r) for r in rows]
 
