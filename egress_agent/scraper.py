@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import requests
 
 from egress_agent.config import AgentConfig
+from egress_agent import net as net_mod
 
 logger = logging.getLogger("egress_agent.scraper")
 
@@ -82,7 +83,7 @@ def fetch(cfg: AgentConfig, url: str, timeout: int = 30) -> dict:
         return {"ok": False, "error": f"host no permitido: {urlparse(url).hostname}"}
     try:
         resp = requests.get(
-            url, timeout=timeout,
+            url, timeout=timeout, proxies=net_mod.requests_proxies(cfg),
             headers={
                 "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -105,7 +106,7 @@ def fetch_bytes(cfg: AgentConfig, url: str, timeout: int = 30) -> dict:
     import tempfile
     from pathlib import Path
     try:
-        resp = requests.get(url, timeout=timeout, headers={
+        resp = requests.get(url, timeout=timeout, proxies=net_mod.requests_proxies(cfg), headers={
             "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                            "AppleWebKit/537.36 (KHTML, like Gecko) "
                            "Chrome/126.0.0.0 Safari/537.36"),
@@ -145,6 +146,7 @@ def ytdlp_clip(cfg: AgentConfig, url: str, section: str,
         "--force-overwrites",
         "--no-warnings",
         "-o", str(out),
+        *net_mod.ytdlp_proxy_args(cfg),
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -206,6 +208,7 @@ def ytdlp_audio(cfg: AgentConfig, url: str, audio_format: str = "mp3",
         "--no-warnings", "--no-check-certificate",
         "--retries", "3", "--fragment-retries", "3",
         "--user-agent", ua,
+        *net_mod.ytdlp_proxy_args(cfg),
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
@@ -238,7 +241,7 @@ def egress_check(cfg: AgentConfig) -> dict:
     # ipify (IP) + ipwho.is (geo), ambos gratuitos sin token.
     for url in ("https://api.ipify.org?format=json", "https://ipwho.is/"):
         try:
-            r = requests.get(url, timeout=15)
+            r = requests.get(url, timeout=15, proxies=net_mod.requests_proxies(cfg))
             if r.status_code == 200:
                 data = r.json()
                 if "ip" in data:

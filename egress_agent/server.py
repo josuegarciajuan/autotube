@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from egress_agent.config import AgentConfig
 from egress_agent import browser as browser_mod
 from egress_agent import youtube_api, scraper
+from egress_agent import net as net_mod
 
 logger = logging.getLogger("egress_agent.server")
 
@@ -48,9 +49,10 @@ class AgentApp:
     def _probe_egress_ip(self) -> str:
         """IP real de salida del agente, consultada A TRAVÉS del proxy residencial."""
         import requests as _req
+        proxies = net_mod.requests_proxies(self.cfg)
         for url in ("https://api.ipify.org?format=json", "https://ipwho.is/"):
             try:
-                r = _req.get(url, timeout=10)
+                r = _req.get(url, timeout=10, proxies=proxies)
                 if r.status_code == 200:
                     data = r.json()
                     if isinstance(data, dict) and data.get("ip"):

@@ -21,7 +21,7 @@ RUN python3 -m pip install --no-cache-dir --upgrade pip && \
     python3 -m pip install --no-cache-dir \
         fastapi uvicorn python-multipart \
         google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib \
-        httplib2 requests python-dotenv \
+        httplib2 requests PySocks python-dotenv \
         playwright==1.49.0 yt-dlp
 
 WORKDIR /app

@@ -64,6 +64,11 @@ class AgentConfig:
     # Si la VPS enruta su salida a nivel de sistema, esto debe dejarse vacío.
     playwright_proxy: dict = field(default_factory=dict)
 
+    # ── Proxy upstream SOCKS5 para TODO el tráfico del agente ──
+    # p. ej. "socks5h://100.76.30.118:1080" (proxy residencial del hotel).
+    # Si está definido, API/requests/yt-dlp/Playwright salen por él (fail-closed).
+    upstream_proxy: str = ""
+
     # ── Resolver ────────────────────────────────────────────────
 
     def resolve_paths(self) -> "AgentConfig":
@@ -145,5 +150,6 @@ class AgentConfig:
             chromium_lock_timeout_s=int(_g("AGENT_CHROMIUM_LOCK_TIMEOUT_S", "900")),
             min_available_mb=int(_g("AGENT_MIN_AVAILABLE_MB", "0")),
             playwright_proxy=proxy,
+            upstream_proxy=_g("AGENT_UPSTREAM_PROXY").strip(),
         )
         return cfg.resolve_paths()

@@ -27,9 +27,14 @@ export ALL_PROXY=socks5h://127.0.0.1:1080
 
 Autotube ya tiene `PROXY_TYPE=socks5 PROXY_HOST=127.0.0.1 PROXY_PORT=1080` en
 `config/settings.py`, pero ese interruptor global (`PROXY_ENABLED`) afecta
-también a los canales legacy; **no activarlo** para los canales legacy. Para
-canales nuevos gestionados se integra como proxy upstream del gateway o vía el
-mecanismo de egress correspondiente.
+también a los canales legacy; **no activarlo** para los canales legacy.
+
+**Canales nuevos (canal6-9):** los gateways del nodo `vps649560` usan este proxy
+como `upstream_proxy` (`socks5h://100.76.30.118:1080`): todo su tráfico (API,
+yt-dlp, Playwright y navegador VNC) sale por `2.136.194.192`. El agente exporta
+`HTTP(S)_PROXY`/`PROXY_*` al arrancar y `expected_ip` de cada canal es la IP
+del hotel. Si el proxy cae, los gateways quedan fail-closed (no caen a la IP
+del datacenter).
 
 ## Instalación (hecha en liveyourdre2)
 

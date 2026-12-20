@@ -37,6 +37,16 @@ def main() -> int:
         print("ERROR: falta slug (--config o AGENT_SLUG)", file=sys.stderr)
         return 2
 
+    # Proxy upstream (si está configurado) ANTES de importar el servidor y
+    # cualquier librería de red: exporta HTTP(S)_PROXY y PROXY_* al entorno.
+    from egress_agent import net as net_mod
+
+    try:
+        net_mod.apply_proxy_env(cfg)
+    except net_mod.UpstreamProxyError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     host = args.host or cfg.host
     port = args.port or cfg.port
 

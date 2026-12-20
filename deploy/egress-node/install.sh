@@ -3,7 +3,8 @@
 #
 # Uso (root, en el nodo):
 #   ./install.sh --slug canal6 --agent-port 9106 --vnc-port 5956 \
-#                --expected-ip 151.80.142.93 --google-account cuenta@gmail.com
+#                --expected-ip 151.80.142.93 --google-account cuenta@gmail.com \
+#                [--proxy-url socks5h://100.76.30.118:1080]
 #
 # Requisitos: docker, systemd, openssl. La imagen debe existir en el nodo
 # (ver deploy/egress-node/README.md → build/transfer).
@@ -16,6 +17,7 @@ BIND_IP="auto"
 EXPECTED_IP=""
 GOOGLE_ACCOUNT=""
 EGRESS_LABEL=""
+PROXY_URL=""
 IMAGE="${IMAGE:-autotube-egress:1}"
 BASE_DIR="${BASE_DIR:-/opt/autotube-egress}"
 # Límites de cgroup OPCIONALES: hay nodos (Debian 8 / kernel 4.9) cuyo cgroup
@@ -40,10 +42,11 @@ while [ $# -gt 0 ]; do
     --expected-ip) EXPECTED_IP=${2:-}; shift 2 ;;
     --google-account) GOOGLE_ACCOUNT=${2:-}; shift 2 ;;
     --egress-label) EGRESS_LABEL=${2:-}; shift 2 ;;
+    --proxy-url) PROXY_URL=${2:-}; shift 2 ;;
     --mem-mb) MEM_MB=${2:-}; shift 2 ;;
     --cpus) CPUS=${2:-}; shift 2 ;;
     --image) IMAGE=${2:-}; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "Argumento desconocido: $1" >&2; exit 2 ;;
   esac
 done
@@ -125,11 +128,21 @@ cat > "$DIR/agent_config.json" <<EOF
   "chromium_lock_path": "/shared/chromium.lock",
   "chromium_lock_timeout_s": 900,
   "min_available_mb": $MIN_AVAILABLE_MB,
-  "playwright_proxy": {}
+  "playwright_proxy": {},
+  "upstream_proxy": "$PROXY_URL"
 }
 EOF
 chmod 600 "$DIR/agent_config.json" "$DIR/vnc.pass"
 chown 1000:1000 "$DIR/agent_config.json" "$DIR/vnc.pass"
+
+PROXY_ENV=""
+if [ -n "$PROXY_URL" ]; then
+    # Proxy upstream: el agente exporta HTTP(S)_PROXY/PROXY_* al arrancar; aquí
+    # además se pasan al contenedor para que el navegador manual (navegador.sh)
+    # y cualquier comando de la terminal VNC usen el mismo proxy.
+    PROXY_SERVER=$(printf '%s' "$PROXY_URL" | sed 's#^socks5h://#socks5://#')
+    PROXY_ENV="-e EGRESS_PROXY_SERVER=$PROXY_SERVER -e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL -e ALL_PROXY=$PROXY_URL -e http_proxy=$PROXY_URL -e https_proxy=$PROXY_URL -e all_proxy=$PROXY_URL"
+fi
 
 UNIT="/etc/systemd/system/egress-$SLUG.service"
 cat > "$UNIT" <<EOF
