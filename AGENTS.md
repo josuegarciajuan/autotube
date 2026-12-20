@@ -748,6 +748,14 @@ PROXY_PORT=1080
 PROXY_CHANNELS=canal2         # vacío = todos los canales
 ```
 
+### Proxy residencial del hotel (dic 2026) — `deploy/hotel-proxy/`
+Servicio `autotube-proxy-hotel.service` en este VPS: SOCKS5 en `127.0.0.1:1080`
+y `100.76.30.118:1080` (tailnet) que sale por la IP residencial del hotel de
+cerraduras (`2.136.194.192`, Valencia) sobre el túnel inverso ya existente
+(`127.0.0.1:2222`). Clave dedicada `/root/.ssh/id_ed25519_autotube_proxy`
+restringida a solo forwarding en el hotel. Si cae el túnel, cae el proxy (sin
+fallback). ~25 Mbps. Ver `deploy/hotel-proxy/README.md` y `verify.sh`.
+
 ## 🛰️ Egress aislado por grupo (canales nuevos) — dic 2026
 
 > **Invariante egress (NO relajar):** todo canal que **no** esté en la lista
