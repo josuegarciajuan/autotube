@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from egress_agent.config import AgentConfig
+from egress_agent import net as net_mod
 
 logger = logging.getLogger("egress_agent.browser")
 
@@ -30,7 +31,7 @@ def _get_browser(cfg: AgentConfig, account: str = ""):
     if not acc:
         raise ValueError("account no resuelto (falta google_account o param account)")
     fp = cfg.fingerprint or {}
-    proxy = cfg.playwright_proxy or None
+    proxy = net_mod.effective_playwright_proxy(cfg) or None
     browser = get_browser(acc, fingerprint=fp, proxy=proxy)
     return browser, close_all_browsers
 

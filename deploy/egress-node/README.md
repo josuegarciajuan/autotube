@@ -53,6 +53,23 @@ El script:
 - crea y arranca `egress-<slug>.service` (Docker + systemd);
 - imprime la entrada para `config/egress_agents.json` y el comando de túnel VNC.
 
+## Proxy upstream (IP residencial) — opcional
+
+Para que TODO el tráfico del gateway (API, yt-dlp, Playwright, navegador VNC)
+salga por un proxy SOCKS5 en vez de por la IP del nodo, añade `--proxy-url`:
+
+```sh
+./deploy/egress-node/install.sh --slug canal6 --agent-port 9106 --vnc-port 5956 \
+  --expected-ip 2.136.194.192 --google-account cuenta@gmail.com \
+  --proxy-url socks5h://100.76.30.118:1080
+```
+
+El instalador guarda `upstream_proxy` en `agent_config.json`, pasa
+`EGRESS_PROXY_SERVER`/`HTTP(S)_PROXY` al contenedor y el agente exporta las
+variables `PROXY_*` al arrancar. `expected_ip` debe ser la IP **del proxy**
+(la que devuelve `https://api.ipify.org` a través de él). Sin proxy accesible
+las operaciones fallan (fail-closed). La imagen necesita `PySocks`.
+
 ## Verificar
 
 ```sh

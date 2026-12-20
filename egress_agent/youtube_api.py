@@ -21,6 +21,7 @@ from typing import Any, Optional
 from googleapiclient.http import MediaFileUpload
 
 from egress_agent.config import AgentConfig
+from egress_agent import net as net_mod
 
 logger = logging.getLogger("egress_agent.youtube_api")
 
@@ -42,20 +43,31 @@ def _service(cfg: AgentConfig, api: str = "youtube", version: str = "v3"):
     from pipeline.youtube_uploader import YouTubeUploader
 
     uploader = YouTubeUploader(account_name=cfg.slug, channel_slug=cfg.slug)
-    # _get_service() autentica (carga pickle + refresh) y construye youtube v3.
-    if api == "youtube" and version == "v3":
-        return uploader._get_service()
+    if not net_mod.proxy_url(cfg):
+        # Sin proxy upstream: camino original (red del nodo).
+        if api == "youtube" and version == "v3":
+            return uploader._get_service()
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp
+        from googleapiclient.discovery import build
+        creds = uploader._credentials
+        http = AuthorizedHttp(creds, http=httplib2.Http(timeout=_GOOGLE_HTTP_TIMEOUT_S))
+        return build(api, version, http=http, cache_discovery=False)
 
-    # Para youtubeAnalytics, reutilizamos las credenciales refrescadas.
-    import httplib2
+    # Con upstream_proxy (fail-closed): autenticamos y construimos el
+    # transporte SIEMPRE con el proxy SOCKS5 explícito, independientemente de
+    # las constantes PROXY_* del pipeline.
     from google_auth_httplib2 import AuthorizedHttp
     from googleapiclient.discovery import build
+    from pipeline.youtube_uploader import UPLOAD_HTTP_TIMEOUT_S
 
+    if not uploader._credentials or not uploader._credentials.valid:
+        if not uploader.authenticate():
+            raise RuntimeError("Failed to authenticate with YouTube API")
     creds = uploader._credentials
-    # google-auth moderno NO expone credentials.authorize(); el wrapper válido
-    # es AuthorizedHttp. googleapiclient rechaza `http` + `credentials` juntos:
-    # se pasa SOLO el transporte autorizado (con timeout de socket acotado).
-    http = AuthorizedHttp(creds, http=httplib2.Http(timeout=_GOOGLE_HTTP_TIMEOUT_S))
+    http = AuthorizedHttp(
+        creds, http=net_mod.make_httplib2(cfg, timeout=UPLOAD_HTTP_TIMEOUT_S)
+    )
     return build(api, version, http=http, cache_discovery=False)
 
 
