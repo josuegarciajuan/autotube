@@ -1,0 +1,37 @@
+[Unit]
+Description=Proxy SOCKS5 residencial (hotel Valencia) para autotube
+Documentation=file:///root/autotube/deploy/hotel-proxy/README.md
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+# SSH dinámico (-D) sobre el túnel inverso que el nodo del hotel ya mantiene
+# hacia este VPS (127.0.0.1:2222). No se toca nada del hotel salvo la clave
+# restringida en authorized_keys. La salida a Internet es la IP del hotel
+# (2.136.194.192, Valencia).
+#
+# Escucha SOLO en loopback y en la IP de tailnet (100.76.30.118): nunca en
+# 0.0.0.0 ni en la IP pública. El tope de velocidad es el propio túnel
+# (~25 Mbps medidos); no hace falta shaping.
+ExecStart=/usr/bin/ssh -N -T \
+    -i /root/.ssh/id_ed25519_autotube_proxy \
+    -o IdentitiesOnly=yes \
+    -o BatchMode=yes \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/root/.ssh/known_hosts \
+    -D 127.0.0.1:1080 \
+    -D 100.76.30.118:1080 \
+    -p 2222 lock@127.0.0.1
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
