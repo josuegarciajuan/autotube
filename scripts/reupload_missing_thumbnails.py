@@ -56,6 +56,8 @@ def _find_latest_report() -> Path | None:
 
 
 def _authenticate(slug: str):
+    from scripts.egress_script_guard import guard_local_script
+    guard_local_script(slug, "reupload_missing_thumbnails.py")
     token_path = TOKENS_DIR / f"{slug}.pickle"
     if not token_path.exists():
         logger.error("Token no encontrado: %s", token_path)

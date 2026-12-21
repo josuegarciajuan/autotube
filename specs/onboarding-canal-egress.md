@@ -6,6 +6,26 @@
 
 ---
 
+## 0. Invariantes de endurecimiento (dic 2026)
+
+- La allowlist legacy `{canal2, canal3, canal4, canal5, test}` es **cerrada**;
+  `AUTOTUBE_EGRESS_LOCAL_CHANNELS` se ignora. Todo slug no legacy es gestionado
+  aunque DB y registro estén caídos.
+- El alta exige `--proxy-url` SOCKS5, `--group` y una `--google-account`
+  exclusiva. `install.sh` valida que el proxy salga por `--expected-ip` antes
+  de instalar nada.
+- `navegador.sh` **no arranca sin `EGRESS_PROXY_SERVER`**, desactiva QUIC y
+  aplica WebRTC fail-closed. No abrir Google/OAuth en el navegador del operador.
+- El agente exige `upstream_proxy` al arrancar y valida en cada operación que
+  la IP de salida (HTTP y navegador) coincide con `expected_ip`; WebRTC debe
+  reportar `safe` (un `unknown` bloquea).
+- OAuth de un canal gestionado se completa **dentro del VNC del gateway**; el
+  intercambio del código y el token viven solo en el gateway.
+- No crear relaciones automáticas entre canales de grupos distintos (enlaces,
+  playlists, comentarios, colaboraciones, pantallas finales).
+
+---
+
 ## 1. Cómo funciona un canal gestionado (comportamiento esperado)
 
 Un canal está en `config/egress_agents.json` → es **gestionado**. Desde ese
@@ -77,8 +97,9 @@ Con la cuenta Google creada y el canal de YT existente:
 3. **Sync Python** (`POST /api/channels/{id}/sync-config`) para cargar la config.
 
 ### Detalles que conviene pulir al dar de alta (checklist)
-- [ ] `google_account` bien escrito (debe coincidir con el perfil de navegador del VPS).
-- [ ] El `slug` coincide con `egress_agents.json` (si no, `is_egress_managed` da False y el canal NO delegaría).
+- [ ] `google_account` bien escrito y **exclusivo** de este canal/grupo.
+- [ ] La entrada de `egress_agents.json` incluye `group`, `google_account` y `upstream_proxy`.
+- [ ] `python3 scripts/verify_egress.py` devuelve PASS para HTTP, navegador y WebRTC.
 - [ ] `client_secret_{slug}.json` del proyecto GCP **nuevo** de la cuenta (desplegado en el VPS).
 - [ ] La cuenta tiene 2FA/recuperación configurada (nunca depender solo del vendedor/email).
 - [ ] El teléfono de verificación es el nuevo (no compartido).

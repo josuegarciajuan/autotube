@@ -27,8 +27,8 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# Canales que siguen usando la IP del servidor principal. Es una lista CERRADA
-# en código: no se puede reducir desde configuración, solo ampliar.
+# Canales que siguen usando la IP del servidor principal. Lista CERRADA en
+# código e inmutable: ni la DB, ni el registro, ni el entorno pueden ampliarla.
 LEGACY_LOCAL_CHANNELS = frozenset({"canal2", "canal3", "canal4", "canal5", "test"})
 
 LEGACY_GROUP = "legacy"
@@ -51,16 +51,51 @@ def _norm(slug: Optional[str]) -> str:
 
 
 def local_channels() -> frozenset[str]:
-    """Slugs con egress local permitido.
+    """Slugs con egress local permitido (lista cerrada).
 
-    La lista de código manda: el entorno solo puede AMPLIARLA (canales legacy
-    añadidos a mano en un despliegue concreto), nunca reducirla.
+    ``AUTOTUBE_EGRESS_LOCAL_CHANNELS`` se ignora deliberadamente: permitir
+    ampliar la allowlist desde el entorno era un bypass del default-deny.
+    Si alguien la define, queda traza en el log pero no cambia la política.
     """
-    extra = os.getenv(ENV_LOCAL_CHANNELS, "")
-    if not extra.strip():
-        return LEGACY_LOCAL_CHANNELS
-    added = {s.strip() for s in extra.split(",") if s.strip()}
-    return frozenset(LEGACY_LOCAL_CHANNELS | added)
+    extra = os.getenv(ENV_LOCAL_CHANNELS, "").strip()
+    if extra:
+        logger.critical(
+            "egress_policy: %s ignorada (%r); la allowlist legacy es inmutable",
+            ENV_LOCAL_CHANNELS, extra,
+        )
+    return LEGACY_LOCAL_CHANNELS
+
+
+def is_legacy_account(identifier: Optional[str]) -> bool:
+    """True solo si *identifier* es la cuenta de un canal legacy conocido.
+
+    Mantiene compatibilidad con callers históricos que pasan la etiqueta de
+    cuenta (``tracatrack``) en lugar del slug. Un fallo de DB/registro NO se
+    interpreta como legacy: ante la duda, se exige gateway.
+    """
+    ident = _norm(identifier)
+    if not ident:
+        return False
+    legacy = LEGACY_LOCAL_CHANNELS
+    try:
+        for row in _db_channels():
+            if not isinstance(row, dict):
+                continue
+            if _norm(row.get("slug")) not in legacy:
+                continue
+            if ident in (_norm(row.get("google_account")),
+                         _norm(row.get("egress_account"))):
+                return True
+        for slug, entry in (_safe_agents() or {}).items():
+            if not isinstance(entry, dict) or _norm(slug) not in legacy:
+                continue
+            if ident == _norm(entry.get("google_account")):
+                return True
+    except Exception as exc:  # noqa: BLE001 — ante duda, NO legacy
+        logger.critical("egress_policy: identidad legacy no verificable (%s): %s",
+                        ident, exc)
+        return False
+    return False
 
 
 def is_legacy_local(slug: Optional[str]) -> bool:
@@ -80,14 +115,16 @@ def must_use_gateway(slug: Optional[str]) -> bool:
 
 
 def requires_gateway(slug: Optional[str]) -> bool:
-    """``must_use_gateway`` limitado a identificadores que SON canales nuestros.
+    """True para todo identificador no legacy, sin depender de DB/registro.
 
-    Evita falsos positivos cuando un caller pasa una etiqueta de cuenta Google
-    (p. ej. ``YouTubeUploader("tracatrack")``) en lugar del slug del canal.
-    Un canal nuevo existe en la DB desde que se crea, así que el default-deny
-    se mantiene: en cuanto es un canal, exige gateway.
+    Default-deny duro: si DB y registro fallan a la vez, un canal nuevo NO
+    puede degradar a local. La única excepción es la etiqueta de cuenta de un
+    canal legacy (compatibilidad histórica); si esa identidad no se puede
+    verificar, también se exige gateway (fail-closed).
     """
-    return must_use_gateway(slug) and known_channel(slug)
+    if not must_use_gateway(slug):
+        return False
+    return not is_legacy_account(slug)
 
 
 def server_ips() -> frozenset[str]:
@@ -108,7 +145,9 @@ def _registry_entry(slug: str) -> dict:
 
         entry = (_load_agents() or {}).get(slug) or {}
         return entry if isinstance(entry, dict) else {}
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.critical("egress_policy: registro no disponible para %s: %s",
+                        slug, exc)
         return {}
 
 
@@ -273,6 +312,59 @@ def channel_of_db_video(video_id: Optional[int]) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.debug("egress_policy: channel_of_db_video(%s): %s", video_id, exc)
         return ""
+
+
+def channel_of_yt_video(yt_id: Optional[str]) -> str:
+    """Slug dueño de un vídeo largo o short nuestro (vacío si es externo/desconocido)."""
+    yt = _norm(yt_id)
+    if not yt:
+        return ""
+    try:
+        from database.db_extended import ExtendedDatabase
+
+        with ExtendedDatabase()._connect() as conn:
+            row = conn.execute(
+                "SELECT c.slug FROM videos v JOIN channels c ON c.id = v.channel_id "
+                "WHERE v.yt_video_id = ? LIMIT 1", (yt,),
+            ).fetchone()
+            if row and row["slug"]:
+                return _norm(row["slug"])
+            row = conn.execute(
+                "SELECT c.slug FROM shorts s JOIN channels c ON c.id = s.channel_id "
+                "WHERE s.youtube_id = ? LIMIT 1", (yt,),
+            ).fetchone()
+            return _norm(row["slug"]) if row and row["slug"] else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.critical("egress_policy: no se pudo resolver dueño de yt_id=%s: %s",
+                        yt, exc)
+        return ""
+
+
+def channel_of_yt_playlist(yt_playlist_id: Optional[str]) -> str:
+    """Slug dueño de una playlist cacheada nuestra (vacío si externa/desconocida)."""
+    pid = _norm(yt_playlist_id)
+    if not pid:
+        return ""
+    try:
+        from database.db_extended import ExtendedDatabase
+
+        with ExtendedDatabase()._connect() as conn:
+            row = conn.execute(
+                "SELECT c.slug FROM youtube_playlists yp "
+                "JOIN channels c ON c.id = yp.channel_id "
+                "WHERE yp.yt_playlist_id = ? LIMIT 1", (pid,),
+            ).fetchone()
+            return _norm(row["slug"]) if row and row["slug"] else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.critical("egress_policy: no se pudo resolver dueño de playlist %s: %s",
+                        pid, exc)
+        return ""
+
+
+def assert_relationship_allowed(actor: Optional[str], target: Optional[str],
+                                action: str = "") -> None:
+    """Guardia global de relaciones entre canales propios de grupos distintos."""
+    assert_isolated_pair(actor, target, action)
 
 
 def describe(slug: Optional[str]) -> dict:

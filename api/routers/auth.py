@@ -48,9 +48,10 @@ def auth_start(channel_id: int):
         return {
             "auth_url": auth_url,
             "message": (
-                "Canal gestionado por agente egress: abre esta URL en un navegador "
-                "que salga por la IP del canal, autoriza, y pega el 'code'. "
-                "El intercambio del código lo hace el agente (IP aislada)."
+                "Canal gestionado por agente egress: NO abras esta URL en tu "
+                "navegador normal. Entra por TightVNC al gateway del canal, abre "
+                "/app/deploy/egress-node/navegador.sh y completa el OAuth desde ese "
+                "Chromium (IP aislada). El intercambio del 'code' lo hace el agente."
             ),
         }
 

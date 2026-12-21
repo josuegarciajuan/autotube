@@ -52,8 +52,10 @@ def _save_registry(data: dict) -> None:
 
 
 def _ssh(host: str, command: str, stdin=None, timeout: int = 180):
+    # Host key conocida: un cambio inesperado debe fallar, no aceptarse a ciegas.
     return subprocess.run(
-        ["ssh", "-o", "StrictHostKeyChecking=no", f"root@{host}", command],
+        ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
+         f"root@{host}", command],
         stdin=stdin, capture_output=True, text=True, timeout=timeout,
     )
 
@@ -70,7 +72,8 @@ def _tailnet_ip(host: str) -> str:
     return (r.stdout or "").strip()
 
 
-def _ensure_channel(slug: str, name: str, expected_ip: str, label: str) -> int:
+def _ensure_channel(slug: str, name: str, expected_ip: str, label: str,
+                    group: str = "", account: str = "") -> int:
     from database.db_extended import ExtendedDatabase
     db = ExtendedDatabase()
     ch = db.get_channel_by_slug(slug)
@@ -86,6 +89,7 @@ def _ensure_channel(slug: str, name: str, expected_ip: str, label: str) -> int:
     db.set_channel_egress_managed(
         ch_id, True, expected_ip=expected_ip, mode="gateway",
         label=label, status="provisioning",
+        group=group or None, account=account or None,
     )
     return ch_id
 
@@ -98,7 +102,9 @@ def main() -> int:
     ap.add_argument("--expected-ip", required=True)
     ap.add_argument("--agent-port", type=int, required=True)
     ap.add_argument("--vnc-port", type=int, required=True)
-    ap.add_argument("--google-account", default="")
+    ap.add_argument("--google-account", required=True)
+    ap.add_argument("--group", required=True)
+    ap.add_argument("--proxy-url", required=True)
     ap.add_argument("--bind-ip", default="auto")
     ap.add_argument("--label", default="")
     args = ap.parse_args()
@@ -106,13 +112,28 @@ def main() -> int:
     slug = args.slug.strip()
     name = args.name.strip() or slug
     label = args.label or f"{args.ssh_host}-{args.expected_ip}"
+    from api.services.egress_policy import is_legacy_local, is_server_ip
+
+    if is_legacy_local(slug):
+        print(f"❌ '{slug}' es legacy local y no puede provisionarse con gateway", file=sys.stderr)
+        return 1
+    if is_server_ip(args.expected_ip):
+        print(f"❌ expected_ip={args.expected_ip} es la IP del servidor principal", file=sys.stderr)
+        return 1
+    if args.group.strip().lower() == "legacy" or not args.group.strip():
+        print("❌ --group no puede ser vacío ni 'legacy'", file=sys.stderr)
+        return 1
+    if not args.proxy_url.startswith(("socks5://", "socks5h://")):
+        print("❌ --proxy-url debe usar socks5:// o socks5h://", file=sys.stderr)
+        return 1
 
     if not INSTALL_SCRIPT.exists():
         print(f"❌ Falta {INSTALL_SCRIPT}", file=sys.stderr)
         return 1
 
     # 1) Canal en DB con flag durable.
-    ch_id = _ensure_channel(slug, name, args.expected_ip, label)
+    ch_id = _ensure_channel(slug, name, args.expected_ip, label,
+                            group=args.group, account=args.google_account)
     print(f"✅ Canal '{slug}' (id={ch_id}) marcado egress_managed=1")
 
     # 2) Imagen presente en el nodo.
@@ -133,11 +154,13 @@ def main() -> int:
         "--google-account", args.google_account or slug,
         "--bind-ip", args.bind_ip,
         "--egress-label", label,
+        "--egress-group", args.group,
+        "--proxy-url", args.proxy_url,
     ]
     with open(INSTALL_SCRIPT, "rb") as fh:
         inst = subprocess.run(
-            ["ssh", "-o", "StrictHostKeyChecking=no", f"root@{args.ssh_host}",
-             " ".join(cmd)],
+            ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
+             f"root@{args.ssh_host}", " ".join(cmd)],
             stdin=fh, capture_output=True, text=True, timeout=300,
         )
     if inst.returncode != 0:
@@ -157,17 +180,55 @@ def main() -> int:
     url = f"http://{bind_ip}:{args.agent_port}"
 
     reg = _load_registry()
+    if not token:
+        print("❌ El nodo no devolvió auth_token; no se actualiza el registro", file=sys.stderr)
+        return 1
+    if str(remote.get("upstream_proxy") or "").strip() != args.proxy_url:
+        print("❌ El gateway remoto no conserva el proxy upstream esperado", file=sys.stderr)
+        return 1
+    for other_slug, entry in reg.items():
+        if other_slug == slug or not isinstance(entry, dict):
+            continue
+        if str(entry.get("google_account") or "") == args.google_account:
+            print(f"❌ La cuenta '{args.google_account}' ya está asignada a {other_slug}",
+                  file=sys.stderr)
+            return 1
     reg[slug] = {
         "url": url,
         "token": token,
         "expected_ip": expected,
         "egress_label": label,
+        "group": args.group,
+        "google_account": args.google_account,
+        "upstream_proxy": args.proxy_url,
         "ssh_host": args.ssh_host,
         "node": args.ssh_host,
     }
     _save_registry(reg)
     os.chmod(REGISTRY, 0o600)
     print(f"✅ Registro actualizado: {slug} -> {url} (expected_ip={expected})")
+
+    # Gate E2E obligatorio: el alta no se considera completa sin IP correcta en
+    # la capa HTTP y en la capa navegador.
+    import requests
+
+    headers = {"X-Agent-Token": token}
+    try:
+        hz = requests.get(f"{url}/healthz", headers=headers, timeout=30).json()
+        ec = requests.get(f"{url}/egress-check", headers=headers, timeout=60).json()
+        bc = requests.get(f"{url}/egress-check-browser", headers=headers, timeout=180).json()
+    except Exception as exc:  # noqa: BLE001
+        print(f"❌ Gate E2E no ejecutable ({exc}); gateway queda pendiente", file=sys.stderr)
+        return 1
+    ip_http = (((ec or {}).get("result") or {}).get("ip") or "")
+    bres = ((bc or {}).get("result") or {})
+    if not (hz.get("egress_ok") and ip_http == expected
+            and bres.get("browser_ip") == expected and bres.get("webrtc_disabled") is True):
+        print("❌ Gate E2E rojo; no se permite continuar con el onboarding:", file=sys.stderr)
+        print(f"   healthz={hz}", file=sys.stderr)
+        print(f"   http_ip={ip_http!r} browser={bres}", file=sys.stderr)
+        return 1
+    print("✅ Gate E2E OK: HTTP, navegador y WebRTC salen por la IP esperada")
 
     # 5) Guardar password VNC (sin imprimirlo).
     m = re.search(r"password:\s*([^\s]+)", inst.stdout or "")

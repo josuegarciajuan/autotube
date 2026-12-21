@@ -17,6 +17,7 @@ BIND_IP="auto"
 EXPECTED_IP=""
 GOOGLE_ACCOUNT=""
 EGRESS_LABEL=""
+EGRESS_GROUP=""
 PROXY_URL=""
 IMAGE="${IMAGE:-autotube-egress:1}"
 BASE_DIR="${BASE_DIR:-/opt/autotube-egress}"
@@ -42,6 +43,7 @@ while [ $# -gt 0 ]; do
     --expected-ip) EXPECTED_IP=${2:-}; shift 2 ;;
     --google-account) GOOGLE_ACCOUNT=${2:-}; shift 2 ;;
     --egress-label) EGRESS_LABEL=${2:-}; shift 2 ;;
+    --egress-group) EGRESS_GROUP=${2:-}; shift 2 ;;
     --proxy-url) PROXY_URL=${2:-}; shift 2 ;;
     --mem-mb) MEM_MB=${2:-}; shift 2 ;;
     --cpus) CPUS=${2:-}; shift 2 ;;
@@ -54,7 +56,25 @@ done
 [ "$(id -u)" -eq 0 ] || { echo "Ejecutar como root" >&2; exit 1; }
 case "$SLUG" in
   ""|*[!a-z0-9_-]*) echo "--slug obligatorio (minúsculas, números, _ -)" >&2; exit 2 ;;
+  canal2|canal3|canal4|canal5|test)
+    echo "--slug '$SLUG' es legacy local y no puede tener gateway aislado" >&2; exit 2 ;;
 esac
+[ -n "$GOOGLE_ACCOUNT" ] || { echo "--google-account obligatorio" >&2; exit 2; }
+[ -n "$EGRESS_GROUP" ] || { echo "--egress-group obligatorio" >&2; exit 2; }
+case "$EGRESS_GROUP" in
+  ""|legacy) echo "--egress-group no puede ser vacío ni 'legacy'" >&2; exit 2 ;;
+esac
+case "$PROXY_URL" in
+  socks5://*|socks5h://*) ;;
+  *) echo "--proxy-url obligatorio y debe ser socks5:// o socks5h:// (recibido: ${PROXY_URL:-<vacío>})" >&2; exit 2 ;;
+esac
+PROXY_HOST_PORT=${PROXY_URL#*://}
+PROXY_HOST=${PROXY_HOST_PORT%%:*}
+PROXY_PORT=${PROXY_HOST_PORT##*:}
+case "$PROXY_HOST" in ""|*/*) echo "--proxy-url inválido: falta host" >&2; exit 2 ;; esac
+case "$PROXY_PORT" in ""|*[!0-9]*) echo "--proxy-url inválido: puerto no numérico" >&2; exit 2 ;; esac
+[ "$PROXY_PORT" -ge 1 ] && [ "$PROXY_PORT" -le 65535 ] || {
+  echo "--proxy-url inválido: puerto fuera de rango" >&2; exit 2; }
 
 command -v docker >/dev/null 2>&1 || { echo "docker no instalado" >&2; exit 1; }
 command -v systemctl >/dev/null 2>&1 || { echo "systemd no disponible" >&2; exit 1; }
@@ -75,6 +95,19 @@ fi
 [ -n "$EXPECTED_IP" ] || {
   echo "No se pudo detectar la IP de egress. Pasa --expected-ip." >&2
   exit 1
+}
+# La IP esperada debe ser la del proxy, nunca la IP directa del nodo.
+NODE_IP=$(curl -4 -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)
+if [ -n "$NODE_IP" ] && [ "$EXPECTED_IP" = "$NODE_IP" ]; then
+  echo "La IP esperada ($EXPECTED_IP) es la IP directa del nodo: aislamiento falso" >&2
+  exit 1
+fi
+PROXY_TEST_IP=$(curl -4 -fsS --max-time 15 --proxy "$PROXY_URL" https://api.ipify.org 2>/dev/null || true)
+[ -n "$PROXY_TEST_IP" ] || {
+  echo "El proxy upstream $PROXY_URL no responde" >&2; exit 1;
+}
+[ "$PROXY_TEST_IP" = "$EXPECTED_IP" ] || {
+  echo "El proxy sale por $PROXY_TEST_IP, no por la IP esperada $EXPECTED_IP" >&2; exit 1;
 }
 [ -n "$EGRESS_LABEL" ] || EGRESS_LABEL="$(hostname)-$EXPECTED_IP"
 
@@ -110,6 +143,7 @@ cat > "$DIR/agent_config.json" <<EOF
   "slug": "$SLUG",
   "google_account": "$GOOGLE_ACCOUNT",
   "egress_label": "$EGRESS_LABEL",
+  "egress_group": "$EGRESS_GROUP",
   "auth_token": "$AGENT_TOKEN",
   "expected_ip": "$EXPECTED_IP",
   "egress_verify": true,
@@ -141,7 +175,7 @@ if [ -n "$PROXY_URL" ]; then
     # además se pasan al contenedor para que el navegador manual (navegador.sh)
     # y cualquier comando de la terminal VNC usen el mismo proxy.
     PROXY_SERVER=$(printf '%s' "$PROXY_URL" | sed 's#^socks5h://#socks5://#')
-    PROXY_ENV="-e EGRESS_PROXY_SERVER=$PROXY_SERVER -e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL -e ALL_PROXY=$PROXY_URL -e http_proxy=$PROXY_URL -e https_proxy=$PROXY_URL -e all_proxy=$PROXY_URL"
+    PROXY_ENV="-e EGRESS_PROXY_SERVER=$PROXY_SERVER -e HTTP_PROXY=$PROXY_URL -e HTTPS_PROXY=$PROXY_URL -e ALL_PROXY=$PROXY_URL -e http_proxy=$PROXY_URL -e https_proxy=$PROXY_URL -e all_proxy=$PROXY_URL -e NO_PROXY=localhost,127.0.0.1,::1 -e no_proxy=localhost,127.0.0.1,::1"
 fi
 
 UNIT="/etc/systemd/system/egress-$SLUG.service"
@@ -161,6 +195,7 @@ ExecStart=/usr/bin/docker run --rm --name egress-$SLUG --user 1000:1000 --shm-si
   -p $BIND_IP:$AGENT_PORT:9101 -p 127.0.0.1:$VNC_PORT:5900 \\
   -v $DIR:/data -v $SHARED_DIR:/shared \\
   -e TZ=Europe/Madrid -e SLUG=$SLUG -e GOOGLE_ACCOUNT=$GOOGLE_ACCOUNT \\
+  $PROXY_ENV \\
   $IMAGE
 ExecStop=/usr/bin/docker stop -t 20 egress-$SLUG
 
@@ -187,7 +222,9 @@ cat <<EOF
     "url": "http://$BIND_IP:$AGENT_PORT",
     "token": "$AGENT_TOKEN",
     "expected_ip": "$EXPECTED_IP",
-    "egress_label": "$EGRESS_LABEL"
+    "egress_label": "$EGRESS_LABEL",
+    "group": "$EGRESS_GROUP",
+    "google_account": "$GOOGLE_ACCOUNT"
   }
 EOF
 echo ""

@@ -64,6 +64,8 @@ QUOTA_ESTIMATE_PER_CHANNEL = 10  # generoso
 
 
 def _authenticate(slug: str) -> Any:
+    from scripts.egress_script_guard import guard_local_script
+    guard_local_script(slug, "diagnose_all_channels.py")
     """Load OAuth2 token for a channel slug. Returns googleapiclient service."""
     token_path = TOKENS_DIR / f"{slug}.pickle"
     if not token_path.exists():

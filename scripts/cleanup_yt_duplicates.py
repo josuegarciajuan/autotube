@@ -58,6 +58,8 @@ def _find_latest_report() -> Path | None:
 
 
 def _authenticate(slug: str):
+    from scripts.egress_script_guard import guard_local_script
+    guard_local_script(slug, "cleanup_yt_duplicates.py")
     """Load OAuth2 token and return YouTube service."""
     token_path = TOKENS_DIR / f"{slug}.pickle"
     if not token_path.exists():

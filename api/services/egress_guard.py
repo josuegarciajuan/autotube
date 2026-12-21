@@ -60,11 +60,16 @@ def set_channel(slug: str | None) -> None:
 
 
 def _is_managed(slug: str) -> bool:
+    """Fail-closed: si la política no se puede evaluar, tratar como gestionado."""
     try:
         from api.services.egress_client import is_egress_managed
         return is_egress_managed(slug)
-    except Exception:  # noqa: BLE001
-        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.critical(
+            "[%s] no se pudo evaluar la política de egress (%s): se bloquea",
+            slug, exc,
+        )
+        return True
 
 
 def _is_denied(host: str) -> bool:

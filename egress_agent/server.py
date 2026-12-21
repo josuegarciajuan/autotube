@@ -80,6 +80,11 @@ class AgentApp:
                 "agente NO está verificada. Rellene expected_ip (IP residencial) "
                 "en el VPS, o el agente no debe operar (fail-closed)."
             )
+        if not (self.cfg.upstream_proxy or "").strip():
+            raise EgressGuardError(
+                "upstream_proxy no configurado: el agente no puede salir por la "
+                "IP directa del nodo (fail-closed)."
+            )
         now = time.time()
         cache = AgentApp._egress_verify_cache
         if now - cache["ts"] < AgentApp._EGRESS_VERIFY_TTL and cache["ok"]:
@@ -161,6 +166,12 @@ class AgentApp:
                 free_gb = round(shutil.disk_usage(str(self.cfg.staging_dir)).free / (1024 ** 3), 2)
             except OSError:
                 free_gb = None
+            proxy_ok = False
+            try:
+                net_mod.parse_proxy(self.cfg.upstream_proxy or "")
+                proxy_ok = True
+            except Exception:  # noqa: BLE001
+                proxy_ok = False
             return {
                 "ok": True,
                 "slug": self.cfg.slug,
@@ -169,6 +180,8 @@ class AgentApp:
                 "expected_ip": expected,
                 "egress_ip": ip,
                 "egress_ok": egress_ok,
+                "proxy_configured": proxy_ok,
+                "ready_for_youtube": bool(egress_ok and proxy_ok),
                 "staging_gb": round(self._staging_gb(), 3),
                 "staging_max_gb": self.cfg.staging_max_gb,
                 "disk_free_gb": free_gb,
@@ -187,7 +200,19 @@ class AgentApp:
                            x_agent_token: Optional[str] = Header(None)):
             self._check_token(x_agent_token)
             self._require_egress()
-            return browser_mod.run_browser_action(self.cfg, body.action, body.params)
+            requested = (body.account or "").strip()
+            assigned = (self.cfg.google_account or "").strip()
+            if requested and assigned and requested != assigned:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"cuenta {requested!r} no pertenece a este gateway ({self.cfg.slug})",
+                )
+            if requested and not assigned:
+                raise HTTPException(status_code=403, detail="gateway sin cuenta asignada")
+            params = dict(body.params or {})
+            if assigned:
+                params["account"] = assigned
+            return browser_mod.run_browser_action(self.cfg, body.action, params)
 
         @app.post("/api/call")
         def api_call(body: AgentApp.ApiOpModel,

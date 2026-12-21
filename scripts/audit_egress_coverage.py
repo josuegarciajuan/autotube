@@ -119,6 +119,7 @@ KNOWN_LOCAL = {
     "pipeline/youtube_channel_manager.py",
     "pipeline/youtube_reach.py",
     "pipeline/youtube_browser.py",
+    "pipeline/yt_studio_stats.py",
     "pipeline/comments_reply_browser.py",
     "pipeline/comment_reply_browser.py",
     "pipeline/metadata_optimizer.py",
@@ -206,8 +207,6 @@ def main() -> int:
     violations: list[tuple[str, str]] = []
     ungated: list[str] = []
     for path, rel in _iter_py():
-        if rel.startswith("pipeline_dist/"):
-            continue
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:

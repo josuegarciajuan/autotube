@@ -100,7 +100,7 @@ class ChromiumSlot:
 
 def run_browser_action(cfg: AgentConfig, action: str, params: dict) -> dict:
     """Ejecuta una acción de navegador. Devuelve {ok, result|error}."""
-    _KNOWN = {"studio_scan", "comments", "reply_comment",
+    _KNOWN = {"studio_scan", "studio_stats", "comments", "reply_comment",
               "collab_search", "collab_channel_videos"} | set(_ACTIONS)
     if action not in _KNOWN:
         return {"ok": False, "error": f"Acción de navegador desconocida: {action}"}
@@ -131,6 +131,8 @@ def _run_browser_action_locked(cfg: AgentConfig, action: str, params: dict) -> d
     try:
         if action == "studio_scan":
             return _studio_scan(cfg, browser, params)
+        if action == "studio_stats":
+            return _studio_stats(cfg, browser, params)
         if action == "comments":
             return _comments(cfg, browser, params)
         if action == "reply_comment":
@@ -192,6 +194,22 @@ def _studio_scan(cfg: AgentConfig, browser, params: dict) -> dict:
             pass
 
 
+def _studio_stats(cfg: AgentConfig, browser, params: dict) -> dict:
+    """Lee horas YPP + suscriptores del canal desde Studio (IP del gateway)."""
+    uc = params.get("yt_channel_id", "")
+    if not uc:
+        return {"ok": False, "error": "falta yt_channel_id"}
+    timeout = float(params.get("timeout_s", 90) or 90)
+    browser._ensure_browser()
+    try:
+        from pipeline.yt_studio_stats import _scrape_studio_metrics
+        metrics = _scrape_studio_metrics(browser._context, uc, timeout)
+        return {"ok": True, "result": metrics}
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("studio_stats failed")
+        return {"ok": False, "error": str(exc)[:1000]}
+
+
 def _comments(cfg: AgentConfig, browser, params: dict) -> dict:
     video_id = params.get("video_id", "")
     if not video_id:
@@ -213,13 +231,8 @@ def _reply_comment(cfg: AgentConfig, browser, params: dict) -> dict:
     return {"ok": bool(ok), "result": ok}
 
 
-def _detect_webrtc_disabled(page) -> bool:
-    """Best-effort: True si el navegador NO expone IPs locales vía WebRTC.
-
-    La política ``--force-webrtc-ip-handling-policy=disable_non_proxied_udp``
-    debería impedirlo; este evaluador lo comprueba en runtime intentando
-    enumerar candidatos ICE. Si no aparece ninguna IP no-mDNS → seguro.
-    """
+def _webrtc_status(page) -> str:
+    """Estado WebRTC tri-estado: safe | leaking | unknown (fail-closed)."""
     js = """
     () => new Promise((resolve) => {
       try {
@@ -249,9 +262,14 @@ def _detect_webrtc_disabled(page) -> bool:
     """
     try:
         found = page.evaluate(js)
-        return not bool(found)  # sin IPs no-mDNS expuestas → seguro
+        return "safe" if not bool(found) else "leaking"
     except Exception:
-        return True  # si no se puede evaluar, asumir seguro
+        return "unknown"  # sin evaluación no se puede afirmar que sea seguro
+
+
+def _detect_webrtc_disabled(page) -> bool:
+    """Compatibilidad: solo ``safe`` se considera deshabilitado correctamente."""
+    return _webrtc_status(page) == "safe"
 
 
 def browser_egress_probe(cfg: AgentConfig) -> dict:
@@ -277,15 +295,18 @@ def browser_egress_probe(cfg: AgentConfig) -> dict:
             browser_ip = str(data.get("ip", "")).strip()
         except Exception:  # noqa: BLE001
             browser_ip = body.strip()
-        webrtc_disabled = _detect_webrtc_disabled(page)
+        webrtc_status = _webrtc_status(page)
+        webrtc_disabled = webrtc_status == "safe"
         expected = (cfg.expected_ip or "").strip()
         return {
             "ok": True,
             "result": {
                 "browser_ip": browser_ip,
                 "expected_ip": expected,
+                "webrtc_status": webrtc_status,
                 "webrtc_disabled": webrtc_disabled,
                 "match": bool(browser_ip) and browser_ip == expected,
+                "ready": bool(browser_ip) and browser_ip == expected and webrtc_disabled,
             },
         }
     except Exception as exc:  # noqa: BLE001

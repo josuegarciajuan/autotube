@@ -14,9 +14,11 @@ GCP y perfil de navegador. Los canales antiguos pueden seguir como están.
 ## 1.b Política default-deny por grupos (dic 2026)
 
 - `api/services/egress_policy.py` define `LEGACY_LOCAL_CHANNELS = {canal2,
-  canal3, canal4, canal5, test}`. Es la ÚNICA lista que puede salir por la IP
-  del servidor principal; el entorno (`AUTOTUBE_EGRESS_LOCAL_CHANNELS`) solo
-  puede ampliarla, nunca reducirla.
+  canal3, canal4, canal5, test}`. Es una lista CERRADA e inmutable: el entorno
+  (`AUTOTUBE_EGRESS_LOCAL_CHANNELS`) se ignora y queda traza crítica en logs.
+- `requires_gateway()` no depende de `known_channel()`: cualquier slug no legacy
+  exige gateway aunque DB y registro fallen. El guard DNS trata una excepción de
+  política como gestionado (bloquea).
 - Cualquier otro slug es **gestionado por construcción** (`requires_gateway`),
   aunque `channels.egress_managed=0` y el registro estén vacíos.
 - **Grupos** (`channels.egress_group` / `group` del registro): una IP/cuenta de

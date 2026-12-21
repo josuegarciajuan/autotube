@@ -761,6 +761,8 @@ class YouTubeUploader:
         Returns the URL the user must open, or None on failure.
         Saves PKCE code_verifier to state file so complete_auth_with_code() can resume.
         """
+        from api.services.egress_delegation import assert_local_yt_allowed
+        assert_local_yt_allowed(self._policy_slug(), "youtube OAuth URL")
         client_secret = self._client_secret_path
         if not client_secret.exists():
             logger.error("Google client secret not found at %s", client_secret)
@@ -795,6 +797,8 @@ class YouTubeUploader:
         
         Returns True on success.
         """
+        from api.services.egress_delegation import assert_local_yt_allowed
+        assert_local_yt_allowed(self._policy_slug(), "youtube OAuth exchange")
         client_secret = self._client_secret_path
         if not client_secret.exists():
             logger.error("Google client secret not found")

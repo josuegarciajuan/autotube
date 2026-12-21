@@ -595,6 +595,7 @@ def _resolve_source_video(
     video_id: int,
     clip_start: float,
     clip_end: float,
+    channel_slug: str | None = None,
 ) -> tuple[Path, float] | tuple[None, None]:
     """Find or download the source video for a clip extraction.
 
@@ -625,6 +626,47 @@ def _resolve_source_video(
     section_start = max(0, clip_start - padding)
     section_end = clip_end + padding
     section_spec = f"*{section_start:.1f}-{section_end:.1f}"
+
+    # Canal gestionado: la descarga va SIEMPRE por su gateway. Nunca se ejecuta
+    # yt-dlp local (filtraría la IP del servidor principal).
+    slug = (channel_slug or video.get("channel_slug") or "").strip()
+    if not slug and video.get("channel_id"):
+        try:
+            from database.db_extended import ExtendedDatabase
+            _ch = ExtendedDatabase().get_channel(int(video["channel_id"]))
+            slug = str((_ch or {}).get("slug") or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("clip source: no se pudo resolver el canal del vídeo #%s: %s",
+                         video_id, exc)
+            return None, None
+    managed = False
+    try:
+        from api.services.egress_client import is_egress_managed
+        if slug:
+            managed = bool(is_egress_managed(slug))
+    except Exception as exc:  # noqa: BLE001 — fail-closed
+        logger.error("clip source: política de egress no evaluable para %r (%s); "
+                     "se bloquea la descarga local", slug or None, exc)
+        return None, None
+    if not slug:
+        # Sin identidad de canal no se puede demostrar que la descarga sea local.
+        logger.error("clip source: falta channel_slug para el vídeo #%s; bloqueado", video_id)
+        return None, None
+    if managed:
+        from api.services import youtube_gateway
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as _gtmp:
+            _gpath = _gtmp.name
+        try:
+            youtube_gateway.download_clip(slug, yt_url, section_spec, _gpath)
+            if not Path(_gpath).exists() or Path(_gpath).stat().st_size <= 0:
+                raise RuntimeError("el gateway no devolvió un clip válido")
+            logger.info("[%s] clip source vía gateway: %s", slug, _gpath)
+            return Path(_gpath), padding
+        except Exception as _gexc:  # noqa: BLE001
+            logger.error("[%s] clip vía gateway falló (%s) — sin fallback local",
+                         slug, _gexc)
+            Path(_gpath).unlink(missing_ok=True)
+            return None, None
 
     logger.info(
         "Downloading clip segment [%.1fs-%.1fs] from %s ...",
@@ -783,6 +825,7 @@ async def extract_and_publish(video_id: int):
     # ── Phase 3: Find or download source video ──
     source_path, clip_offset = _resolve_source_video(
         video, video_id, best_clip["start_time"], best_clip["end_time"],
+        channel_slug=channel_slug,
     )
     if source_path is None:
         raise HTTPException(

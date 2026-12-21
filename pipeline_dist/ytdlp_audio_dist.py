@@ -38,6 +38,7 @@ def download_audio_dist(
     video_id: str,
     out_path: "str | Path",
     *,
+    channel_slug: str = "",
     timeout_sec: Optional[float] = None,
 ) -> Optional[Path]:
     """Descarga el audio de *video_url* en un nodo residencial de la flota.
@@ -47,6 +48,21 @@ def download_audio_dist(
     """
     if not is_enabled() or not video_url or not video_id:
         return None
+    # Un canal gestionado solo puede usar SU gateway/proxy, nunca un nodo
+    # residencial genérico (otra IP = posible correlación cruzada).
+    if channel_slug:
+        try:
+            from api.services.egress_client import is_egress_managed
+            if is_egress_managed(channel_slug):
+                logger.warning(
+                    "ytdlp-dist: %s es gestionado; se rechaza la flota genérica",
+                    channel_slug,
+                )
+                return None
+        except Exception as exc:  # noqa: BLE001 — fail-closed
+            logger.error("ytdlp-dist: política no evaluable para %s (%s); bloqueado",
+                         channel_slug, exc)
+            return None
 
     try:
         from pipeline_dist import dsl_client

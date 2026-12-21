@@ -204,8 +204,10 @@ def recover_video_thumbnails(videos: list[tuple], oauth_fallback_slug: Optional[
                 logger.info("  [skip] %s gestionado — usar el gateway", slug)
                 results["skipped"] += 1
                 continue
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — fail-closed
+            logger.error("  [blocked] política no evaluable para %s (%s)", slug, exc)
+            results["skipped"] += 1
+            continue
 
         # Determine save path
         slug_dir = THUMB_DIR / slug
@@ -243,6 +245,8 @@ def recover_video_thumbnails(videos: list[tuple], oauth_fallback_slug: Optional[
 
 def load_creds(slug: str):
     """Load OAuth credentials for a channel."""
+    from scripts.egress_script_guard import guard_local_script
+    guard_local_script(slug, "recover_thumbnails.py")
     token_path = PROJECT_ROOT / "tokens" / f"{slug}.pickle"
     if not token_path.exists():
         logger.warning("  No token for %s at %s", slug, token_path)

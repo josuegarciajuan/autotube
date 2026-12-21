@@ -8787,8 +8787,14 @@ def _resolve_source_video(video: dict, clip_start: float, clip_end: float):
         except Exception:
             _slug = None
     if _slug:
-        from api.services.egress_client import is_egress_managed
-        if is_egress_managed(_slug):
+        try:
+            from api.services.egress_client import is_egress_managed
+            _managed_clip = bool(is_egress_managed(_slug))
+        except Exception as _mexc:  # noqa: BLE001 — fail-closed
+            logger.error("[%s] política de egress no evaluable (%s) — clip bloqueado",
+                         _slug, _mexc)
+            return None, None
+        if _managed_clip:
             from api.services import youtube_gateway
             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as _gtmp:
                 _gpath = _gtmp.name
@@ -8806,7 +8812,8 @@ def _resolve_source_video(video: dict, clip_start: float, clip_end: float):
         from pipeline_dist.ytdlp_clip_dist import download_clip_dist
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as _dtmp:
             _dist_path = _dtmp.name
-        _dist_ok = download_clip_dist(yt_url, section_spec, _dist_path, video_id=yt_id)
+        _dist_ok = download_clip_dist(
+            yt_url, section_spec, _dist_path, video_id=yt_id, channel_slug=_slug or "")
         if _dist_ok and Path(_dist_ok).exists() and Path(_dist_ok).stat().st_size > 0:
             logger.info("clip source via fleet (residential IP): %s", _dist_ok)
             return Path(_dist_ok), padding

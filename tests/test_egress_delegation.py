@@ -24,8 +24,14 @@ def agents_file(tmp_path, monkeypatch):
     monkeypatch.setattr(reg, "_db_channel", lambda slug: None)
 
 
-def test_fail_closed_guard_allows_unmanaged_channel(agents_file):
-    fail_closed_if_managed("canal_unmanaged", "stats collection")
+def test_fail_closed_guard_allows_legacy_channel(agents_file):
+    fail_closed_if_managed("canal2", "stats collection")
+
+
+def test_fail_closed_guard_blocks_unknown_nonlegacy_channel(agents_file):
+    """Default-deny duro: un slug no legacy sin perfil NO cae a local."""
+    with pytest.raises(ec.EgressAgentUnavailableError):
+        fail_closed_if_managed("canal_unmanaged", "stats collection")
 
 
 def test_fail_closed_guard_rejects_managed_channel(agents_file):
