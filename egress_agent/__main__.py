@@ -36,6 +36,13 @@ def main() -> int:
     if not cfg.slug:
         print("ERROR: falta slug (--config o AGENT_SLUG)", file=sys.stderr)
         return 2
+    if not (cfg.expected_ip or "").strip():
+        print("ERROR: falta expected_ip (fail-closed)", file=sys.stderr)
+        return 2
+    if not (cfg.upstream_proxy or "").strip():
+        print("ERROR: falta upstream_proxy; un gateway no puede salir por su IP directa",
+              file=sys.stderr)
+        return 2
 
     # Proxy upstream (si está configurado) ANTES de importar el servidor y
     # cualquier librería de red: exporta HTTP(S)_PROXY y PROXY_* al entorno.

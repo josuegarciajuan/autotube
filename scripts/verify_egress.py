@@ -103,7 +103,11 @@ def _check_one(slug: str, skip_browser: bool, deep: bool = False) -> dict:
         return result
     eb_res = eb.get("result") if eb.get("ok") else {}
     browser_ip = (eb_res or {}).get("browser_ip", "")
-    webrtc_ok = (eb_res or {}).get("webrtc_disabled", True)
+    webrtc_status = (eb_res or {}).get("webrtc_status")
+    # Fail-closed: sin evidencia explícita de "safe" NO se da por bueno.
+    webrtc_ok = (eb_res or {}).get("webrtc_disabled", False) is True
+    if webrtc_status is not None and webrtc_status != "safe":
+        webrtc_ok = False
     result["checks"]["browser_ip"] = browser_ip
     result["checks"]["webrtc_disabled"] = webrtc_ok
     if browser_ip != expected:

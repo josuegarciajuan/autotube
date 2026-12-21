@@ -89,6 +89,8 @@ def get_affected_videos(conn: sqlite3.Connection) -> list[dict]:
 
 
 def get_youtube_service(channel_slug: str):
+    from scripts.egress_script_guard import guard_local_script
+    guard_local_script(channel_slug, "fix_viral_descriptions.py")
     """Get an authenticated YouTube service for a channel."""
     try:
         from pipeline.youtube_uploader import YouTubeUploader

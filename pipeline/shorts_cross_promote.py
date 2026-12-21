@@ -54,13 +54,15 @@ def get_best_longform_link(
         # Priority 1: explicit source video, solo si es público
         if source_video_id:
             row = conn.execute(
-                """SELECT yt_video_id FROM videos
+                """SELECT yt_video_id, channel_id FROM videos
                    WHERE id = ? AND yt_video_id IS NOT NULL AND yt_video_id != ''
                      AND status IN ('published', 'uploaded')
                      AND (privacy_status IS NULL OR privacy_status = 'public')""",
                 (source_video_id,),
             ).fetchone()
-            if row and row[0]:
+            # Solo se enlaza si el vídeo fuente pertenece al MISMO canal: un
+            # source_video_id de otro grupo filtraría una relación entre canales.
+            if row and row[0] and int(row[1] or 0) == int(channel_id or 0):
                 return f"https://www.youtube.com/watch?v={row[0]}"
 
         # Priority 2: públicos recientes del canal

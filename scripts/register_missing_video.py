@@ -35,6 +35,8 @@ DATABASE_PATH = PROJECT_ROOT / "autotube.db"
 
 
 def load_oauth_token(slug: str):
+    from scripts.egress_script_guard import guard_local_script
+    guard_local_script(slug, "register_missing_video.py")
     """Load or refresh an OAuth pickle token for the given channel slug."""
     token_path = PROJECT_ROOT / "tokens" / f"{slug}.pickle"
     secret_path = PROJECT_ROOT / "config" / f"client_secret_{slug}.json"

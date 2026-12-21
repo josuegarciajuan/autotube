@@ -4389,7 +4389,8 @@ class ExtendedDatabase(Database):
 
     def set_channel_egress_managed(self, channel_id: int, managed: bool,
                                    expected_ip: str = None, mode: str = None,
-                                   label: str = None, status: str = None) -> bool:
+                                   label: str = None, status: str = None,
+                                   group: str = None, account: str = None) -> bool:
         """Marca/desmarca un canal como gestionado (flag durable en DB)."""
         fields = ["egress_managed = ?", "updated_at = CURRENT_TIMESTAMP"]
         values: list = [1 if managed else 0]
@@ -4405,6 +4406,12 @@ class ExtendedDatabase(Database):
         if status is not None:
             fields.append("egress_status = ?")
             values.append(status)
+        if group is not None:
+            fields.append("egress_group = ?")
+            values.append(group)
+        if account is not None:
+            fields.append("egress_account = ?")
+            values.append(account)
         values.append(channel_id)
         with self._connect() as conn:
             cur = conn.execute(

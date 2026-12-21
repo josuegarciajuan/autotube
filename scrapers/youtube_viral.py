@@ -1747,8 +1747,12 @@ class YouTubeViralScraper(BaseScraper):
         try:
             from api.services.egress_client import is_egress_managed
             _managed = is_egress_managed(self.slug)
-        except Exception:
-            _managed = False
+        except Exception as _mexc:  # noqa: BLE001 — fail-closed
+            self.logger.critical(
+                "[%s] política de egress no evaluable (%s): se bloquea la descarga",
+                self.canal, _mexc,
+            )
+            return None
         if _managed:
             if (self._download_audio_via_agent(video_url, audio_path)
                     and audio_path.exists()):
@@ -1768,7 +1772,9 @@ class YouTubeViralScraper(BaseScraper):
         # no. Fail-open: si no hay nodo elegible o falla, seguimos con local.
         try:
             from pipeline_dist.ytdlp_audio_dist import download_audio_dist
-            _dist_path = download_audio_dist(video_url, video_id, audio_path)
+            _dist_path = download_audio_dist(
+                video_url, video_id, audio_path, channel_slug=self.slug or "")
+
             if _dist_path and Path(_dist_path).exists():
                 size_mb = Path(_dist_path).stat().st_size / (1024 * 1024)
                 logger.info("[%s] Audio downloaded via fleet (residential IP): %.1f MB",

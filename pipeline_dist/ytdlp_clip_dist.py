@@ -36,6 +36,7 @@ def download_clip_dist(
     out_path: "str | Path",
     *,
     video_id: str = "",
+    channel_slug: str = "",
     timeout_sec: Optional[float] = None,
 ) -> Optional[Path]:
     """Descarga la sección *section* (p. ej. ``"*12.0-25.0"``) en un nodo residencial.
@@ -44,6 +45,19 @@ def download_clip_dist(
     """
     if not is_enabled() or not video_url or not section:
         return None
+    if channel_slug:
+        try:
+            from api.services.egress_client import is_egress_managed
+            if is_egress_managed(channel_slug):
+                logger.warning(
+                    "ytdlp-clip-dist: %s es gestionado; se rechaza la flota genérica",
+                    channel_slug,
+                )
+                return None
+        except Exception as exc:  # noqa: BLE001 — fail-closed
+            logger.error("ytdlp-clip-dist: política no evaluable para %s (%s); bloqueado",
+                         channel_slug, exc)
+            return None
 
     try:
         from pipeline_dist import dsl_client

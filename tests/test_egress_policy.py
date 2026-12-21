@@ -60,9 +60,24 @@ def test_new_channel_is_managed_by_default(fake_world):
 
 
 def test_account_label_is_not_a_channel(fake_world):
-    """``YouTubeUploader("tracatrack")`` no debe confundirse con un canal."""
+    """``YouTubeUploader("tracatrack")`` (cuenta legacy) no se confunde con canal."""
     assert pol.requires_gateway("tracatrack") is False
     assert pol.known_channel("tracatrack") is False
+
+
+def test_env_cannot_expand_legacy_allowlist(fake_world, monkeypatch):
+    monkeypatch.setenv("AUTOTUBE_EGRESS_LOCAL_CHANNELS", "canal6,canal_malo")
+    assert pol.is_legacy_local("canal6") is False
+    assert pol.is_legacy_local("canal_malo") is False
+    assert pol.must_use_gateway("canal6") is True
+
+
+def test_unknown_nonlegacy_requires_gateway_even_without_db(fake_world):
+    """DB/registro caídos no degradan un canal no legacy a local."""
+    fake_world["rows"].clear()
+    fake_world["agents"].clear()
+    assert pol.requires_gateway("canal6") is True
+    assert pol.requires_gateway("slug_nuevo") is True
 
 
 def test_missing_profile_blocks_managed_channel(fake_world):

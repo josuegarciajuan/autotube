@@ -120,6 +120,13 @@ def list_playlists(slug: str, local_fn=None) -> list:
 
 def add_video_to_playlist(slug: str, playlist_id: str, video_id: str,
                           local_fn=None) -> dict:
+    from api.services.egress_policy import (
+        assert_relationship_allowed, channel_of_yt_playlist, channel_of_yt_video,
+    )
+    assert_relationship_allowed(slug, channel_of_yt_video(video_id),
+                                "add_video_to_playlist")
+    assert_relationship_allowed(slug, channel_of_yt_playlist(playlist_id),
+                                "add_video_to_playlist")
     return _local_or_delegate(
         slug, "add_video_to_playlist",
         {"playlist_id": playlist_id, "video_id": video_id}, local_fn,
@@ -136,6 +143,10 @@ def list_comments(slug: str, video_id: str, local_fn=None) -> list:
 
 
 def post_comment(slug: str, video_id: str, text: str, local_fn=None) -> dict:
+    from api.services.egress_policy import (
+        assert_relationship_allowed, channel_of_yt_video,
+    )
+    assert_relationship_allowed(slug, channel_of_yt_video(video_id), "post_comment")
     return _local_or_delegate(
         slug, "post_comment", {"video_id": video_id, "text": text}, local_fn,
     )

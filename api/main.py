@@ -4370,7 +4370,6 @@ def _collect_youtube_stats(deep: bool = False, force: bool = False, use_data_api
                 break
 
             slug = ch["slug"]
-            token_path = TOKENS_DIR / f"{slug}.pickle"
             channel_started = _time_module.time()
             from datetime import datetime as _dt_utc
             channel_started_str = _dt_utc.utcnow().strftime("%Y-%m-%d %H:%M:%S")
@@ -4384,27 +4383,72 @@ def _collect_youtube_stats(deep: bool = False, force: bool = False, use_data_api
             channel_use_data_api = use_data_api and (
                 force or not db.is_quota_exhausted_for_channel(slug)
             )
-            if channel_use_data_api and not token_path.exists():
-                # v50: sin token no hay Analytics API → el canal queda marcado
-                # como "requiere autorización" (nunca ceros falsos) y se crea
-                # una alerta accionable. Se registra también en el ledger.
-                ch_status = "requires_authorization"
-                coord.record_channel({
-                    "slug": slug, "ok": False, "skipped": True,
-                    "status": ch_status,
-                    "reason": "no token",
-                })
+            # Un canal gestionado NO tiene token local: su autorización vive en
+            # el gateway. Comprobar solo el pickle local lo dejaba bloqueado en
+            # "requires_authorization" antes de llegar a la delegación.
+            managed = False
+            try:
+                from api.services.egress_client import is_egress_managed
+                managed = bool(is_egress_managed(slug))
+            except Exception:
+                # Fail-closed: si no se puede evaluar la política, se trata como
+                # gestionado y se intenta el camino del gateway (nunca local).
+                managed = True
+            if managed:
+                remote_auth = False
+                remote_error = ""
                 try:
-                    db.record_stats_collection_run(
-                        ch["id"], ch_status, deep=deep,
-                        use_data_api=channel_use_data_api,
-                        result={"reason": "no token"},
-                        started_at=channel_started_str,
-                    )
-                except Exception:
-                    pass
-                _emit_stats_coverage_alert(db, ch, ch_status, reason="No hay token OAuth en tokens/%s.pickle" % slug)
-                continue
+                    from api.services.egress_client import get_egress_client
+                    _client = get_egress_client(slug)
+                    if _client is None:
+                        remote_error = "gateway no configurado"
+                    else:
+                        remote_auth = bool((_client.auth_status() or {}).get("authenticated"))
+                except Exception as exc:  # noqa: BLE001
+                    remote_error = str(exc)[:200]
+                if not remote_auth:
+                    reason = remote_error or "gateway sin token OAuth"
+                    ch_status = "requires_authorization"
+                    coord.record_channel({
+                        "slug": slug, "ok": False, "skipped": True,
+                        "status": ch_status, "reason": reason,
+                        "managed": True,
+                    })
+                    try:
+                        db.record_stats_collection_run(
+                            ch["id"], ch_status, deep=deep,
+                            use_data_api=channel_use_data_api,
+                            result={"reason": reason, "managed": True},
+                            started_at=channel_started_str,
+                        )
+                    except Exception:
+                        pass
+                    _emit_stats_coverage_alert(db, ch, ch_status,
+                                               reason=f"Gateway sin OAuth: {reason}")
+                    continue
+            else:
+                token_path = TOKENS_DIR / f"{slug}.pickle"
+                if channel_use_data_api and not token_path.exists():
+                    # v50: sin token no hay Analytics API → el canal queda marcado
+                    # como "requiere autorización" (nunca ceros falsos) y se crea
+                    # una alerta accionable. Se registra también en el ledger.
+                    ch_status = "requires_authorization"
+                    coord.record_channel({
+                        "slug": slug, "ok": False, "skipped": True,
+                        "status": ch_status,
+                        "reason": "no token",
+                    })
+                    try:
+                        db.record_stats_collection_run(
+                            ch["id"], ch_status, deep=deep,
+                            use_data_api=channel_use_data_api,
+                            result={"reason": "no token"},
+                            started_at=channel_started_str,
+                        )
+                    except Exception:
+                        pass
+                    _emit_stats_coverage_alert(db, ch, ch_status, reason="No hay token OAuth en tokens/%s.pickle" % slug)
+                    continue
 
             try:
                 fetcher = YouTubeStatsFetcher(slug)
