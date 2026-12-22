@@ -102,6 +102,12 @@ CONNECTOR_TAIL_WORDS: frozenset[str] = frozenset(normalize(w) for w in (
     "tan", "como", "anda", "the", "of", "to", "in", "and", "or",
 ))
 
+# Pronombres tónicos que se escriben con tilde y que, al normalizar la tilde
+# («él» → «el», «tú» → «tu», «mí» → «mi»), colisionan con artículos/posesivos
+# de CONNECTOR_TAIL_WORDS. SÍ pueden cerrar una frase completa
+# («…que soñó la misma vida que él»). Se comparan SIN normalizar.
+ACCENTED_PRONOUN_TAILS: frozenset[str] = frozenset({"él", "tú", "mí", "sí"})
+
 # Trailing punctuation that signals an obviously cut/injected title.
 _DANGLING_PUNCT = ("—", "–", "-", "|", "(", "[", ",", ":", "«", '"', "'", "/")
 # Punctuation that is a valid sentence terminator (stripped before the
@@ -125,6 +131,8 @@ def has_dangling_tail(text: str) -> bool:
     if not core:
         return True
     last_word = core.split()[-1]
+    if last_word.strip("«»\"'()[]").lower() in ACCENTED_PRONOUN_TAILS:
+        return False
     last_norm = normalize(last_word).strip("«»\"'()[]")
     return last_norm in CONNECTOR_TAIL_WORDS
 

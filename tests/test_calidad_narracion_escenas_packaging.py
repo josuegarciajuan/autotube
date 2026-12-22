@@ -208,8 +208,12 @@ def test_prosody_rate_is_clamped():
 # ── Título completo ────────────────────────────────────────────────
 
 @pytest.mark.parametrize("malo", [
-    "África antes de la esclavitud: las civilizaciones que borraron",
-    "Los aterradores secretos del buceo: Incidentes que te dejarán",
+    # Nota: los antiguos casos «…las civilizaciones que borraron» y
+    # «…Incidentes que te dejarán» se retiraron (dic 2026). La heurística
+    # `dangling_relative_clause` no distingue una oración de relativo completa
+    # de un corte y bloqueó contenido válido (ver test de aceptados). El corte
+    # por caracteres lo evitan `too_long`, el truncado en frontera de palabra y
+    # las reglas de conector/apertura que siguen cubiertas aquí.
     "Descubre las patologías insólitas que sorprendieron a la",
     "¿Quién maneja realmente tu cerebro? La verdad oculta tras tus",
     "El Cadáver Sin Nombre de Cornualles: 40 Años de un Misterio Sin",
@@ -223,6 +227,13 @@ def test_title_guard_rejects_truncated_titles(malo):
     "Sacsayhuamán: 125 toneladas encajadas sin una sola grieta",
     "El accidente aéreo en los Andes que conmocionó al mundo",
     "Morris Goodman: del respirador a caminar sin explicación médica",
+    # Regresión dic-2026: oraciones de relativo COMPLETAS que bloqueaban
+    # long-forms y shorts en producción.
+    "Premoniciones reales: 61 pasajeros que no volaron",
+    "La voz de 1937 que nadie pudo haber grabado",
+    "El barco que el hielo partió en dos y los seis que no volvieron",
+    "El hielo los atrapó y uno tomó una decisión que los demás pagaron",
+    "El diario del soldado que soñó la misma vida que él",
 ])
 def test_title_guard_accepts_complete_titles(bueno):
     assert title_guard.title_problem(bueno) is None
