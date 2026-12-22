@@ -23,6 +23,7 @@ import logging
 import re
 
 from pipeline.title_tokens import (
+    ACCENTED_PRONOUN_TAILS,
     CONNECTOR_TAIL_WORDS,
     is_complete_title,
     normalize,
@@ -45,25 +46,14 @@ _PUNCT_TAIL = (",", ";", ":", "-", "—", "–", "…", "(", "[", "«", '"', "'"
 
 def _normalized_tail(title: str) -> str:
     words = re.findall(r"[\wáéíóúñüÁÉÍÓÚÑÜ]+", title)
-    return normalize(words[-1]) if words else ""
-
-
-_RELATIVE_VERB_TAIL = re.compile(
-    r"\b(?:que|quien|quienes|cual|cuales)\s+"
-    r"(?:[a-záéíóúñü]+\s+){0,3}"
-    r"[a-záéíóúñü]+(?:aron|eron|ieron|aban|ían|aba|ado|ido|ando|iendo|arán|erán|irán|ría|rían)$",
-    re.IGNORECASE,
-)
-
-
-def _ends_in_relative_clause(title: str) -> bool:
-    """True when the title ends in «… que <verbo conjugado>» sin complemento.
-
-    Es la firma del corte por caracteres: «las civilizaciones que borraron»,
-    «los incidentes que te dejarán». Una frase así no se puede publicar.
-    """
-    core = str(title or "").rstrip(" .!?»\"'").strip()
-    return bool(_RELATIVE_VERB_TAIL.search(core))
+    if not words:
+        return ""
+    raw_last = words[-1].lower()
+    # «él»/«tú»/«mí»/«sí» con tilde son pronombres válidos al cierre; tras
+    # normalizar colisionarían con artículos/posesivos («el», «tu», «mi», «si»).
+    if raw_last in ACCENTED_PRONOUN_TAILS:
+        return ""
+    return normalize(words[-1])
 
 
 def title_problem(title: str, *, max_chars: int = MAX_TITLE_CHARS) -> str | None:
@@ -92,8 +82,12 @@ def title_problem(title: str, *, max_chars: int = MAX_TITLE_CHARS) -> str | None
             return f"incomplete_title:{reason}"
     except Exception:  # pragma: no cover - defensivo
         pass
-    if _ends_in_relative_clause(text):
-        return "dangling_relative_clause"
+    # NOTA (dic 2026): aquí había una heurística `dangling_relative_clause`
+    # («… que <verbo conjugado>» al final) que rechazaba oraciones de relativo
+    # COMPLETAS y correctas («…61 pasajeros que no volaron», «…que nadie pudo
+    # haber grabado», «…los seis que no volvieron»). Bloqueó long-forms y shorts
+    # en producción. La firma real del corte por caracteres ya la cubren
+    # `too_long`, `dangling_connector` e `is_complete_title`.
     # Secciones pegadas tipo "| LA REINA QUE SE VOLVIÓ" sin cierre
     if "|" in text:
         last_segment = text.rsplit("|", 1)[-1].strip()
