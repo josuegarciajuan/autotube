@@ -1424,6 +1424,14 @@ def _auto_retry_if_transient(job_id: int, video_id: int):
         "tts word timestamps do not cover",
         "fallo la generacion de voz",
         "tts segment failed",
+        # LLM sin saldo/cuota o guion truncado por el corte del LLM (dic 2026):
+        # no es un defecto del canal ni del contenido; se reintenta cuando el
+        # proveedor vuelva a responder.
+        "llm no disponible",
+        "no credits remaining",
+        "insufficient balance",
+        "sin saldo/cuota",
+        "guion truncado",
     ]
     # Un TTS sin nodos/certificado sanos no se arregla reintentando el mismo job.
     TTS_INFRA_PATTERNS = ["no_certified_node", "sin nodos sanos"]

@@ -2,8 +2,8 @@
 
 Source priority per subreddit (first to yield >0 posts wins):
   1. Arctic Shift mirror    (arctic-shift.photon-reddit.com, no auth)
-  2. PullPush mirror        (api.pullpush.io, no auth)
-  3. Old Reddit .json       (last resort; often rate-limited from datacenter IPs)
+  2. PullPush mirror        (api.pullpush.io, no auth; timeout 25 s)
+  3. Old Reddit .json       (last resort; 403 desde IPs de datacenter)
 
 No OAuth account is required or used. A 403 from one source only disables that
 source for the rest of the pass; it never aborts the remaining subreddits.
@@ -259,7 +259,10 @@ class RedditScraper(BaseScraper):
         )
         url = f"{self.PULLPUSH_URL}{params}"
         try:
-            data = self._request(url)
+            # 25 s: con size=limit (50) la respuesta de PullPush supera el
+            # timeout por defecto de 8 s y la pasada entera degradaba el mirror
+            # ("read operation timed out", dic-2026).
+            data = self._request(url, timeout=25)
         except (PermanentBlock, AuthenticationError):
             self._pullpush_degraded = True
             self.logger.warning("PullPush permanently blocked — degraded immediately")
