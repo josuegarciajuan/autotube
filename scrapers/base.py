@@ -304,12 +304,16 @@ class BaseScraper(ABC):
         self.logger.info("Saved %d/%d items to database", inserted, len(items))
         return inserted
 
-    def _request(self, url: str, headers: dict | None = None) -> dict | list | None:
+    def _request(self, url: str, headers: dict | None = None,
+                 timeout: float = 8.0) -> dict | list | None:
         """Make an HTTP GET request with retry and rate limiting.
 
         Args:
             url: The URL to request.
             headers: Optional extra headers (merged with User-Agent).
+            timeout: Per-attempt socket timeout in seconds (default 8 s).
+                Mirrors como PullPush tardan más con respuestas grandes
+                (dic-2026: "read operation timed out" en cada pasada).
 
         Returns:
             Parsed JSON response, or None if all retries fail.
@@ -330,7 +334,7 @@ class BaseScraper(ABC):
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                with self._urlopen(req, timeout=8) as resp:
+                with self._urlopen(req, timeout=timeout) as resp:
                     body = resp.read().decode("utf-8")
                     self._last_request_time = time.time()
                     return json.loads(body)
