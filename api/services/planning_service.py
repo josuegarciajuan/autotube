@@ -4316,6 +4316,10 @@ def _is_transient_failure(error_msg: str) -> bool:
         # ago 2026: muertes por SIGTERM/reinicio de API NO son fallos
         # permanentes — reintentable con backoff (fix videos atascados en 'generando')
         "interrupted", "sigterm", "server restart",
+        # dic 2026: LLM sin saldo/cuota o guion truncado por fallo del LLM no
+        # es un fallo PERMANENTE del canal (no debe disparar el breaker).
+        "llm no disponible", "no credits remaining", "insufficient balance",
+        "sin saldo/cuota", "guion truncado",
     ]
     return any(p in error_msg for p in _TRANSIENT)
 
@@ -4525,6 +4529,10 @@ def _sync_running_slots(db):
         "ram too low", "ram insuficiente",
         # ago 2026: SIGTERM/reinicio de API → reintentable, NO permanente
         "interrupted", "sigterm", "server restart",
+        # dic 2026: LLM sin saldo/cuota o guion truncado por fallo del LLM:
+        # reintentable, no cancela el slot ni cuenta para el breaker.
+        "llm no disponible", "no credits remaining", "insufficient balance",
+        "sin saldo/cuota", "guion truncado",
     ]
     
     for s in running_slots:

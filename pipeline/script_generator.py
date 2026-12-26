@@ -110,6 +110,18 @@ MAX_GENERATION_ATTEMPTS = 3
 GENERATION_BACKOFF_SECONDS = [2.0, 4.0, 8.0]
 API_CONNECTIVITY_CHECK_TIMEOUT = 5.0
 MIN_NARRATIVE_BLOCKS = 5
+# Dic 2026: un guion por debajo de esta fracción del objetivo de palabras es un
+# guion TRUNCADO (fallo/corte del LLM, no una decisión editorial). Se rechaza en
+# la generación en vez de renderizar un "long-form" de 60 s que luego el
+# post-validador (duration_outlier) tumba como fallo permanente y acaba
+# disparando el circuit breaker del canal.
+MIN_SCRIPT_WORD_RATIO = 0.5
+# Señales de saldo/cuota agotados en el texto de una excepción del LLM.
+_LLM_CREDIT_ERROR_HINTS = (
+    "insufficient balance", "insufficient_balance", "no credits",
+    "insufficient_quota", "exceeded your current quota", "error code: 402",
+    "credit balance is too low", "out of credits", "quota exceeded",
+)
 SERIALIZED_ENDING_PATTERNS = [
     r"\b(?:el\s+)?pr[oó]xim[oa]\s+(?:video|episodio|cap[ií]tulo|caso|tema|historia|entrega)\b",
     r"\b(?:el|la)\s+siguiente\s+(?:video|episodio|cap[ií]tulo|caso|tema|historia|entrega)\b",
@@ -225,6 +237,13 @@ class ScriptGenerator:
         # Test harness: inject a mock client to bypass the pool in unit tests
         self._test_client = None
         self._test_client_no_thinking = None
+
+        # Último error de saldo/cuota visto en una llamada LLM (para distinguir
+        # "LLM caído sin saldo" de "el contenido no da para más" al fallar).
+        self._llm_quota_error_last = ""
+        # Motivo legible del último fallo de generación (lo lee el orquestador
+        # para poner un error_msg informativo y reintentable en el job).
+        self.last_failure_reason = ""
 
         # Legacy clients kept for backward compat with non-pool callers (ThemeExtractor etc.)
         # These are used by _llm_json_call when no explicit client is passed.
@@ -654,6 +673,17 @@ class ScriptGenerator:
                         error_type, error_msg[:120],
                     )
 
+                    # Saldo/cuota agotados: marcar al proveedor exhausted YA en
+                    # llm_credit_status. Así `factory_governor.credits_ok()`
+                    # pausa la fábrica en vez de despachar jobs que queman
+                    # reintentos durante minutos contra APIs sin crédito.
+                    self._remember_llm_error(error_msg)
+                    try:
+                        from api.services.llm_credit_checker import note_provider_error
+                        note_provider_error(self.db, model_name, error_msg)
+                    except Exception:
+                        pass
+
                     # Cuota/creditos/auth: definitivo. Marcar el proveedor en
                     # cooldown y saltar ya al siguiente modelo sin gastar los
                     # intentos restantes.
@@ -675,6 +705,85 @@ class ScriptGenerator:
 
     # ── Top-level retry wrapper with content validation ─────────────
 
+    # ── Guion truncado / saldo LLM agotado (dic 2026) ────────────────
+
+    def _remember_llm_error(self, error_msg: str) -> None:
+        """Anota si el error del LLM es de saldo/cuota (para el motivo de fallo)."""
+        msg = str(error_msg or "").lower()
+        if any(h in msg for h in _LLM_CREDIT_ERROR_HINTS):
+            self._llm_quota_error_last = str(error_msg)[:300]
+
+    def _llm_outage_reason(self) -> str:
+        """Motivo (transient/reintentable) si el LLM estaba sin saldo/cuota."""
+        if getattr(self, "_llm_quota_error_last", ""):
+            return (
+                "LLM no disponible: proveedores sin saldo/cuota — guion no "
+                "generado (reintentable cuando haya crédito)"
+            )
+        return ""
+
+    @staticmethod
+    def _script_word_count(script: dict) -> int:
+        if not script:
+            return 0
+        bloques = script.get("bloques") or []
+        words = sum(
+            len(str(b.get("texto") or "").split())
+            for b in bloques if isinstance(b, dict)
+        )
+        return words or len(str(script.get("guion") or "").split())
+
+    def _guard_target_words(self, palabras_objetivo=None, marathon_overrides=None) -> int:
+        """Objetivo de palabras con el que medir si un guion está truncado."""
+        try:
+            if marathon_overrides and marathon_overrides.get("word_target_override"):
+                wt = marathon_overrides["word_target_override"]
+                if isinstance(wt, dict) and wt.get("palabras_objetivo"):
+                    return int(wt["palabras_objetivo"])
+        except (TypeError, ValueError):
+            pass
+        if palabras_objetivo:
+            try:
+                return int(palabras_objetivo)
+            except (TypeError, ValueError):
+                pass
+        try:
+            return int((self._get_word_target() or {}).get("palabras_objetivo") or 0)
+        except Exception:
+            return 0
+
+    def _reject_truncated(self, script: Optional[dict], target_words, origin: str):
+        """Descarta guiones truncados (< MIN_SCRIPT_WORD_RATIO del objetivo).
+
+        Un vídeo renderizado con un guion de 100 palabras dura ~1 min y el
+        post-validador lo bloquea como ``duration_outlier`` (fallo permanente
+        que cuenta para el circuit breaker del canal). Mejor rechazarlo aquí,
+        dejando un motivo claro y reintentable si la causa es el LLM sin saldo.
+        """
+        if not script or getattr(self.canal_config, "TEST_MODE", False):
+            return script
+        try:
+            target = int(target_words or 0)
+        except (TypeError, ValueError):
+            target = 0
+        min_words = int(target * MIN_SCRIPT_WORD_RATIO)
+        if target <= 0 or min_words <= 0:
+            return script
+        words = self._script_word_count(script)
+        if words >= min_words:
+            return script
+        logger.error(
+            "Guion descartado (%s): %d palabras < mínimo %d (%d%% de %d objetivo) "
+            "— no se renderiza un vídeo de duración imposible",
+            origin, words, min_words, int(MIN_SCRIPT_WORD_RATIO * 100), target,
+        )
+        self.last_failure_reason = (
+            self._llm_outage_reason()
+            or f"guion truncado: {words} palabras de {target} objetivo "
+               f"(fallo del LLM, no se renderiza)"
+        )
+        return None
+
     def _generate_with_retry(
         self, content_item: dict, palabras_objetivo: int = None,
         marathon_overrides: dict = None,
@@ -692,6 +801,8 @@ class ScriptGenerator:
         Returns the enriched script dict or None.
         """
         content_id = content_item.get('id')
+        self.last_failure_reason = ""
+        self._llm_quota_error_last = ""
 
         for attempt in range(MAX_GENERATION_ATTEMPTS):
             # ── Pre-check: API connectivity ──────────────────
@@ -739,6 +850,18 @@ class ScriptGenerator:
                     "(attempt %d/%d)",
                     attempt + 1, MAX_GENERATION_ATTEMPTS,
                 )
+                if attempt < MAX_GENERATION_ATTEMPTS - 1:
+                    time.sleep(GENERATION_BACKOFF_SECONDS[attempt])
+                    continue
+                break
+
+            # ── Longitud mínima: un guion truncado no es un guion ──
+            script = self._reject_truncated(
+                script,
+                self._guard_target_words(palabras_objetivo, marathon_overrides),
+                f"generate_v2 intento {attempt + 1}",
+            )
+            if script is None:
                 if attempt < MAX_GENERATION_ATTEMPTS - 1:
                     time.sleep(GENERATION_BACKOFF_SECONDS[attempt])
                     continue
@@ -800,9 +923,21 @@ class ScriptGenerator:
         else:
             emergency_wt = self._get_word_target()
 
-        return self._generate_emergency_script(
+        emergency = self._generate_emergency_script(
             content_item, emergency_wt,
         )
+        # El modo emergencia (troceado crudo del texto fuente) producía guiones
+        # de ~100 palabras cuando el LLM estaba sin saldo: se descartan antes
+        # de renderizar (ver `_reject_truncated`).
+        emergency = self._reject_truncated(
+            emergency,
+            (emergency_wt or {}).get("palabras_objetivo")
+            if isinstance(emergency_wt, dict) else emergency_wt,
+            "modo emergencia",
+        )
+        if emergency is None and not self.last_failure_reason:
+            self.last_failure_reason = self._llm_outage_reason()
+        return emergency
 
     # ── Single-model call (bypasses pool for targeted retries) ──────
 

@@ -805,11 +805,19 @@ class PipelineOrchestrator:
         if _sem_participant and content_items:
             _sem_kept = []
             _sem_rejected = 0
+            _sem_clf_failed = 0
             _sem_last_reject = None
             for _ci in content_items:
                 _ctext = f"{_ci.get('title') or ''} {_ci.get('text') or ''}"[:400]
                 _ev = self._semantic_niche_eval(_ctext)
                 if _ev.get("applied") and not _ev.get("allowed"):
+                    if _ev.get("reason") == "clasificador_fallo":
+                        # El clasificador LLM no respondió (p.ej. proveedor sin
+                        # saldo). NO es un rechazo de nicho: no se marca el
+                        # candidato como consumido y no se cuenta como
+                        # off-niche. Si todos fallan, se difiere con causa LLM.
+                        _sem_clf_failed += 1
+                        continue
                     _sem_rejected += 1
                     _sem_last_reject = _ev
                     try:
@@ -831,6 +839,14 @@ class PipelineOrchestrator:
                         continue
                     content_items.append(_ci)
             if not content_items:
+                if _sem_clf_failed and not _sem_rejected:
+                    logger.warning(
+                        "[%s] niche-guard semántico: clasificador LLM no disponible "
+                        "(%d candidato(s) sin evaluar) — difiriendo sin consumir "
+                        "candidatos", self.canal, _sem_clf_failed,
+                    )
+                    self._script_deferred = True
+                    return None
                 logger.warning(
                     "[%s] niche-guard semántico: sin fuentes on-niche — difiriendo",
                     self.canal,
@@ -951,6 +967,15 @@ class PipelineOrchestrator:
 
         self._emit_progress(15, "script", "Eligiendo mejor contenido y generando guion con IA...")
         result = self.script_gen.generate(content_item)
+
+        # ── Motivo estructurado del fallo (dic 2026) ──
+        # Si el generador descartó el guion (p.ej. "LLM no disponible: sin
+        # saldo/cuota" o "guion truncado"), ese motivo viaja al job/vídeo para
+        # que el error sea informativo y los fallos transitorios se reintenten.
+        if not result:
+            _llm_reason = getattr(self.script_gen, "last_failure_reason", "") or ""
+            if _llm_reason:
+                self._script_failure_reason = _llm_reason
 
         # ── P4 fix: re-anchor the theme to the FINAL script (source may drift) ──
         if result:

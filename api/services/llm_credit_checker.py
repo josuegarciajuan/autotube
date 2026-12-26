@@ -319,6 +319,93 @@ def check_openai_from_errors(db) -> dict:
 
 
 # ═══════════════════════════════════════════════════════════════
+# Detección inmediata de saldo/cuota agotados (dic 2026)
+# ═══════════════════════════════════════════════════════════════
+
+# El estado de créditos se refresca cada LLM_CREDIT_CHECK_INTERVAL_HOURS (4 h).
+# Incidente 23-26 dic 2026: DeepSeek se quedó a 0 y OpenAI devolvía 429 "You have
+# no credits remaining", pero la tabla seguía diciendo openai=healthy (el chequeo
+# periódico aún no había visto los errores). `factory_governor.credits_ok()`
+# daba True → la fábrica seguía despachando y cada job quemaba ~10 min
+# reintentando proveedores agotados (y el "modo emergencia" colaba guiones de
+# 100 palabras que acababan como vídeo de 60 s bloqueado por duration_outlier).
+# Ahora cualquier error de saldo/cuota observado en una llamada LLM marca al
+# proveedor como ``exhausted`` al instante; el re-chequeo forzado de
+# `factory_governor` (throttled) lo devuelve a healthy cuando haya recarga.
+_CREDIT_ERROR_PATTERNS = tuple(p.lower() for p in OPENAI_QUOTA_PATTERNS) + (
+    "insufficient balance",
+    "insufficient_balance",
+    "error code: 402",
+    "credit balance is too low",
+)
+
+
+def _provider_from_model(model_name: str) -> Optional[str]:
+    """Map a model id/display name to the credit provider it bills."""
+    m = str(model_name or "").lower()
+    if "deepseek" in m:
+        return "deepseek"
+    if "gpt" in m or "openai" in m or m.startswith(("o1", "o3", "o4")):
+        return "openai"
+    return None
+
+
+def is_credit_error(error_text: str) -> bool:
+    """True si el texto del error denota falta de saldo/cuota (no rate-limit)."""
+    err = str(error_text or "").lower()
+    return bool(err) and any(p in err for p in _CREDIT_ERROR_PATTERNS)
+
+
+def note_provider_error(db, model_name: str, error_text: str) -> Optional[str]:
+    """Mark the provider as ``exhausted`` right away on a credit/quota error.
+
+    Returns the provider marked (or None when the error is not a credit error
+    / cannot be attributed to a provider). Never raises.
+    """
+    try:
+        if not is_credit_error(error_text):
+            return None
+        provider = _provider_from_model(model_name)
+        if not provider:
+            return None
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT id, status FROM llm_credit_status WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """INSERT INTO llm_credit_status
+                       (provider, status, error_count_7d, last_error, checked_at)
+                       VALUES (?, 'exhausted', 0, ?, ?)""",
+                    (provider, str(error_text)[:500], _utcnow()),
+                )
+                conn.commit()
+                logger.warning(
+                    "LLM %s registrado exhausted al instante (%s)",
+                    provider, str(error_text)[:140],
+                )
+                return provider
+            if row["status"] == "exhausted":
+                return provider
+            conn.execute(
+                """UPDATE llm_credit_status
+                      SET status = 'exhausted', last_error = ?, checked_at = ?
+                    WHERE provider = ?""",
+                (str(error_text)[:500], _utcnow(), provider),
+            )
+            conn.commit()
+        logger.warning(
+            "LLM %s marcado exhausted al instante por error de saldo/cuota: %s",
+            provider, str(error_text)[:140],
+        )
+        return provider
+    except Exception as exc:  # nunca romper la llamada LLM por esto
+        logger.debug("note_provider_error failed: %s", exc)
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════
 # YouTube API Quota Status
 # ═══════════════════════════════════════════════════════════════
 
