@@ -124,6 +124,45 @@ DEPRECATED_TARGETS = [
 ]
 
 
+_PY_IDEA_KEYS_CACHE: dict[str, dict] = {}
+
+
+def python_idea_keys(slug: str) -> dict:
+    """Claves ``IDEA_*`` declaradas en el módulo Python del canal.
+
+    Son configuración curada por el operador en ``config/{slug}_config.py`` y el
+    panel no las edita; se leen del módulo para que un cambio en el código no
+    quede oculto por una copia antigua en ``channels.config_json`` (el bridge da
+    prioridad a la DB).
+    """
+    if slug in _PY_IDEA_KEYS_CACHE:
+        return _PY_IDEA_KEYS_CACHE[slug]
+    out: dict = {}
+    try:
+        from config.config_bridge import _load_python_module
+        mod = _load_python_module(slug)
+        if mod is not None:
+            for name in dir(mod):
+                if not name.startswith("IDEA_") or name.startswith("__"):
+                    continue
+                val = getattr(mod, name)
+                if isinstance(val, (dict, list, tuple, str, int, float, bool)) or val is None:
+                    out[name] = list(val) if isinstance(val, tuple) else val
+    except Exception:  # noqa: BLE001
+        out = {}
+    _PY_IDEA_KEYS_CACHE[slug] = out
+    return out
+
+
+def idea_attr(slug: str, cfg, name: str, default=None):
+    """``IDEA_*`` del módulo Python si existe; si no, del config bridge."""
+    keys = python_idea_keys(slug)
+    if name in keys:
+        return keys[name]
+    val = getattr(cfg, name, None)
+    return val if val is not None else default
+
+
 def stable_target_key(prefix: str, url: str) -> str:
     """Clave estable entre procesos (``hash()`` de Python cambia por proceso)."""
     return f"{prefix}:{hashlib.sha1(url.encode('utf-8')).hexdigest()[:10]}"
@@ -174,7 +213,7 @@ def _channel_targets_from_config(db_path: str | None = None,
             continue
         lang = getattr(cfg, "CANAL_LANGUAGE", None) or "es"
         # 1) targets declarados por el canal
-        for t in (getattr(cfg, "IDEA_TARGETS", None) or []):
+        for t in (idea_attr(slug, cfg, "IDEA_TARGETS", []) or []):
             if not isinstance(t, dict) or not t.get("source_key") or not t.get("target_key"):
                 continue
             out.append({
@@ -205,7 +244,7 @@ def _channel_targets_from_config(db_path: str | None = None,
                            "rights_policy": "metadata_and_reference_only"},
                 "language": lang, "country": None, "themes": [], "interval_minutes": 360,
                 "max_pages": 1, "max_items": 20,
-                "verified": (url in (getattr(cfg, "IDEA_RSS_VERIFIED_URLS", None) or [])) and channel_active,
+                "verified": (url in (idea_attr(slug, cfg, "IDEA_RSS_VERIFIED_URLS", []) or [])) and channel_active,
                 "channels": [slug],
             })
         # 3) Wikipedia legacy con las categorías reales del canal
@@ -350,7 +389,7 @@ def channel_profile(cfg, slug: str = "") -> dict:
     def _get(name, default=None):
         val = getattr(cfg, name, default)
         return val if val is not None else default
-    seeds = list(_get("IDEA_SEARCH_SEEDS", []) or [])
+    seeds = list((idea_attr(slug, cfg, "IDEA_SEARCH_SEEDS", []) if slug else _get("IDEA_SEARCH_SEEDS", [])) or [])
     if not seeds:
         seeds = list(_get("NICHE_KEYWORDS_ENG", []) or [])
     if not seeds:
@@ -358,15 +397,15 @@ def channel_profile(cfg, slug: str = "") -> dict:
         if prim:
             seeds.append(prim)
         seeds += list(_get("SEO_SECONDARY_KEYWORDS", []) or [])
-    themes = list(_get("IDEA_THEMES", []) or [])
+    themes = list((idea_attr(slug, cfg, "IDEA_THEMES", []) if slug else _get("IDEA_THEMES", [])) or [])
     return {
         "slug": slug,
         "themes": themes,
-        "excluded_themes": list(_get("IDEA_EXCLUDED_THEMES", []) or []),
+        "excluded_themes": list((idea_attr(slug, cfg, "IDEA_EXCLUDED_THEMES", []) if slug else _get("IDEA_EXCLUDED_THEMES", [])) or []),
         "seeds": seeds[:30],
         "languages_source": list(_get("IDEA_LANGUAGES_SOURCE", ["es", "en"]) or ["es", "en"]),
         "language_output": _get("CANAL_LANGUAGE", "es") or "es",
-        "targets": list(_get("IDEA_TARGETS", []) or []),
+        "targets": list((idea_attr(slug, cfg, "IDEA_TARGETS", []) if slug else _get("IDEA_TARGETS", [])) or []),
         "min_score": float(_get("IDEA_MIN_SCORE", 60.0) or 60.0),
         "target_reserve_days": int(_get("IDEA_TARGET_RESERVE_DAYS", 14) or 14),
         "evergreen_share": float(_get("IDEA_EVERGREEN_SHARE", 0.65) or 0.65),

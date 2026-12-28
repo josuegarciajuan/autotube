@@ -141,3 +141,32 @@ Cada uno: reserva atómica → dossier en español → generador real →
 - Reserva READY pequeña (1-3 por canal): el loop evalúa 6 ideas por canal y
   pasada (presupuesto IA); el remanente NEEDS_RESEARCH se evalúa en pasadas
   siguientes.
+
+## 5. Cierre de la 2ª pasada: canal3 resuelto
+
+- **Causa raíz de canal3**: (a) `history:hot` era una fuente demasiado general
+  para su guardián semántico; (b) los `IDEA_TARGETS` nuevos de `config/canal3_config.py`
+  no se reflejaban porque el bridge da prioridad a `channels.config_json` (copia
+  antigua sin ellos). Corregido: las claves `IDEA_*` se leen del módulo Python del
+  canal (`ideas_catalog.python_idea_keys`/`idea_attr`).
+- **Fuentes nuevas verificadas en vivo** (probe 28-dic): Stack Exchange
+  `mythology:hot` (canal3), `psychology:hot` (canal2), Lemmy `archaeology`
+  (canal3), RSS `thehistoryblog.com`, `sciencenews.org/topic/archaeology`
+  (canal3), `sciencenews.org/topic/health-medicine` (canal5). Descartados:
+  archaeology.wiki (404), heritagedaily (403), arkeonews (DTD/XXE), smithsonian (404).
+- **Un target curado para el canal** (p.ej. Lemmy arqueología de canal3) puede
+  crear ideas aunque su proveedor sea de «apoyo» (`_cluster_is_scoped`).
+- **Evaluación**: 12 ideas NEEDS_RESEARCH por canal y pasada (antes 6).
+
+### Estado tras la pasada forzada (27 targets, 0 fallos, 418 s, ~0.10 USD)
+
+| Canal | READY | SCRIPT_CREATED (de idea) | NEEDS_RESEARCH |
+|---|---|---|---|
+| canal2 | 5 | 1 (guion 4549) | 0 |
+| canal3 | 5 | 1 (guion 4552, «La moneda como testigo») | 0 |
+| canal4 | 4 | 3 (guiones 4546-4548) | 3 |
+| canal5 | 11 | 2 (guiones 4550-4551) | 14 |
+
+Los 4 canales activos tienen ya ideas READY propias de su nicho con dossier en
+español + evidencia, y los 4 han generado al menos un guion real trazable
+(`ideas trace`).
