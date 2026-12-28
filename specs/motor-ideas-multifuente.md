@@ -97,3 +97,16 @@ vencida y puente `raw_content`.
   tienen targets activos.
 - `youtube_signal` requiere `YOUTUBE_API_KEY` (no activado).
 - Momentum aún no se calcula (M=None; hay observaciones persistidas por run).
+
+## 8. Segunda pasada (2026-12-28): evaluación IA + evidencia y perfil por canal
+
+- **Estado:** `NEEDS_RESEARCH` tras el scoring; `READY` solo tras evaluación IA
+  en español + evidencia Wikipedia (`pipeline/ideas/evaluate.py`).
+- **Nicho estricto** (ancla ≥0.6 o clasificador semántico) para fuentes globales;
+  targets por canal (`IDEA_TARGETS` en `config/canalX_config.py`) con relevancia
+  base 0.7 y filtro final por `audience_fit`.
+- **Fuentes de apoyo** (`config/ideas_catalog.py::SIGNAL_ONLY`) no crean ideas.
+- **Inactivas comprobadas en vivo:** `bluesky` (403), `gdelt_doc` (timeout),
+  `youtube_signal` (decisión del operador), `archaeology.org` RSS (HTML).
+- **Trazabilidad y vigilancia:** `ideas trace`, `scripts/ideas_e2e_check.py`,
+  `/api/ideas/metrics`, alertas en `pipeline/ideas/alerts.py`.

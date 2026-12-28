@@ -1,31 +1,37 @@
 # Motor de ideas — tabla de fuentes
 
-Revisión: 2026-12-28. Prueba live = `scripts/ideas_cli.py sources probe <provider> [target]`
-desde este servidor, 1 target, lote de 5, sin credenciales salvo donde se indica.
-Estados separados: *impl* (conector), *access* (probe), *data* (calidad), *act* (activado).
+Revisión: 2026-12-28 (segunda pasada: probes en vivo de todos los targets del
+catálogo con `ideas_cli sources probe`). Estados separados: *impl* (conector),
+*access* (probe), *act* (activación).
 
-| Proveedor | Tipo | Acceso / doc | Targets (catálogo) | Versión conector | Offline | Live probe | Revisión términos | Estado |
-|---|---|---|---|---|---|---|---|---|
-| reddit | SOCIAL_DISCOVERY | Bloqueado (429/403); sin mirrors ni proxy | — | 1.0.0-blocked | ✅ cero peticiones | N/A (no se prueba) | pendiente de acceso legítimo | BLOCKED |
-| discourse_discover | SOCIAL_DISCOVERY | `https://discover.discourse.com/hot-topics.json?tag=&page=` (meta.discourse.org/t/401974) | catalog (auto tags) | 1.0.0 | ✅ | ✅ 5 items | API pública | ACTIVE |
-| discourse_forums | SOCIAL_DISCOVERY | RSS `https://{host}/latest.rss` (meta.discourse.org/t/264134) | example_meta | 1.0.0 | ✅ | ✅ 5 items | feed público | ACTIVE |
-| rss_generic | DOMAIN_DISCOVERY | feeds RSS/Atom del canal (`RSS_FEEDS`) | por canal (sin verificar) | 1.0.0 | ✅ | no probado | por feed | DISABLED (hasta probe) |
-| stackexchange | SOCIAL_DISCOVERY | `https://api.stackexchange.com/2.3` (quota anon 300/día; key opcional `STACKEXCHANGE_API_KEY`) | physics/astronomy/history/biology/medicalsciences/scifi hot+month | 1.0.0 | ✅ | ✅ (6 sitios, quota 291) | API pública + atribución | ACTIVE |
-| lemmy | SOCIAL_DISCOVERY | `/api/v3/post/list` v0.19 (join-lemmy.org/docs/contributors/04-api.html) | lemmy.world:Hot | 1.0.0-v3 | ✅ | ✅ 5 items | instancia pública | ACTIVE |
-| hackernews | SOCIAL_DISCOVERY | `https://hacker-news.firebaseio.com/v0` (github.com/HackerNews/API) | top, ask | 1.0.0 | ✅ | ✅ | API pública | ACTIVE |
-| google_trends_rss | SEARCH_TREND | `https://trends.google.com/trending/rss?geo=` | ES, MX | 1.0.0 | ✅ | ✅ | uso con atribución | ACTIVE |
-| bluesky | SOCIAL_DISCOVERY | `https://public.api.bsky.app/xrpc/...` | sin query aún | 1.0.0 | ✅ | no probado (sin target) | pendiente config | DISABLED |
-| mastodon | SOCIAL_DISCOVERY | `https://{inst}/api/v1/trends/tags` | mastodon.social:tags | 1.0.0 | ✅ | ✅ 5 items | instancia pública | ACTIVE |
-| gdelt_doc | NEWS_DISCOVERY | `https://api.gdeltproject.org/api/v2/doc/doc` | sin query aún | 1.0.0 | ✅ | no probado (sin target) | pendiente config | DISABLED |
-| wikimedia_pageviews | KNOWLEDGE_DISCOVERY | `https://wikimedia.org/api/rest_v1/metrics/pageviews/top/` | es.wikipedia.org | 1.0.0 | ✅ | ✅ 5 items | CC BY-SA atribución | ACTIVE |
-| legacy_wikipedia | KNOWLEDGE_DISCOVERY | `scrapers.wikipedia.WikipediaScraper` adaptado por idioma | sin target | 1.0.0 | ✅ (tests legacy) | no probado | mismo que el actual | DISABLED |
-| youtube_signal | VIDEO_SIGNAL | YouTube Data API v3 (`YOUTUBE_API_KEY`) | sin target | 1.0.0 | ✅ | no probado (sin key) | pendiente key | DISABLED (AUTH_REQUIRED) |
+**Tipo de fuente:** las marcadas **apoyo** solo refuerzan ideas (señal cruzada);
+no crean ideas por sí solas. Las **canal** son targets declarados en
+`config/canalX_config.py` (`IDEA_TARGETS`), ligados a ese canal.
+
+| Proveedor | Tipo | Acceso / doc | Targets | Offline | Live probe 28-dic | Estado |
+|---|---|---|---|---|---|---|
+| reddit | SOCIAL | Bloqueado (429/403); sin mirrors ni proxy | — | ✅ cero peticiones | no se prueba | BLOCKED |
+| stackexchange | canal | `api.stackexchange.com/2.3` | `skeptics:week` (canal2), `history:hot` (canal3+4), `outdoors:hot` (canal4), `medicalsciences:hot` y `biology:hot` (canal5) | ✅ | ✅ | ACTIVE |
+| rss_generic | canal | feeds de `RSS_FEEDS` | `ancient-origins.net` (canal3); `archaeology.org` queda UNVERIFIED (devuelve HTML) | ✅ | ✅ / ✗ | 1 activo, 1 desactivado |
+| legacy_wikipedia | canal | `scrapers.wikipedia` por idioma; categorías reales `WIKIPEDIA_CATEGORIES` | `canalX:wikipedia-en` y `:es` | ✅ | ✅ (algunas vacías por categoría inexistente) | ACTIVE |
+| bluesky | canal | `public.api.bsky.app` | 4 queries (synchronicity, archaeology, shipwreck, rare disease) | ✅ | ✗ HTTP 403 (BLOCKED) | DISABLED (BLOCKED) |
+| gdelt_doc | canal | `api.gdeltproject.org/api/v2/doc/doc` | 4 queries | ✅ | ✗ ReadTimeout persistente | DISABLED (UNVERIFIED) |
+| hackernews | apoyo | `hacker-news.firebaseio.com/v0` | top, ask | ✅ | ✅ | ACTIVE |
+| mastodon | apoyo | `mastodon.social/api/v1/trends/tags` | — | ✅ | ✅ | ACTIVE |
+| google_trends_rss | apoyo | `trends.google.com/trending/rss` | ES, MX | ✅ | ✅ | ACTIVE |
+| discourse_discover | apoyo | `discover.discourse.com/hot-topics.json` | catálogo de tags | ✅ | ✅ | ACTIVE |
+| discourse_forums | apoyo | RSS de foro | `example_meta` desactivado (meta.discourse.org = soporte del software, ruido) | ✅ | — | DISABLED |
+| lemmy | apoyo | `lemmy.world/api/v3/post/list` | lemmy.world:Hot | ✅ | ✅ | ACTIVE |
+| wikimedia_pageviews | apoyo | `wikimedia.org/api/rest_v1/metrics/pageviews/top` | es.wikipedia.org | ✅ | ✅ | ACTIVE |
+| youtube_signal | — | desactivado por decisión del operador. El YouTube viral existente (`scrapers.youtube_viral`) no se toca | — | ✅ | — | DISABLED |
 
 Notas:
-- Los feeds RSS reales de `canal3/6/7/8` se registran como targets
-  `rss_generic` desactivados (`sources catalog`); se activan uno a uno tras probe.
-- `discourse_discover` elige la etiqueta rotando el catálogo real de la API; no
-  hay modo global sin etiqueta.
-- `wikimedia_pageviews` filtra portadas/namespaces/desambiguaciones.
-- Reddit: no se recorre ningún camino de evasión; los posts históricos en
-  `raw_content` no se borran ni se reinyectan.
+- Targets de apoyo tienen `channels=[]` (globales); los de canal llevan
+  `channels=[slug]` y **solo se evalúan para ese canal**.
+- Un target de canal está "curado" por el operador: su relevancia base es 0.7 y
+  el filtro final lo hacen la evaluación con IA (`audience_fit`) y la evidencia.
+- Un ítem que viene de un target de otro canal se descarta (`SKIPPED_OTHER_CHANNEL`).
+- Los 6 RSS duplicados de canal3 que había en producción (clave `hash()`
+  inestable) se fusionaron a 2 en la migración v80; la clave ahora es `sha1`.
+- `bluesky` y `gdelt_doc` tienen conector implementado y probado offline; se
+  activarán (`sources enable`) cuando el acceso se restablezca.

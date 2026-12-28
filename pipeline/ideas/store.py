@@ -64,28 +64,78 @@ class IdeaStore:
 
     def upsert_target(self, t: dict) -> None:
         with self.connect() as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info('source_targets')")}
+            ch_json = json.dumps(t.get("channels") or [], ensure_ascii=False)
+            if "channels_json" in cols:
+                conn.execute(
+                    """INSERT INTO source_targets
+                       (source_key, target_key, label, base_url, params_json, language, country,
+                        themes_json, interval_minutes, max_pages, max_items, enabled, status,
+                        suspend_reason, terms_reviewed_at, channels_json, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                       ON CONFLICT(source_key, target_key) DO UPDATE SET
+                         label=excluded.label, base_url=excluded.base_url, params_json=excluded.params_json,
+                         language=excluded.language, country=excluded.country, themes_json=excluded.themes_json,
+                         interval_minutes=excluded.interval_minutes, max_pages=excluded.max_pages,
+                         max_items=excluded.max_items, enabled=excluded.enabled, status=excluded.status,
+                         suspend_reason=excluded.suspend_reason, terms_reviewed_at=excluded.terms_reviewed_at,
+                         channels_json=excluded.channels_json, updated_at=CURRENT_TIMESTAMP""",
+                    (t["source_key"], t["target_key"], t.get("label", t["target_key"]),
+                     t.get("base_url"), json.dumps(t.get("params") or {}, ensure_ascii=False),
+                     t.get("language"), t.get("country"),
+                     json.dumps(t.get("themes") or [], ensure_ascii=False),
+                     int(t.get("interval_minutes", 180) or 180), int(t.get("max_pages", 2) or 2),
+                     int(t.get("max_items", 30) or 30), int(bool(t.get("enabled", False))),
+                     t.get("status", "UNVERIFIED"), t.get("suspend_reason"),
+                     t.get("terms_reviewed_at"), ch_json),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO source_targets
+                       (source_key, target_key, label, base_url, params_json, language, country,
+                        themes_json, interval_minutes, max_pages, max_items, enabled, status,
+                        suspend_reason, terms_reviewed_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                       ON CONFLICT(source_key, target_key) DO UPDATE SET
+                         label=excluded.label, base_url=excluded.base_url, params_json=excluded.params_json,
+                         language=excluded.language, country=excluded.country, themes_json=excluded.themes_json,
+                         interval_minutes=excluded.interval_minutes, max_pages=excluded.max_pages,
+                         max_items=excluded.max_items, enabled=excluded.enabled, status=excluded.status,
+                         suspend_reason=excluded.suspend_reason, terms_reviewed_at=excluded.terms_reviewed_at,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (t["source_key"], t["target_key"], t.get("label", t["target_key"]),
+                     t.get("base_url"), json.dumps(t.get("params") or {}, ensure_ascii=False),
+                     t.get("language"), t.get("country"),
+                     json.dumps(t.get("themes") or [], ensure_ascii=False),
+                     int(t.get("interval_minutes", 180) or 180), int(t.get("max_pages", 2) or 2),
+                     int(t.get("max_items", 30) or 30), int(bool(t.get("enabled", False))),
+                     t.get("status", "UNVERIFIED"), t.get("suspend_reason"),
+                     t.get("terms_reviewed_at")),
+                )
+
+    def set_target_enabled(self, source_key: str, target_key: str, enabled: bool,
+                           status: Optional[str] = None, reason: Optional[str] = None) -> bool:
+        with self.connect() as conn:
+            if status is None:
+                cur = conn.execute(
+                    "UPDATE source_targets SET enabled=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE source_key=? AND target_key=?", (int(enabled), source_key, target_key))
+            else:
+                cur = conn.execute(
+                    "UPDATE source_targets SET enabled=?, status=?, suspend_reason=?, "
+                    "updated_at=CURRENT_TIMESTAMP WHERE source_key=? AND target_key=?",
+                    (int(enabled), status, reason, source_key, target_key))
+            return cur.rowcount > 0
+
+    def set_target_channels(self, source_key: str, target_key: str, channels: list[str]) -> None:
+        with self.connect() as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info('source_targets')")}
+            if "channels_json" not in cols:
+                return
             conn.execute(
-                """INSERT INTO source_targets
-                   (source_key, target_key, label, base_url, params_json, language, country,
-                    themes_json, interval_minutes, max_pages, max_items, enabled, status,
-                    suspend_reason, terms_reviewed_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
-                   ON CONFLICT(source_key, target_key) DO UPDATE SET
-                     label=excluded.label, base_url=excluded.base_url, params_json=excluded.params_json,
-                     language=excluded.language, country=excluded.country, themes_json=excluded.themes_json,
-                     interval_minutes=excluded.interval_minutes, max_pages=excluded.max_pages,
-                     max_items=excluded.max_items, enabled=excluded.enabled, status=excluded.status,
-                     suspend_reason=excluded.suspend_reason, terms_reviewed_at=excluded.terms_reviewed_at,
-                     updated_at=CURRENT_TIMESTAMP""",
-                (t["source_key"], t["target_key"], t.get("label", t["target_key"]),
-                 t.get("base_url"), json.dumps(t.get("params") or {}, ensure_ascii=False),
-                 t.get("language"), t.get("country"),
-                 json.dumps(t.get("themes") or [], ensure_ascii=False),
-                 int(t.get("interval_minutes", 180) or 180), int(t.get("max_pages", 2) or 2),
-                 int(t.get("max_items", 30) or 30), int(bool(t.get("enabled", False))),
-                 t.get("status", "UNVERIFIED"), t.get("suspend_reason"),
-                 t.get("terms_reviewed_at")),
-            )
+                "UPDATE source_targets SET channels_json=?, updated_at=CURRENT_TIMESTAMP "
+                "WHERE source_key=? AND target_key=?",
+                (json.dumps(list(channels), ensure_ascii=False), source_key, target_key))
 
     def list_targets(self, source_key: Optional[str] = None, enabled_only: bool = False) -> list[dict]:
         q = "SELECT * FROM source_targets WHERE 1=1"
@@ -103,6 +153,10 @@ class IdeaStore:
             d = dict(r)
             d["params"] = json.loads(d.pop("params_json") or "{}")
             d["themes"] = json.loads(d.pop("themes_json") or "[]")
+            try:
+                d["channels"] = json.loads(d.pop("channels_json", None) or "[]")
+            except ValueError:
+                d["channels"] = []
             out.append(d)
         return out
 
@@ -366,10 +420,34 @@ class IdeaStore:
         now = _now_iso()
         with self.connect() as conn:
             row = conn.execute(
-                """SELECT id FROM idea_candidates
+                """SELECT id, status FROM idea_candidates
                    WHERE channel_id=? AND fingerprint=? AND format=?""",
                 (idea.get("channel_id"), idea.get("fingerprint"), idea.get("format", "long"))).fetchone()
+            if row and row["status"] not in ("SCORED", "REJECTED"):
+                return row["id"]
             if row:
+                # re-puntuación de una idea no consumida (SCORED/REJECTED)
+                conn.execute(
+                    """UPDATE idea_candidates SET cluster_id=?, source_key=?, title=?, premise=?,
+                       angle=?, summary=?, theme=?, subtheme=?, language_output=?, language_source=?,
+                       kind=?, working_title=?, dossier_json=?, features_json=?, score=?,
+                       score_version=?, score_coverage=?, explanation_json=?, status=?,
+                       reject_reason=?, config_version=?, expiry_at=?,
+                       updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (idea.get("cluster_id"), idea.get("source_key"), idea.get("title"),
+                     idea.get("premise"), idea.get("angle"), idea.get("summary"), idea.get("theme"),
+                     idea.get("subtheme"), idea.get("language_output"), idea.get("language_source"),
+                     idea.get("kind", "evergreen"), idea.get("working_title"),
+                     json.dumps(idea.get("dossier") or {}, ensure_ascii=False),
+                     json.dumps(idea.get("features") or {}, ensure_ascii=False),
+                     idea.get("score"), idea.get("score_version"), idea.get("score_coverage"),
+                     json.dumps(idea.get("explanation") or {}, ensure_ascii=False),
+                     idea.get("status", "SCORED"), idea.get("reject_reason"),
+                     idea.get("config_version"), idea.get("expiry_at"), row["id"]))
+                conn.execute("DELETE FROM idea_source_links WHERE idea_id=?", (row["id"],))
+                conn.execute(
+                    "INSERT INTO idea_state_history (idea_id, from_state, to_state, reason) VALUES (?,?,?,?)",
+                    (row["id"], row["status"], idea.get("status", "SCORED"), "rescored"))
                 return row["id"]
             cur = conn.execute(
                 """INSERT INTO idea_candidates
@@ -479,6 +557,22 @@ class IdeaStore:
                    JOIN source_items i ON i.id = l.source_item_id WHERE l.idea_id=?""",
                 (idea_id,)).fetchall()
         return [dict(r) for r in rows]
+
+
+    # ── estado simple (budget LLM, contadores) ──────────────────
+    def get_state(self, key: str, default=None):
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM system_state WHERE key=?", (key,)).fetchone()
+        if not row:
+            return default
+        return row[0]
+
+    def set_state(self, key: str, value: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO system_state (key, value, updated_at) VALUES (?,?,CURRENT_TIMESTAMP) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
+                (key, str(value)))
 
 
 def migrate_v79(db_path: str | None = None) -> None:

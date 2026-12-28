@@ -1380,23 +1380,33 @@ async def _generation_hold_refresh_loop():
 async def _ideas_ingest_loop():
     """Loop supervisado del motor multifuente de ideas (captación + scoring).
 
-    Duerme IDEA_INGEST_INTERVAL_MINUTES (def. 60) y ejecuta ``run_once`` en un
-    hilo (HTTP + DB). El worker toma un flock por DB: nunca corre dos veces a
-    la vez aunque coincida con un run manual. Con IDEA_INGEST_ENABLED=false el
-    loop sale de forma intencional (no supervisado). Fail-open: un error de
-    una fuente nunca detiene el resto ni la API.
+    Al arrancar (antes de dormir) hace las tareas de puesta en marcha: sincroniza
+    el catálogo y cierra runs huérfanos en RUNNING. Después duerme
+    IDEA_INGEST_INTERVAL_MINUTES (def. 60) y ejecuta ``run_once`` en un hilo
+    (HTTP + DB). El worker toma un flock por DB: nunca corre dos veces a la vez.
+    Cada pasada deja una línea de resumen en el log (``uvicorn.error`` para que
+    llegue al journal). Fail-open: un error nunca detiene la API.
     """
     import asyncio
     import logging
     logger = logging.getLogger("autotube.ideas_ingest")
+    jlog = logging.getLogger("uvicorn.error")
     try:
         from config.defaults import IDEA_INGEST_ENABLED as _enabled, \
             IDEA_INGEST_INTERVAL_MINUTES as _interval
     except Exception:  # noqa: BLE001
         _enabled, _interval = True, 60
     if not _enabled:
-        logger.info("ideas_ingest disabled by IDEA_INGEST_ENABLED=false")
+        jlog.info("ideas_ingest: desactivado (IDEA_INGEST_ENABLED=false)")
         return
+    # tareas de puesta en marcha inmediatas (sin esperar la primera pasada)
+    try:
+        from pipeline.ideas.worker import startup_tasks
+        st = await asyncio.to_thread(startup_tasks)
+        jlog.info("ideas_ingest: arranque %s", st)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ideas_ingest startup error: %s", exc)
+        jlog.warning("ideas_ingest: arranque falló: %s", exc)
     await asyncio.sleep(120)
     while True:
         try:
@@ -1404,11 +1414,14 @@ async def _ideas_ingest_loop():
             _tth("ideas_ingest")
             from pipeline.ideas.worker import run_once, summary_line
             res = await asyncio.wait_for(asyncio.to_thread(run_once), timeout=900)
-            logger.info("ideas_ingest: %s", summary_line(res))
+            line = summary_line(res)
+            logger.info("ideas_ingest: %s", line)
+            jlog.info("ideas_ingest: %s", line)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("ideas_ingest error: %s", exc)
+            jlog.warning("ideas_ingest: error %s", exc)
         await asyncio.sleep(max(300, int(_interval) * 60))
 
 

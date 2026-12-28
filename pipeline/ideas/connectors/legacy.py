@@ -48,8 +48,10 @@ class LegacyWikipediaConnector(contract.SourceConnector):
             REST_BASE = f"https://{lang}.wikipedia.org/api/rest_v1"
             ACTION_BASE = f"https://{lang}.wikipedia.org/w/api.php"
 
-        scraper = _LangWikipedia(categories=list(categories), random_count=0,
-                                 category_limit=int(params.get("per_category", 2) or 2))
+        max_cats = int(params.get("max_categories", 6) or 6)
+        scraper = _LangWikipedia(categories=list(categories)[:max_cats], random_count=0,
+                                 category_limit=int(params.get("per_category", 2) or 2),
+                                 rate_limit=1.0)
         raw = scraper.scrape(mode="summary") or []
         items: list[dict] = []
         for rank, row in enumerate(raw[: ctx.limit], start=1):

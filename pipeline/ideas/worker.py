@@ -65,6 +65,18 @@ def _close_stale_runs(store: IdeaStore, older_than_minutes: int = 15) -> int:
         return cur.rowcount or 0
 
 
+def startup_tasks(db_path: Optional[str] = None) -> dict:
+    """Tareas de arranque del motor (idempotentes, sin red): catálogo + runs huérfanos."""
+    from config.ideas_catalog import ensure_catalog
+    store = IdeaStore(db_path)
+    catalog = ensure_catalog(store)
+    stale = _close_stale_runs(store)
+    return {"catalog_targets": catalog.get("targets_total"),
+            "catalog_added": catalog.get("targets_added"),
+            "targets_disabled": catalog.get("targets_disabled"),
+            "stale_runs_closed": stale}
+
+
 def run_once(*, force: bool = False, dry_run: bool = False,
              source_key: Optional[str] = None, target_key: Optional[str] = None,
              db_path: Optional[str] = None) -> dict:
@@ -85,12 +97,10 @@ def run_once(*, force: bool = False, dry_run: bool = False,
         result["leases_recovered"] = recovered
         result["stale_runs_closed"] = stale
         try:
-            from api.services.lifecycle_monitor import emit_alert
             ing = result.get("ingest") or {}
-            if ing.get("ran") and not ing.get("failed"):
-                pass
-            elif ing.get("failed"):
-                failed = ing["failed"]
+            failed = ing.get("failed") or []
+            if failed:
+                from api.services.lifecycle_monitor import emit_alert
                 emit_alert(
                     alert_type="ideas_sources_failing",
                     severity="warning",
@@ -101,6 +111,14 @@ def run_once(*, force: bool = False, dry_run: bool = False,
                 )
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from pipeline.ideas import alerts as _alerts
+            from pipeline.ideas.engine import channel_contexts
+            chans = channel_contexts(store)
+            result["alerts"] = _alerts.check_and_alert(store, chans)
+            _alerts.record_metrics(store)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ideas alerts/metrics fallaron: %s", exc)
         return result
 
 
@@ -108,9 +126,11 @@ def summary_line(result: dict) -> str:
     ing = result.get("ingest") or {}
     ideas = result.get("ideas") or {}
     ran = ing.get("ran") or []
+    evaluated = ideas.get("evaluated") or {}
     return (f"targets ran={len(ran)} failed={len(ing.get('failed') or [])} "
-            f"ideas_created={ideas.get('ideas_created', 0)} ready={ideas.get('ready', 0)} "
-            f"skipped={len(ing.get('skipped') or [])}")
+            f"ideas_new={ideas.get('ideas_created', 0)} needs_research={ideas.get('needs_research', 0)} "
+            f"evaluated={evaluated.get('evaluated', 0)} ready={evaluated.get('ready', 0)} "
+            f"demoted={ideas.get('demoted', 0)} skipped={len(ing.get('skipped') or [])}")
 
 
 if __name__ == "__main__":  # pragma: no cover

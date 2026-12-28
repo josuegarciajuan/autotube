@@ -647,3 +647,31 @@ EDITORIAL_TENSION_SEEDS = [
     "la ultima expedicion sin retorno",
     "atrapados sin salida en la montana",
 ]
+
+
+# ── Motor multifuente de ideas: perfil de captación (dic 2026) ────────
+IDEA_THEMES = ["expediciones", "supervivencia", "naufragios", "desapariciones"]
+IDEA_SEARCH_SEEDS = list(NICHE_KEYWORDS_ENG)
+IDEA_EXCLUDED_THEMES = ["gameplay", "gamer"]
+IDEA_RSS_VERIFIED_URLS = []
+IDEA_TARGETS = [
+    {"source_key": "stackexchange", "target_key": "history:hot",
+     "label": "Stack Exchange history (hot)",
+     "params": {"site": "history", "api_site_parameter": "history", "mode": "hot"},
+     "language": "en", "country": "US", "themes": ["history"],
+     "interval_minutes": 360, "max_items": 20},
+    {"source_key": "stackexchange", "target_key": "outdoors:hot",
+     "label": "Stack Exchange outdoors (hot)",
+     "params": {"site": "outdoors", "api_site_parameter": "outdoors", "mode": "hot"},
+     "language": "en", "country": "US", "themes": ["outdoors"],
+     "interval_minutes": 360, "max_items": 20},
+    {"source_key": "gdelt_doc", "target_key": "canal4-expeditions",
+     "label": "GDELT: expediciones",
+     "params": {"query": '"shipwreck found" OR "expedition missing" OR "lost hikers"',
+                "timespan": "72h", "maxrecords": 20, "timeout_seconds": 45},
+     "language": "en", "interval_minutes": 360, "max_items": 20},
+    {"source_key": "bluesky", "target_key": "canal4-shipwreck",
+     "label": "Bluesky: shipwreck",
+     "params": {"query": "shipwreck found", "sort": "top"},
+     "language": "en", "interval_minutes": 360, "max_items": 15},
+]

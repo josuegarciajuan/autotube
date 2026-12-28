@@ -224,7 +224,7 @@ class SafeHttp:
     def _do_request(self, url: str, headers: dict, timeout: float):
         sess = self._session()
         remaining = self.max_bytes
-        with sess.get(url, headers=headers, timeout=(min(5.0, timeout), timeout),
+        with sess.get(url, headers=headers, timeout=float(timeout),
                       stream=True, allow_redirects=False) as resp:
             chunks = []
             total = 0
@@ -285,6 +285,8 @@ class SafeHttp:
                                         bytes_read=len(body))
                 if status == 429:
                     ra = _retry_after(resp.headers)
+                    if ra is None:
+                        ra = 6.0  # p.ej. GDELT: "one request every 5 seconds" sin header
                     raise contract.SourceRateLimited("HTTP 429", retry_after=ra)
                 if status == 401:
                     raise contract.SourceAuthRequired("HTTP 401")
