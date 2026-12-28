@@ -1062,6 +1062,11 @@ IDEA_SEARCH_SEEDS = list(NICHE_KEYWORDS_ENG)
 IDEA_EXCLUDED_THEMES = ["futbol", "fútbol", "baloncesto"]
 IDEA_RSS_VERIFIED_URLS = []
 IDEA_TARGETS = [
+    {"source_key": "stackexchange", "target_key": "psychology:hot",
+     "label": "Stack Exchange psychology (hot)",
+     "params": {"site": "psychology", "api_site_parameter": "psychology", "mode": "hot"},
+     "language": "en", "country": "US", "themes": ["psychology"],
+     "interval_minutes": 360, "max_items": 20},
     {"source_key": "stackexchange", "target_key": "skeptics:week",
      "label": "Stack Exchange skeptics (week)",
      "params": {"site": "skeptics", "api_site_parameter": "skeptics", "mode": "week"},
