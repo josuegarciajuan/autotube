@@ -244,17 +244,16 @@ class SafeHttp:
         if headers:
             base_headers.update(headers)
         cache_key = url
+        # Nota: NO se envían cabeceras condicionales (If-None-Match / If-Modified-Since)
+        # porque no se guarda el cuerpo de la respuesta: un 304 dejaría el conector sin
+        # datos (incidente wikimedia 304 "sin caché de cuerpo", 2026-12-28). El cache
+        # ETag se sigue almacenando pero solo se usa como metadato informativo.
         cached_meta = None
         if cache_enabled and self.cache_get is not None:
             try:
                 cached_meta = self.cache_get(cache_key)
             except Exception:  # noqa: BLE001
                 cached_meta = None
-            if cached_meta:
-                if cached_meta.get("etag"):
-                    base_headers["If-None-Match"] = cached_meta["etag"]
-                if cached_meta.get("last_modified"):
-                    base_headers["If-Modified-Since"] = cached_meta["last_modified"]
 
         last_err: Optional[contract.SourceError] = None
         attempts = self.retries + 1

@@ -570,6 +570,17 @@ def _demote_existing_ready(store: IdeaStore, channel: dict) -> int:
     demoted = 0
     for idea in store.list_ideas(channel_id=channel["channel_id"], status="READY", limit=200):
         text = " ".join([idea.get("title") or "", idea.get("summary") or ""])
+        # READY de la versión anterior (sin evaluación IA + evidencia): no pasó el
+        # filtro estricto → se reevalúa (se rechaza si no tiene dossier evaluado).
+        try:
+            _dossier = json.loads(idea.get("dossier_json") or "{}")
+        except ValueError:
+            _dossier = {}
+        if not _dossier.get("eval"):
+            store.transition_idea(idea["id"], "READY", "REJECTED",
+                                  "LEGACY_UNVERIFIED")
+            demoted += 1
+            continue
         try:
             cl_items = store.items_for_cluster(int(idea.get("cluster_id") or 0))
         except Exception:  # noqa: BLE001
