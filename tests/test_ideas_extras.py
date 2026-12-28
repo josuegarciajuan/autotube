@@ -127,4 +127,25 @@ def test_demote_existing_offniche_ready(store):
     demoted = engine._demote_existing_ready(store, ch)
     assert demoted == 1
     assert store.get_idea(idea_id)["status"] == "REJECTED"
+    # READY sin dossier evaluado (versión anterior) → LEGACY_UNVERIFIED
+    assert store.get_idea(idea_id)["reject_reason"] == "LEGACY_UNVERIFIED"
+
+
+def test_demote_evaluated_offniche_ready(store):
+    from pipeline.ideas import engine
+    from tests.test_ideas_engine import _channel, _seed_cluster
+    cid = _seed_cluster(store, "Does the topology of configuration space imply zeros?")
+    ch = _channel(store)
+    idea_id = store.upsert_idea({
+        "channel_id": 1, "cluster_id": cid, "format": "long", "title": "Off niche title",
+        "summary": "", "status": "READY", "fingerprint": "bbbb",
+        "dossier": {"eval": {"confidence": "medium"}}})
+    from types import SimpleNamespace
+    ch["cfg"] = SimpleNamespace(NICHE_GUARD_ENABLED=True, NICHE_ANCHORS=["sincron"],
+                                NICHE_ADJACENT_TOPICS=[], NICHE_BLOCKED_TOPICS=[],
+                                CHANNEL_KEYWORDS=[], SEO_SECONDARY_KEYWORDS=[],
+                                TITLE_GOOGD_EXAMPLES=[], SEO_PRIMARY_KEYWORD="")
+    ch["_db_path"] = store.db_path
+    ch["_target_map"] = {}
+    assert engine._demote_existing_ready(store, ch) == 1
     assert store.get_idea(idea_id)["reject_reason"] == "OUT_OF_SCOPE_CHANNEL"
