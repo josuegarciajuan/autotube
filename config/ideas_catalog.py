@@ -307,6 +307,11 @@ def ensure_catalog(store, *, include_channel_targets: bool = True) -> dict:
             new_ch = [c for c in (t.get("channels") or []) if c not in cur_ch]
             if new_ch:
                 store.set_target_channels(t["source_key"], t["target_key"], cur_ch + new_ch)
+            # target de canal (p.ej. canal inactivo o feed no verificado) que ya
+            # no debe estar activo: se desactiva (no se pisa enabled si es manual)
+            if t.get("channels") and not t.get("verified") and int(cur.get("enabled") or 0) == 1:
+                store.set_target_enabled(t["source_key"], t["target_key"], False,
+                                         status="UNVERIFIED", reason="channel_inactive_or_unverified")
             continue
         verified = bool(t.get("verified"))
         inactive = INACTIVE_SOURCES.get(t["source_key"])
