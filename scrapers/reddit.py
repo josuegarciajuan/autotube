@@ -138,6 +138,23 @@ class RedditScraper(BaseScraper):
     # ── Main entry point ─────────────────────────────────────────
 
     def scrape(self) -> list[dict]:
+        """Reddit está bloqueado desde el servidor (429/403). Sin evasión.
+
+        Kill-switch: ``REDDIT_SOURCE_STATE`` (default ``blocked``). Con estado
+        bloqueado este método devuelve ``[]`` SIN realizar ninguna petición
+        (ni mirrors de terceros ni old.reddit ni proxy). Solo se activa si el
+        operador restablece un acceso legítimo y lo configura expresamente.
+        """
+        state = os.getenv("REDDIT_SOURCE_STATE", "blocked").strip().lower()
+        if state == "blocked":
+            logger.info(
+                "Reddit en estado BLOCKED — sin peticiones (cero mirrors, cero proxy). "
+                "Fuentes sociales alternativas: Discourse/Lemmy/Stack Exchange/HN."
+            )
+            return []
+        return self._scrape_enabled()
+
+    def _scrape_enabled(self) -> list[dict]:
         """Scrape posts from all configured subreddits using available sources.
 
         Returns:

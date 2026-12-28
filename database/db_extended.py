@@ -1558,6 +1558,9 @@ def migrate_v2(db_path: str = None):
     # ── v78: cluster short→largo del experimento (I-12) ──
     _migrate_v78(conn, logger)
 
+    # ── v79: motor multifuente de ideas (captación, banco de ideas, evidencia) ──
+    _migrate_v79(conn, logger)
+
     conn.commit()
     conn.close()
     
@@ -13874,6 +13877,249 @@ def _migrate_v78(conn, logger):
             logger.debug("Migration v78 %s: %s", table, exc)
     conn.commit()
     logger.info("Migration v78: experiment cluster tag ready")
+
+
+def _migrate_v79(conn, logger):
+    """Idempotent v79: motor multifuente de ideas (dic 2026).
+
+    Tablas nuevas (aditivas, ``IF NOT EXISTS``), columna ``raw_content.idea_id``
+    y estados del banco de ideas. No toca datos existentes; rollback = ignorar
+    las tablas nuevas (el puente con guiones se apaga con IDEA_ENGINE_MODE=off).
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS source_providers (
+            source_key TEXT PRIMARY KEY,
+            name TEXT,
+            source_type TEXT,
+            connector_version TEXT,
+            priority INTEGER DEFAULT 100,
+            capabilities_json TEXT DEFAULT '{}',
+            access_policy TEXT DEFAULT '',
+            requires_credentials INTEGER DEFAULT 0,
+            enabled INTEGER DEFAULT 1,
+            config_json TEXT DEFAULT '{}',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS source_targets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_key TEXT NOT NULL,
+            target_key TEXT NOT NULL,
+            label TEXT,
+            base_url TEXT,
+            params_json TEXT DEFAULT '{}',
+            language TEXT,
+            country TEXT,
+            themes_json TEXT DEFAULT '[]',
+            interval_minutes INTEGER DEFAULT 180,
+            max_pages INTEGER DEFAULT 2,
+            max_items INTEGER DEFAULT 30,
+            enabled INTEGER DEFAULT 1,
+            status TEXT DEFAULT 'UNVERIFIED',
+            suspend_reason TEXT,
+            terms_reviewed_at TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(source_key, target_key)
+        );
+        CREATE TABLE IF NOT EXISTS source_runs (
+            run_id TEXT PRIMARY KEY,
+            source_key TEXT NOT NULL,
+            target_key TEXT,
+            schedule_key TEXT,
+            connector_version TEXT,
+            mode TEXT,
+            started_at TEXT,
+            finished_at TEXT,
+            deadline_at TEXT,
+            status TEXT,
+            cursor_in TEXT,
+            cursor_out TEXT,
+            requests INTEGER DEFAULT 0,
+            bytes INTEGER DEFAULT 0,
+            elapsed_ms INTEGER DEFAULT 0,
+            http_codes_json TEXT DEFAULT '[]',
+            raw_count INTEGER DEFAULT 0,
+            valid_count INTEGER DEFAULT 0,
+            rejected_count INTEGER DEFAULT 0,
+            new_count INTEGER DEFAULT 0,
+            updated_count INTEGER DEFAULT 0,
+            duplicates_count INTEGER DEFAULT 0,
+            quota_remaining INTEGER,
+            retry_after_sec REAL,
+            error_code TEXT,
+            error_message TEXT,
+            config_version TEXT,
+            correlation_id TEXT,
+            meta_json TEXT DEFAULT '{}',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_source_runs_source_started
+            ON source_runs(source_key, started_at DESC);
+        CREATE TABLE IF NOT EXISTS source_health (
+            source_key TEXT NOT NULL,
+            target_key TEXT NOT NULL DEFAULT '',
+            status TEXT DEFAULT 'UNVERIFIED',
+            last_success_at TEXT,
+            last_failure_at TEXT,
+            last_useful_at TEXT,
+            consecutive_failures INTEGER DEFAULT 0,
+            cooldown_until TEXT,
+            breaker_state TEXT DEFAULT 'CLOSED',
+            last_error_code TEXT,
+            last_error_message TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (source_key, target_key)
+        );
+        CREATE TABLE IF NOT EXISTS source_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_key TEXT NOT NULL,
+            source_instance TEXT NOT NULL DEFAULT '',
+            external_id TEXT NOT NULL,
+            canonical_url TEXT,
+            external_url TEXT,
+            content_type TEXT,
+            title TEXT,
+            description TEXT,
+            language TEXT,
+            published_at TEXT,
+            updated_at TEXT,
+            first_seen_at TEXT,
+            last_seen_at TEXT,
+            observed_at TEXT,
+            community_key TEXT,
+            source_category TEXT,
+            source_tags_json TEXT DEFAULT '[]',
+            metrics_json TEXT DEFAULT '{}',
+            raw_metrics_json TEXT DEFAULT '{}',
+            metrics_available_json TEXT DEFAULT '[]',
+            rights_policy TEXT,
+            access_method TEXT,
+            flags_json TEXT DEFAULT '[]',
+            source_run_id TEXT,
+            content_fingerprint TEXT,
+            provider_metadata_json TEXT DEFAULT '{}',
+            cluster_id INTEGER,
+            first_run_id TEXT,
+            schema_version INTEGER DEFAULT 1,
+            UNIQUE(source_key, source_instance, external_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_source_items_canonical_url ON source_items(canonical_url);
+        CREATE INDEX IF NOT EXISTS idx_source_items_fingerprint ON source_items(content_fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_source_items_observed ON source_items(observed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_source_items_cluster ON source_items(cluster_id);
+        CREATE TABLE IF NOT EXISTS source_item_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id INTEGER NOT NULL,
+            observed_at TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            metrics_json TEXT DEFAULT '{}',
+            provider_rank INTEGER,
+            status TEXT,
+            UNIQUE(item_id, run_id)
+        );
+        CREATE TABLE IF NOT EXISTS source_http_cache (
+            cache_key TEXT PRIMARY KEY,
+            etag TEXT,
+            last_modified TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS topic_clusters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cluster_key TEXT UNIQUE,
+            label TEXT,
+            keywords_json TEXT DEFAULT '[]',
+            source_families_json TEXT DEFAULT '[]',
+            first_seen_at TEXT,
+            last_seen_at TEXT,
+            item_count INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS idea_candidates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id INTEGER,
+            cluster_id INTEGER,
+            format TEXT DEFAULT 'long',
+            source_key TEXT,
+            title TEXT,
+            premise TEXT,
+            angle TEXT,
+            summary TEXT,
+            theme TEXT,
+            subtheme TEXT,
+            language_output TEXT,
+            language_source TEXT,
+            kind TEXT DEFAULT 'evergreen',
+            working_title TEXT,
+            dossier_json TEXT DEFAULT '{}',
+            features_json TEXT DEFAULT '{}',
+            score REAL,
+            score_version TEXT,
+            score_coverage REAL,
+            explanation_json TEXT DEFAULT '{}',
+            status TEXT DEFAULT 'SCORED',
+            reject_reason TEXT,
+            fingerprint TEXT,
+            reserved_job_id TEXT,
+            lease_until TEXT,
+            reserved_at TEXT,
+            raw_content_id INTEGER,
+            script_id INTEGER,
+            video_id INTEGER,
+            config_version TEXT,
+            first_seen_at TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expiry_at TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(channel_id, fingerprint, format)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ideas_channel_status
+            ON idea_candidates(channel_id, status, score DESC);
+        CREATE INDEX IF NOT EXISTS idx_ideas_expiry ON idea_candidates(expiry_at);
+        CREATE TABLE IF NOT EXISTS idea_source_links (
+            idea_id INTEGER NOT NULL,
+            source_item_id INTEGER NOT NULL,
+            contribution TEXT DEFAULT 'DISCOVERY',
+            source_key TEXT,
+            PRIMARY KEY (idea_id, source_item_id)
+        );
+        CREATE TABLE IF NOT EXISTS idea_evidence (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            idea_id INTEGER NOT NULL,
+            reference_id TEXT,
+            url TEXT,
+            publisher TEXT,
+            accessed_at TEXT,
+            reference_type TEXT DEFAULT 'secondary',
+            supports_claim_ids_json TEXT DEFAULT '[]',
+            limitations_json TEXT DEFAULT '[]'
+        );
+        CREATE TABLE IF NOT EXISTS idea_claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            idea_id INTEGER NOT NULL,
+            claim_id TEXT,
+            status TEXT DEFAULT 'needs_evidence',
+            summary TEXT
+        );
+        CREATE TABLE IF NOT EXISTS idea_state_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            idea_id INTEGER NOT NULL,
+            from_state TEXT,
+            to_state TEXT,
+            reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info('raw_content')")}
+        if cols and "idea_id" not in cols:
+            conn.execute("ALTER TABLE raw_content ADD COLUMN idea_id INTEGER DEFAULT NULL")
+            logger.info("Migration v79: raw_content.idea_id added")
+    except sqlite3.OperationalError as exc:
+        logger.debug("Migration v79 raw_content.idea_id: %s", exc)
+    conn.commit()
+    logger.info("Migration v79: motor de ideas tables ready")
 
 
 def _migrate_v72(conn, logger):

@@ -1209,3 +1209,23 @@ Spec: `specs/calidad-narracion-escenas-packaging.md` · changelog 2026-12-02.
 - **Maratones**: el scrape profundo de Wikipedia tiene presupuesto de reloj
   (`MARATHON_DEEP_SCRAPE_MAX_SEC`, def. 600 s) y límites (6 categorías × 8
   artículos, rate limit ≤2 s). Sin esto se quedaba horas al 14%.
+
+
+## 🧠 Motor multifuente de ideas (dic 2026)
+
+Spec `specs/motor-ideas-multifuente.md` · operación `docs/motor-ideas-operacion.md`.
+- **Reddit está BLOCKED y no se evade**: `REDDIT_SOURCE_STATE=blocked` → cero
+  peticiones (nada de mirrors Arctic Shift/PullPush, ni old.reddit, ni proxy).
+  Solo se reactiva con acceso legítimo restablecido y configuración expresa.
+- **Motor** (`pipeline/ideas/`): captación global idempotente por proveedor/target
+  y ventana (loop `ideas_ingest`, `flock` por DB), saneada por `SafeHttp`
+  (SSRF/XML seguro/límite de bytes/secretos). No inventa popularidad: ausencia de
+  métrica = `None`. Un fallo de fuente no detiene las demás (breaker + cooldown).
+- **Banco**: ideas READY por canal con score explicable v1 y lineage a
+  `source_items`/`source_runs`. `IDEA_ENGINE_MODE=on` añade ideas READY al pool
+  de `phase_generate_script` (`source='idea:<prov>'`, `raw_content.idea_id`) sin
+  sustituir ranking/niche-guard/dedup/content_safety existentes. `off`/`shadow`
+  lo desconectan sin borrar datos.
+- **Proveedor/feed nuevo** → conector en `pipeline/ideas/connectors/`, entrada en
+  `config/ideas_catalog.py` con `verified: False`, fixture + test, y
+  `scripts/ideas_cli.py sources probe` antes de `sources enable`.

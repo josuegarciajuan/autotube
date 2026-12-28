@@ -53,6 +53,7 @@ TASK_TIMEOUTS = {
     # Debe ir AL FINAL de las tareas "históricas" para no desplazar los entity_id
     # existentes. Las nuevas van DESPUÉS, sin alterar los índices previos.
     "ia_mark_reconcile": 3600,
+    "ideas_ingest": 5400,             # captación de ideas: loop 3600s + to_thread ≤900s
     # ── Loops supervisados que sí laten heartbeat (antes sin registrar, eran
     #    matados por `never_heartbeat` a los 600s). ──
     "retention_feedback": 90000,      # loop duerme 86400s (24h) + trabajo

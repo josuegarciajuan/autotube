@@ -1,0 +1,4 @@
+{"articles": [
+  {"url": "https://news.example.org/article-1", "title": "Scientists map a lost city in the Amazon", "seendate": "20261228T091500Z", "domain": "news.example.org", "language": "English", "sourcecountry": "UnitedStates"},
+  {"url": "https://other.example.org/article-1", "title": "Ancient city discovered in the Amazon rainforest", "seendate": "20261228T083000Z", "domain": "other.example.org", "language": "Spanish", "sourcecountry": "Spain"}
+]}

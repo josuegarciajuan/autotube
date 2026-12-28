@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Space</title>
+<entry><title>ESA detects a new comet</title><id>urn:esa:comet-1</id><link href="https://space.example.org/comet"/><updated>2026-12-27T09:00:00Z</updated><summary>A faint comet was found</summary></entry>
+</feed>
