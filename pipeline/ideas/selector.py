@@ -62,20 +62,39 @@ def ready_ideas(store: IdeaStore, channel_id: int, limit: int = 5) -> list[dict]
 
 
 def _dossier_text(idea: dict) -> str:
+    """Dossier editorial en español que recibe el generador de guion.
+
+    Es material PROPIO del motor (resumen + evidencia + afirmaciones a no
+    afirmar), no el texto de la fuente. El generador nunca debe narrar como
+    hechos las afirmaciones de ``claims_not_verified``.
+    """
     try:
         dossier = json.loads(idea.get("dossier_json") or "{}")
     except ValueError:
         dossier = {}
     title = idea.get("title") or ""
     summary = idea.get("summary") or dossier.get("summary") or ""
-    angle = idea.get("angle") or ""
-    return (
-        f"{title}\n\n"
-        f"Enfoque editorial: {angle}\n"
-        f"{summary}\n\n"
-        "Notas: idea original propia generada por el motor de fuentes; "
-        "las afirmaciones concretas deben contrastarse con fuentes primarias antes de narrarlas."
-    ).strip()
+    angle = dossier.get("editorial_angle") or idea.get("angle") or ""
+    question = dossier.get("central_question") or idea.get("premise") or ""
+    lines = [title, "", f"Pregunta central: {question}", f"Enfoque editorial: {angle}",
+             f"Resumen: {summary}"]
+    evidence = dossier.get("evidence") or []
+    extract = dossier.get("evidence_extract")
+    if extract:
+        lines += ["", "Evidencia (resumen de referencia):", str(extract)[:900]]
+    for ev in evidence[:3]:
+        lines.append(f"Fuente: {ev.get('publisher')} — {ev.get('url')}")
+    claims = dossier.get("claims_not_verified") or []
+    if claims:
+        lines += ["", "Afirmaciones SIN verificar (no afirmar como hechas):"]
+        lines += [f"- {c}" for c in claims[:8]]
+    lines += [
+        "",
+        "Notas: idea propia del motor de fuentes. Escribe el guion en español y en "
+        "estilo original; apóyate en la evidencia y no presentes como ciertas las "
+        "afirmaciones no verificadas.",
+    ]
+    return "\n".join(lines).strip()
 
 
 def materialize_idea(store: IdeaStore, idea: dict, canal: str) -> Optional[int]:

@@ -1,3 +1,22 @@
+## 2026-12-28 (2ª pasada) — Motor de ideas: nicho estricto, IA + evidencia, fuentes por canal
+
+- **Migración v80**: `source_targets.channels_json`; fusiona RSS duplicados
+  (clave `sha1` estable); desactiva `youtube_signal` y `example_meta`.
+- **Filtro de nicho estricto**: el 0.5 neutro no pasa; ancla ≥0.6 o clasificador
+  semántico. Fuentes de apoyo (HN/Mastodon/Trends/Discourse/Lemmy/Wikimedia) no
+  crean ideas. Se reevalúan las READY existentes (fuera de nicho → REJECTED).
+- **NEEDS_RESEARCH → READY** con evaluación IA en español (ángulo, pregunta,
+  claims, audiencia) + evidencia Wikipedia, presupuesto 0.50 USD/día; dossier
+  en español para el generador con evidencia y «no afirmar».
+- **Targets por canal** en `config/canalX_config.py` (`IDEA_TARGETS`,
+  `IDEA_THEMES`, `IDEA_SEARCH_SEEDS`): Stack Exchange temático, Wikipedia,
+  RSS (ancient-origins canal3) y feeds de canal; Bluesky y GDELT quedan
+  desactivados (403 / timeout en probe).
+- Loop con tareas de arranque + línea de log en journal; alertas
+  (`ideas_ready_unconsumed`, `ideas_reserve_low`, `ideas_source_empty`) y
+  métricas diarias; `ideas trace`, `ideas recheck`, `scripts/ideas_e2e_check.py`.
+- Tests: 65 offline del motor (11 nuevos) + regresión en verde.
+
 ## 2026-12-28 — Motor multifuente de ideas (sin Reddit)
 
 Nuevo motor de captación, normalización, agrupación, scoring y banco de ideas

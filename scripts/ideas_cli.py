@@ -203,6 +203,29 @@ def cmd_ideas_status(args) -> None:
     _print(out)
 
 
+def cmd_ideas_trace(args) -> None:
+    from pipeline.ideas import trace as _trace
+    store = _store()
+    if args.video:
+        out = _trace.trace_video(store.db_path, int(args.video))
+    elif args.script:
+        out = _trace.trace_script(store.db_path, int(args.script))
+    else:
+        _print({"error": "indica --video o --script"})
+        sys.exit(2)
+    _print(out)
+
+
+def cmd_ideas_recheck(args) -> None:
+    """Reevalúa el banco (filtro de nicho estricto + IA/evidencia) sin captar."""
+    from pipeline.ideas.engine import generate_ideas
+    from pipeline.ideas import evaluate as _eval
+    store = _store()
+    slugs = [args.channel] if args.channel else None
+    stats = generate_ideas(store, channel_slugs=slugs, evaluate=not args.no_llm)
+    _print(stats)
+
+
 def _channel_id(slug: str | None):
     if not slug:
         return None
@@ -245,6 +268,10 @@ def main() -> None:
     ip = ii.add_parser("reserve"); ip.add_argument("--channel", required=True); ip.add_argument("--dry-run", action="store_true")
     ip.set_defaults(func=cmd_ideas_reserve)
     ip = ii.add_parser("status"); ip.set_defaults(func=cmd_ideas_status)
+    ip = ii.add_parser("trace"); ip.add_argument("--video", type=int); ip.add_argument("--script", type=int)
+    ip.set_defaults(func=cmd_ideas_trace)
+    ip = ii.add_parser("recheck"); ip.add_argument("--channel"); ip.add_argument("--no-llm", action="store_true")
+    ip.set_defaults(func=cmd_ideas_recheck)
 
     args = p.parse_args()
     args.func(args)

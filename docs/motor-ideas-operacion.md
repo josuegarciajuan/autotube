@@ -79,3 +79,61 @@ no reserva.
 almacenan cuerpos completos ni PII (autores/perfiles) por defecto.
 `source_runs` y `source_item_observations` crecen por ejecución; purgar si hace
 falta por antigüedad con SQL sobre `started_at`/`observed_at` (no automatizado).
+
+## Actualización 2026-12-28 (2ª pasada): nicho estricto, IA + evidencia, fuentes por canal
+
+### Flujo de una idea
+```
+cluster → filtros deterministas → scoring → NEEDS_RESEARCH
+        → evaluación IA (español) + evidencia Wikipedia → READY
+        → READY → (reserva) RESERVED → SCRIPT_CREATED
+```
+- **Filtros deterministas**:
+  - `SKIPPED_OTHER_CHANNEL`: el ítem pertenece a un target de otro canal.
+  - `SIGNAL_ONLY_SOURCE`: el cluster solo viene de fuentes de apoyo (HN, Mastodon,
+    Trends, Discourse, Lemmy, Wikimedia). Estas fuentes no crean ideas.
+  - `OUT_OF_SCOPE_CHANNEL`: fuente global sin ancla de nicho y el clasificador
+    semántico no la admite. **El 0.5 neutro ya no basta.**
+  - Un target configurado PARA el canal (`IDEA_TARGETS` del canal) no pasa por
+    el filtro de anclas: lo filtra la evaluación con IA (`audience_fit`).
+- **NEEDS_RESEARCH → READY** (`pipeline/ideas/evaluate.py`):
+  1. El LLM (`ModelPool`) devuelve en JSON: título de trabajo y ángulo en
+     español, pregunta central, resumen propio, afirmaciones a verificar,
+     `audience_fit`, `narrative_potential`, `risk_flags`. El texto de las
+     fuentes va delimitado como DATO (anti prompt-injection).
+  2. Se busca evidencia en Wikipedia (es/en, solo `*.wikipedia.org`).
+  3. Solo pasa a READY con salida válida + evidencia + sin `risk_flags`.
+     Si no: `SCORED` con motivo (`PENDING_EVALUATION`, `LLM_INVALID_JSON`,
+     `NO_EVIDENCE`, `LOW_AUDIENCE_FIT`) o `REJECTED/RISK_FLAG`.
+  4. Presupuesto diario: `IDEA_LLM_DAILY_BUDGET_USD` (0.50), gasto real en
+     `system_state["ideas_llm_spend_<YYYY-MM-DD>"]`. Sin presupuesto → la idea
+     queda en SCORED (`PENDING_EVALUATION_BUDGET`).
+- **Dossier que recibe el generador de guiones**: título y ángulo en español,
+  pregunta central, resumen, extracto de evidencia con URL y la lista
+  «Afirmaciones SIN verificar (no afirmar como hechas)».
+
+### Comandos nuevos
+```bash
+python3 scripts/ideas_cli.py ideas recheck [--channel canal3] [--no-llm]  # re-puntúa y evalúa el banco sin captar
+python3 scripts/ideas_cli.py ideas trace --video <id> | --script <id>     # linaje completo
+GET /api/ideas/trace?video=<id> | ?script=<id>
+GET /api/ideas/metrics?days=7     # snapshots diarios + gasto LLM de hoy
+python3 scripts/ideas_e2e_check.py --canal canal3 [--idea-id N]  # selección→guion REAL (sin render/subida)
+```
+- `recheck` re-puntúa ideas `SCORED`/`REJECTED` no consumidas con el scoring y el
+  filtro actuales (importante tras cambiar umbrales o perfiles).
+- Al arrancar, el loop cierra runs huérfanos en RUNNING y sincroniza el catálogo,
+  y deja una línea `ideas_ingest: ...` en el journal (`uvicorn.error`).
+
+### Alertas (dedupe diario, `pipeline/ideas/alerts.py`)
+`ideas_ready_unconsumed` (hay READY y ninguna consumida en 24 h),
+`ideas_reserve_low` (<3 READY por canal), `ideas_source_empty` (fuente con 3
+pasadas seguidas vacías/fallo), `ideas_sources_failing` (fallos en la pasada).
+Snapshot diario en `system_state["ideas_metrics_<day>"]`: ideas por estado,
+guiones del día y cuántos salen de ideas y por fuente.
+
+### Perfil de captación por canal (en `config/canalX_config.py`)
+`IDEA_THEMES`, `IDEA_SEARCH_SEEDS` (por defecto `NICHE_KEYWORDS_ENG`),
+`IDEA_EXCLUDED_THEMES`, `IDEA_TARGETS` (targets propios del canal),
+`IDEA_RSS_VERIFIED_URLS` (feeds probados y activables), `IDEA_MIN_SCORE`.
+Los targets `legacy_wikipedia` se generan solos desde `WIKIPEDIA_CATEGORIES`.

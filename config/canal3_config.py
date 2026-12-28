@@ -738,3 +738,26 @@ EDITORIAL_TENSION_SEEDS = [
     "sacrificios documentados arqueologia",
     "colapso de civilizaciones antiguas",
 ]
+
+
+# ── Motor multifuente de ideas: perfil de captación (dic 2026) ────────
+IDEA_THEMES = ["arqueologia", "civilizaciones antiguas", "ruinas", "descubrimientos"]
+IDEA_SEARCH_SEEDS = list(NICHE_KEYWORDS_ENG)
+IDEA_EXCLUDED_THEMES = ["inteligencia artificial", "criptomoneda"]
+IDEA_RSS_VERIFIED_URLS = ["https://www.ancient-origins.net/rss.xml"]
+IDEA_TARGETS = [
+    {"source_key": "stackexchange", "target_key": "history:hot",
+     "label": "Stack Exchange history (hot)",
+     "params": {"site": "history", "api_site_parameter": "history", "mode": "hot"},
+     "language": "en", "country": "US", "themes": ["history"],
+     "interval_minutes": 360, "max_items": 20},
+    {"source_key": "gdelt_doc", "target_key": "canal3-archaeology",
+     "label": "GDELT: arqueologia",
+     "params": {"query": "archaeologists discovered OR ancient civilization found",
+                "timespan": "72h", "maxrecords": 20, "timeout_seconds": 45},
+     "language": "en", "interval_minutes": 360, "max_items": 20},
+    {"source_key": "bluesky", "target_key": "canal3-archaeology",
+     "label": "Bluesky: archaeology",
+     "params": {"query": "archaeology discovery", "sort": "top"},
+     "language": "en", "interval_minutes": 360, "max_items": 15},
+]

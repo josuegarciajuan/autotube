@@ -11,6 +11,7 @@ El motor no publica, no genera guiones y no reserva: eso lo hace ``selector``.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
@@ -248,7 +249,7 @@ def execute_target(store: IdeaStore, target: dict, ctx_global: dict, *,
     # o una escritura, el run se cierra igualmente con el error saneado).
     try:
         _persist_batch(store, items, sk, run_id, observed_at, counts, batch_seen,
-                       new_cluster_ids)
+                       new_cluster_ids, target.get("target_key") or "")
     except Exception as exc:  # noqa: BLE001
         err_code = err_code or "PERSIST_ERROR"
         err_msg = err_msg or str(exc)[:200]
@@ -277,15 +278,18 @@ def execute_target(store: IdeaStore, target: dict, ctx_global: dict, *,
 
 
 def _persist_batch(store, items, sk, run_id, observed_at, counts, batch_seen,
-                   new_cluster_ids) -> None:
+                   new_cluster_ids, target_key: str = "") -> None:
     """Upsert de ítems + observación + cluster (idempotente)."""
-    import json  # noqa: F401
     seen_external = store.existing_external_ids(sk)
     recent_clusters = clustering._recent_clusters(store) if items else []
     for item in items:
         if not isinstance(item, dict):
             counts["rejected"] += 1
             continue
+        if target_key:
+            meta = dict(item.get("provider_metadata") or {})
+            meta["_target_key"] = target_key
+            item["provider_metadata"] = meta
         ident = (item.get("source_key"), item.get("source_instance") or "", item.get("external_id"))
         if ident in batch_seen:
             counts["duplicates"] += 1
@@ -330,9 +334,13 @@ def _make_http(store: IdeaStore, target: dict) -> "transport.SafeHttp":
     if "//" in base:
         base_host = base.split("/")[2].lower()
     if base_host:
-        allowed = {base_host}
+        # permite el mismo host con y sin www (una redirección www→apice no es SSRF)
+        bare = base_host[4:] if base_host.startswith("www.") else base_host
+        allowed = {base_host, bare, f"www.{bare}"}
+    timeout = float((target.get("params") or {}).get("timeout_seconds")
+                    or os.getenv("IDEAS_HTTP_TIMEOUT_SEC", "20"))
     return SafeHttp(
-        timeout=float(os.getenv("IDEAS_HTTP_TIMEOUT_SEC", "20")),
+        timeout=timeout,
         max_bytes=int(os.getenv("IDEAS_HTTP_MAX_BYTES", "3000000")),
         allowed_hosts=allowed,
         cache_get=store.cache_get,
@@ -416,14 +424,28 @@ def generate_ideas(
     dry_run: bool = False,
     limit_clusters: int = 200,
     limit_per_channel: int = 25,
+    evaluate: bool = True,
+    llm=None,
+    http=None,
 ) -> dict:
     """Evalúa clusters recientes y alimenta el banco de ideas por canal."""
-    from pipeline.ideas import selector  # noqa: F401  (evita import circular en tests)
     contexts = channel_contexts(store, channel_slugs)
     stats = {"channels": len(contexts), "clusters": 0, "ideas_created": 0, "ready": 0,
-             "rejected": {}, "scored": 0, "duplicates": 0}
+             "needs_research": 0, "rejected": {}, "scored": 0, "duplicates": 0,
+             "demoted": 0, "evaluated": {}}
     if not contexts:
         return stats
+    # mapa target → canales (para restringir ideas de fuentes de canal)
+    target_map: dict[tuple, list[str]] = {}
+    for t in store.list_targets():
+        target_map[(t["source_key"], t["target_key"])] = list(t.get("channels") or [])
+    for c in contexts:
+        c["_target_map"] = target_map
+        c["_db_path"] = store.db_path
+        try:
+            stats["demoted"] += _demote_existing_ready(store, c)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ideas: demote falló: %s", exc)
     if cluster_ids is None:
         with store.connect() as conn:
             rows = conn.execute(
@@ -441,7 +463,9 @@ def generate_ideas(
                 created_here += 1
                 stats["ideas_created"] += 1
             st = res.get("status")
-            if st == "READY":
+            if st == "NEEDS_RESEARCH":
+                stats["needs_research"] += 1
+            elif st == "READY":
                 stats["ready"] += 1
             elif st == "SCORED":
                 stats["scored"] += 1
@@ -450,7 +474,119 @@ def generate_ideas(
                 stats["rejected"][r] = stats["rejected"].get(r, 0) + 1
                 if st == "DUPLICATE":
                     stats["duplicates"] += 1
+    if evaluate and not dry_run:
+        from pipeline.ideas import evaluate as _eval
+        stats["evaluated"] = _eval.evaluate_pending(store, contexts, llm=llm, http=http)
     return stats
+
+
+def _niche_gate(text: str, cfg, slug: str, db_path: str) -> tuple[bool, float, str]:
+    """Filtro estricto: el 0.5 neutro NO basta.
+
+    Pasa si el canal tiene un ancla en el texto (fit >= 0.6) o si el clasificador
+    semántico de nicho (fail-closed, ya existente) lo admite. Canales sin
+    niche-guard configurado (sin anclas) no se filtran.
+    """
+    from pipeline.niche_guard import is_guard_enabled, niche_fit_score
+    if not is_guard_enabled(cfg):
+        return True, 0.5, "no_guard"
+    fit = niche_fit_score(text, cfg)
+    if fit >= 0.6:
+        return True, fit, "anchor"
+    try:
+        from database.db_extended import ExtendedDatabase
+        from pipeline import niche_semantic
+        ev = niche_semantic.evaluate_topic(ExtendedDatabase(db_path), slug, text)
+        if ev.get("applied") and ev.get("allowed"):
+            sem_fit = float(ev.get("fit") or 0.5)
+            if sem_fit >= 0.5:
+                return True, max(fit, sem_fit), f"semantic:{ev.get('decision')}"
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ideas: niche_semantic falló (fail-closed): %s", exc)
+    return False, fit, "off_niche"
+
+
+def _idea_allowed_for_channel(items: list[dict], channel: dict) -> bool:
+    """¿Algún item del cluster está destinado a este canal (target con canales)?"""
+    slug = (channel.get("profile") or {}).get("slug") or channel.get("slug") or ""
+    tmap = channel.get("_target_map") or {}
+    if not tmap:
+        return True
+    applied = False
+    allowed: set[str] = set()
+    for it in items:
+        try:
+            meta = json.loads(it.get("provider_metadata_json") or "{}")
+        except ValueError:
+            meta = {}
+        tk = meta.get("_target_key")
+        if not tk:
+            continue
+        chans = tmap.get((it.get("source_key"), tk))
+        if chans is None:
+            continue
+        if chans:
+            applied = True
+            allowed.update(chans)
+    if not applied:
+        return True
+    return slug in allowed
+
+
+def _cluster_is_scoped(items: list[dict], channel: dict) -> bool:
+    """¿Todos los items con target de canal pertenecen a targets de ESTE canal?"""
+    slug = (channel.get("profile") or {}).get("slug") or channel.get("slug") or ""
+    tmap = channel.get("_target_map") or {}
+    tks = []
+    for it in items:
+        try:
+            tk = json.loads(it.get("provider_metadata_json") or "{}").get("_target_key")
+        except ValueError:
+            tk = None
+        if tk:
+            tks.append((it.get("source_key"), tk))
+    if not tks:
+        return False
+    any_scoped = False
+    for key in tks:
+        chans = tmap.get(key)
+        if chans is None:
+            continue
+        if not chans:
+            return False  # target global
+        any_scoped = True
+        if slug not in chans:
+            return False
+    return any_scoped
+
+
+def _demote_existing_ready(store: IdeaStore, channel: dict) -> int:
+    """Reevalúa ideas READY con el filtro estricto (las fuera de nicho/solo señal se rechazan)."""
+    from config.ideas_catalog import is_signal_only
+    cfg = channel["cfg"]
+    prof = channel["profile"]
+    slug = prof.get("slug") or channel.get("slug") or ""
+    db_path = channel.get("_db_path") or store.db_path
+    demoted = 0
+    for idea in store.list_ideas(channel_id=channel["channel_id"], status="READY", limit=200):
+        text = " ".join([idea.get("title") or "", idea.get("summary") or ""])
+        try:
+            cl_items = store.items_for_cluster(int(idea.get("cluster_id") or 0))
+        except Exception:  # noqa: BLE001
+            cl_items = []
+        if cl_items and _cluster_is_scoped(cl_items, channel) and \
+                not is_signal_only(idea.get("source_key") or ""):
+            continue
+        ok, fit, why = _niche_gate(text, cfg, slug, db_path)
+        if ok and is_signal_only(idea.get("source_key") or ""):
+            # READY creada por una fuente de apoyo (versión anterior) → reevaluar
+            ok = False
+            why = "SIGNAL_ONLY_SOURCE"
+        if not ok:
+            store.transition_idea(idea["id"], "READY", "REJECTED",
+                                  "SIGNAL_ONLY_SOURCE" if why == "SIGNAL_ONLY_SOURCE" else "OUT_OF_SCOPE_CHANNEL")
+            demoted += 1
+    return demoted
 
 
 def evaluate_cluster_for_channel(store: IdeaStore, cluster_id: int, channel: dict,
@@ -473,16 +609,39 @@ def evaluate_cluster_for_channel(store: IdeaStore, cluster_id: int, channel: dic
     label = cluster.get("label") or items[0].get("title") or ""
     if not label:
         return {"created": False}
+    items = store.items_for_cluster(cluster_id)
+    if not items:
+        return {"created": False}
     families = clustering.cluster_families(store, cluster_id) or sorted(
         {clustering.source_family(i["source_key"]) for i in items})
 
     # ── filtros deterministas ──
+    # 1) target destinado a otros canales
+    if not _idea_allowed_for_channel(items, channel):
+        return {"created": False, "status": "SKIPPED_OTHER_CHANNEL"}
+    # 2) fuentes de apoyo (HN, Mastodon, Trends, Discourse, Lemmy, Wikimedia):
+    #    refuerzan ideas existentes pero NO crean ideas por sí solas
+    from config.ideas_catalog import is_signal_only
+    if all(is_signal_only(i.get("source_key") or "") for i in items):
+        return _record_reject(store, channel, cluster_id, label, "SIGNAL_ONLY_SOURCE", 0.0, dry_run)
+    # 3) nicho estricto para fuentes globales; un target configurado PARA este
+    #    canal ya está curado por el operador → se evalúa y lo filtra la IA.
+    from pipeline.niche_guard import is_guard_enabled, niche_fit_score
     text_for_fit = " ".join([label] + [i.get("title") or "" for i in items[:3]])
-    relevance = niche_fit_score(text_for_fit, cfg) if is_guard_enabled(cfg) else 0.5
-    if is_guard_enabled(cfg) and relevance < 0.35:
-        return _record_reject(store, channel, cluster_id, label, "OUT_OF_SCOPE_CHANNEL", relevance, dry_run)
+    slug = (prof.get("slug") or channel.get("slug") or "")
+    scoped = _cluster_is_scoped(items, channel)
+    if scoped:
+        # target curado para este canal: relevancia base alta (el filtro final lo
+        # hace la evaluación con IA: audience_fit y ángulo).
+        raw_fit = niche_fit_score(text_for_fit, cfg) if is_guard_enabled(cfg) else 0.5
+        relevance = max(raw_fit, 0.7)
+    else:
+        ok_niche, relevance, niche_why = _niche_gate(
+            text_for_fit, cfg, slug, channel.get("_db_path") or store.db_path)
+        if not ok_niche:
+            return _record_reject(store, channel, cluster_id, label, "OUT_OF_SCOPE_CHANNEL", relevance, dry_run)
     excluded = [t.lower() for t in (prof.get("excluded_themes") or []) if t]
-    low = label.lower()
+    low = (label + " " + " ".join(i.get("title") or "" for i in items[:3])).lower()
     if any(t in low for t in excluded):
         return _record_reject(store, channel, cluster_id, label, "EXCLUDED_THEME", relevance, dry_run)
 
@@ -496,7 +655,7 @@ def evaluate_cluster_for_channel(store: IdeaStore, cluster_id: int, channel: dic
         row = conn.execute(
             "SELECT id, status FROM idea_candidates WHERE channel_id=? AND fingerprint=? AND format='long'",
             (channel_id, fingerprint)).fetchone()
-    if row:
+    if row and row["status"] not in ("SCORED", "REJECTED"):
         return {"created": False, "status": row["status"], "idea_id": row["id"]}
 
     # ── dedupe contra producción/histórico (consumed_topics) ──
@@ -559,7 +718,9 @@ def evaluate_cluster_for_channel(store: IdeaStore, cluster_id: int, channel: dic
     if not scored["eligible_features"]:
         status, reason = "REJECTED", (scored["reasons"] or ["INSUFFICIENT_DATA"])[0]
     elif score >= min_score and relevance >= 0.5:
-        status, reason = "READY", None
+        # Pasa el scoring determinista, pero aún no es utilizable: necesita
+        # evaluación editorial (IA, en español) + evidencia antes de READY.
+        status, reason = "NEEDS_RESEARCH", None
     else:
         status, reason = "SCORED", "BELOW_MIN_SCORE"
 

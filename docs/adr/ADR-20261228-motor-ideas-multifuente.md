@@ -44,3 +44,17 @@ Google News nunca se ejecutaban. La salud de fuentes vivía en memoria del worke
   render, subida ni publicación.
 - Hay que revisar periódicamente los targets (`docs/motor-ideas-fuentes.md`) y
   calibrar `IDEA_THEMES`/`IDEA_MIN_SCORE` por canal.
+
+## Addendum 2026-12-28 (2ª pasada)
+
+- **YouTube como fuente nueva desactivado** por decisión del operador; el modo
+  viral existente no se toca.
+- **Fuentes de apoyo** (HN, Mastodon, Trends, Discourse, Lemmy, Wikimedia) solo
+  refuerzan; no crean ideas por sí solas.
+- **Nicho estricto**: el neutro 0.5 no basta. Un target configurado para un
+  canal está curado por el operador y su filtro final es la evaluación IA.
+- **IA en el camino crítico de READY** (no así en scoring): una idea solo es
+  READY con evaluación válida en español + evidencia Wikipedia + sin flags de
+  riesgo. Presupuesto diario acotado; fallo de IA deja SCORED.
+- **Bluesky (403) y GDELT (timeout)** quedan inactivos: conector implementado,
+  activación cuando el acceso se restablezca.

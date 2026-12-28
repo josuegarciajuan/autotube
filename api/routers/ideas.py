@@ -122,6 +122,43 @@ def ideas_action(idea_id: int, body: IdeaAction):
     return {"ok": bool(ok)}
 
 
+@router.get("/trace")
+def ideas_trace(video: int | None = None, script: int | None = None):
+    from pipeline.ideas import trace as _trace
+    store = _store()
+    if video is not None:
+        return _trace.trace_video(store.db_path, video)
+    if script is not None:
+        return _trace.trace_script(store.db_path, script)
+    raise HTTPException(400, "indica video o script")
+
+
+@router.get("/metrics")
+def ideas_metrics(days: int = 7):
+    """Métricas diarias del motor (snapshots en system_state ideas_metrics_<day>)."""
+    import datetime as _dt
+    store = _store()
+    out = []
+    today = _dt.datetime.now(_dt.timezone.utc).date()
+    for i in range(max(1, min(days, 30))):
+        day = (today - _dt.timedelta(days=i)).isoformat()
+        raw = store.get_state(f"ideas_metrics_{day}")
+        if raw:
+            try:
+                out.append(json.loads(raw))
+            except ValueError:
+                pass
+    return {"metrics": out, "llm_spend_today": _safe_spend(store)}
+
+
+def _safe_spend(store) -> float:
+    try:
+        from pipeline.ideas import evaluate as _eval
+        return _eval.budget_spent(store)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 @router.get("/coverage")
 def ideas_coverage():
     from pipeline.ideas import selector

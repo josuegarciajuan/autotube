@@ -1561,6 +1561,9 @@ def migrate_v2(db_path: str = None):
     # ── v79: motor multifuente de ideas (captación, banco de ideas, evidencia) ──
     _migrate_v79(conn, logger)
 
+    # ── v80: motor de ideas — targets por canal + limpieza de duplicados RSS ──
+    _migrate_v80(conn, logger)
+
     conn.commit()
     conn.close()
     
@@ -13877,6 +13880,64 @@ def _migrate_v78(conn, logger):
             logger.debug("Migration v78 %s: %s", table, exc)
     conn.commit()
     logger.info("Migration v78: experiment cluster tag ready")
+
+
+def _migrate_v80(conn, logger):
+    """Idempotent v80 (dic 2026): motor de ideas — canales por target y limpieza.
+
+    - ``source_targets.channels_json``: canales a los que aplica un target
+      (``[]`` = global; p. ej. los de un canal solo se evalúan para ese canal).
+    - Fusiona targets ``rss_generic`` duplicados por la misma URL de feed
+      (la clave usaba ``hash()`` de Python, inestable entre procesos): conserva
+      el de menor id y borra el resto (config, no datos capturados).
+    - Desactiva ``youtube_signal`` (proveedor) y targets obsoletos.
+    - Marca ``source_providers.enabled=0`` para ``youtube_signal``.
+    """
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info('source_targets')")}
+        if cols and "channels_json" not in cols:
+            conn.execute("ALTER TABLE source_targets ADD COLUMN channels_json TEXT DEFAULT '[]'")
+            logger.info("Migration v80: source_targets.channels_json added")
+    except sqlite3.OperationalError as exc:
+        logger.debug("Migration v80 channels_json: %s", exc)
+
+    # dedupe de targets rss_generic con el mismo feed_url
+    try:
+        import json as _json
+        rows = conn.execute(
+            "SELECT id, target_key, params_json, enabled, status FROM source_targets "
+            "WHERE source_key='rss_generic' ORDER BY id").fetchall()
+        seen: dict[str, int] = {}
+        removed = 0
+        for row in rows:
+            try:
+                params = _json.loads(row["params_json"] or "{}")
+            except Exception:  # noqa: BLE001
+                continue
+            url = params.get("feed_url")
+            if not url:
+                continue
+            if url in seen:
+                conn.execute("DELETE FROM source_targets WHERE id=?", (row["id"],))
+                removed += 1
+            else:
+                seen[url] = row["id"]
+        if removed:
+            logger.info("Migration v80: %d targets rss_generic duplicados eliminados", removed)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Migration v80 rss dedupe: %s", exc)
+
+    try:
+        conn.execute("UPDATE source_providers SET enabled=0, updated_at=CURRENT_TIMESTAMP "
+                     "WHERE source_key='youtube_signal'")
+        conn.execute("UPDATE source_targets SET enabled=0, status='DISABLED', "
+                     "suspend_reason='disabled_by_operator', updated_at=CURRENT_TIMESTAMP "
+                     "WHERE source_key IN ('youtube_signal','discourse_forums') "
+                     "AND enabled=1")
+    except sqlite3.OperationalError as exc:
+        logger.debug("Migration v80 disable: %s", exc)
+    conn.commit()
+    logger.info("Migration v80: ideas targets cleanup ready")
 
 
 def _migrate_v79(conn, logger):

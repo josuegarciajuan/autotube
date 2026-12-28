@@ -1053,3 +1053,27 @@ EDITORIAL_TENSION_SEEDS = [
     "desapariciones inexplicables",
     "casos de sincronicidad reales",
 ]
+
+
+# ── Motor multifuente de ideas: perfil de captación (dic 2026) ────────
+IDEA_THEMES = ["sincronicidades", "milagros", "casualidades imposibles",
+               "fenomenos inexplicables", "premoniciones"]
+IDEA_SEARCH_SEEDS = list(NICHE_KEYWORDS_ENG)
+IDEA_EXCLUDED_THEMES = ["futbol", "fútbol", "baloncesto"]
+IDEA_RSS_VERIFIED_URLS = []
+IDEA_TARGETS = [
+    {"source_key": "stackexchange", "target_key": "skeptics:week",
+     "label": "Stack Exchange skeptics (week)",
+     "params": {"site": "skeptics", "api_site_parameter": "skeptics", "mode": "week"},
+     "language": "en", "country": "US", "themes": ["skepticism"],
+     "interval_minutes": 360, "max_items": 20},
+    {"source_key": "gdelt_doc", "target_key": "canal2-miracles",
+     "label": "GDELT: milagros y fenomenos",
+     "params": {"query": '"miraculous survival" OR "unexplained phenomenon"',
+                "timespan": "72h", "maxrecords": 20, "timeout_seconds": 45},
+     "language": "en", "interval_minutes": 360, "max_items": 20},
+    {"source_key": "bluesky", "target_key": "canal2-synchronicity",
+     "label": "Bluesky: synchronicity",
+     "params": {"query": "synchronicity story", "sort": "top"},
+     "language": "en", "interval_minutes": 360, "max_items": 15},
+]
