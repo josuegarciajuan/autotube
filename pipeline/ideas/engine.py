@@ -644,7 +644,10 @@ def evaluate_cluster_for_channel(store: IdeaStore, cluster_id: int, channel: dic
     # 2) fuentes de apoyo (HN, Mastodon, Trends, Discourse, Lemmy, Wikimedia):
     #    refuerzan ideas existentes pero NO crean ideas por sí solas
     from config.ideas_catalog import is_signal_only
-    if all(is_signal_only(i.get("source_key") or "") for i in items):
+    # Una fuente de apoyo no crea ideas... salvo que sea un target curado PARA
+    # este canal (p.ej. la comunidad Lemmy de arqueología de canal3).
+    if all(is_signal_only(i.get("source_key") or "") for i in items) and \
+            not _cluster_is_scoped(items, channel):
         return _record_reject(store, channel, cluster_id, label, "SIGNAL_ONLY_SOURCE", 0.0, dry_run)
     # 3) nicho estricto para fuentes globales; un target configurado PARA este
     #    canal ya está curado por el operador → se evalúa y lo filtra la IA.
