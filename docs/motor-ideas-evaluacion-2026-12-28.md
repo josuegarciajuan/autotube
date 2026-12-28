@@ -89,3 +89,55 @@ Pendientes con acción siguiente: laboratorio sombra multi-día, configurar
 `IDEA_THEMES`/`IDEA_SEARCH_SEEDS` por canal, queries de Bluesky/GDELT, RSS de
 canal probe+enable, `YOUTUBE_API_KEY` si se quiere VIDEO_SIGNAL, y evaluación
 del dossier con fuentes primarias.
+
+## 4. 2ª pasada (mismo día) — evaluación IA + evidencia, fuentes por canal y guiones reales
+
+Cambios desplegados y verificados en producción (2026-12-28 ~11:20–12:00 UTC):
+
+- **Correcciones**: clave de target RSS estable (sha1); 6 RSS duplicados fusionados
+  a 2; run huérfano en RUNNING cerrado al arranque; log del loop en journal
+  (`ideas_ingest: arranque {...}`); `youtube_signal` y `meta.discourse.org`
+  desactivados; sin cabeceras HTTP condicionales (bug 304 Wikimedia); runs
+  siempre cerrados.
+- **Filtro de nicho estricto** (ancla ≥0.6 o clasificador semántico; el neutro 0.5
+  ya no pasa), fuentes de apoyo (HN, Mastodon, Trends, Discourse, Lemmy, Wikimedia)
+  no crean ideas, targets por canal (`IDEA_TARGETS` en `config/canalX_config.py`),
+  y la evaluación aplica además el **mismo guardián semántico de nicho** que
+  `phase_generate_script` (coherencia aguas abajo).
+- **NEEDS_RESEARCH → READY** con IA (título/ángulo en español, claims,
+  `audience_fit`, `risk_flags`) + evidencia Wikipedia; presupuesto 0.5 USD/día
+  usado ~0.025 USD. READY antiguas sin dossier evaluado → `LEGACY_UNVERIFIED`.
+
+### Fuentes (probe en vivo 2026-12-28)
+
+| Estado | Fuentes |
+|---|---|
+| Activas y devolviendo datos | Stack Exchange (skeptics, history, outdoors, medicalsciences, biology), Hacker News, Mastodon, Google Trends ES/MX, Discourse Discover, Lemmy, Wikimedia Pageviews, RSS ancient-origins, Wikipedia legacy por canal |
+| Desactivadas con motivo | Bluesky (HTTP 403 desde el servidor), GDELT (timeout persistente), `archaeology.org` RSS (devuelve HTML), `youtube_signal` (decisión del operador), `meta.discourse.org` (ruido) |
+| Bloqueada sin evasión | Reddit |
+
+### Guiones reales generados desde ideas (prueba e2e `scripts/ideas_e2e_check.py`)
+
+| Canal | Idea | Estado | Guion |
+|---|---|---|---|
+| canal2 | 56 «¿Un mensaje oculto en un tuit ruso?» | SCRIPT_CREATED | 4549 |
+| canal4 | 33 «El bastón que salvó vidas» | SCRIPT_CREATED | 4546 |
+| canal4 | 35 «El pato que nadie supo identificar» | SCRIPT_CREATED | 4548 |
+| canal5 | 62 «La vitamina que tu cuerpo confunde con una hormona» | SCRIPT_CREATED | 4550 |
+| canal5 | 137 «El bisturí invisible… radioterapia» | SCRIPT_CREATED | 4551 |
+
+Cada uno: reserva atómica → dossier en español → generador real →
+`SCRIPT_CREATED` con `script_id` y linaje (`ideas trace`). Sin render ni subida.
+
+### Déficit conocido (honesto)
+
+- **canal3 no ha producido aún una idea READY válida**: su guardián semántico de
+  nicho (civilizaciones/arqueología) rechaza las preguntas generales de
+  `history:hot` (fuente demasiado amplia). Acción siguiente: añadir targets
+  específicos de arqueología/historia antigua (p.ej. SE `mythology`,
+  feeds de arqueología verificados, comunidades Lemmy de arqueología) y/o
+  revisar la `EDITORIAL_IDENTITY` de canal3 con el operador. No se ha relajado
+  el guardián para cuadrar la métrica.
+- Reserva READY pequeña (1-3 por canal): el loop evalúa 6 ideas por canal y
+  pasada (presupuesto IA); el remanente NEEDS_RESEARCH se evalúa en pasadas
+  siguientes.
