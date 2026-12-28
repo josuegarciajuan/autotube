@@ -585,6 +585,16 @@ def _demote_existing_ready(store: IdeaStore, channel: dict) -> int:
             cl_items = store.items_for_cluster(int(idea.get("cluster_id") or 0))
         except Exception:  # noqa: BLE001
             cl_items = []
+        # guardián semántico de nicho (el que aplicará el pipeline de guiones)
+        try:
+            from pipeline.ideas.evaluate import _semantic_niche_ok
+            _sem_ok, _sem_why = _semantic_niche_ok(slug, text, db_path)
+        except Exception:  # noqa: BLE001
+            _sem_ok, _sem_why = True, "error"
+        if not _sem_ok:
+            store.transition_idea(idea["id"], "READY", "REJECTED", "OUT_OF_SCOPE_SEMANTIC")
+            demoted += 1
+            continue
         if cl_items and _cluster_is_scoped(cl_items, channel) and \
                 not is_signal_only(idea.get("source_key") or ""):
             continue

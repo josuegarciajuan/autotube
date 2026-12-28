@@ -618,6 +618,7 @@ def _ready(store, cid, ch=None):
     ch = ch or _channel(store)
     res = engine.evaluate_cluster_for_channel(store, cid, ch)
     assert res.get("status") == "NEEDS_RESEARCH", res
+    # en tests (slug canalX) el guardián semántico no está aplicado → sin efecto
     out = evaluate.evaluate_idea(store, res["idea_id"], ch, llm=_fake_llm, http=_wiki_http())
     assert out["status"] == "READY", out
     return res["idea_id"]

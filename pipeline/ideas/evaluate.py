@@ -288,6 +288,24 @@ def fetch_wikipedia_evidence(idea_title: str, languages: list[str], *, http=None
     return None
 
 
+def _semantic_niche_ok(slug: str, text: str, db_path: str) -> tuple[bool, str]:
+    """Guardián semántico de nicho existente (fail-closed si está aplicado)."""
+    if not slug:
+        return True, "no_slug"
+    try:
+        from database.db_extended import ExtendedDatabase
+        from pipeline import niche_semantic
+        ev = niche_semantic.evaluate_topic(ExtendedDatabase(db_path), slug, text)
+        if not ev.get("applied"):
+            return True, ev.get("reason") or "not_applied"
+        if ev.get("allowed"):
+            return True, ev.get("decision") or "allowed"
+        return False, ev.get("reason") or "off_niche"
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ideas eval: niche_semantic falló: %s", exc)
+        return True, "error_failopen"
+
+
 # ── evaluación completa de una idea ────────────────────────────────
 def evaluate_idea(store: IdeaStore, idea_id: int, channel: dict, *,
                   http=None, llm=None) -> dict:
@@ -331,6 +349,16 @@ def evaluate_idea(store: IdeaStore, idea_id: int, channel: dict, *,
         _save_eval(store, idea_id, parsed, evidence=None, status="SCORED",
                    reject_reason="LOW_AUDIENCE_FIT")
         return {"status": "SCORED", "changed": True, "reason": "LOW_AUDIENCE_FIT"}
+
+    # coherencia con el guardián semántico de nicho del pipeline de guiones
+    # (el mismo que aplica phase_generate_script, fail-closed). Si lo rechaza,
+    # la idea no serviría aguas abajo: se rechaza aquí.
+    sem_ok, sem_reason = _semantic_niche_ok(
+        slug, f"{parsed['working_title']}. {parsed['angle']}. {parsed['summary']}", store.db_path)
+    if not sem_ok:
+        _save_eval(store, idea_id, parsed, evidence=None, status="REJECTED",
+                   reject_reason="OUT_OF_SCOPE_SEMANTIC")
+        return {"status": "REJECTED", "changed": True, "reason": "OUT_OF_SCOPE_SEMANTIC"}
 
     # evidencia: busca la entidad principal en Wikipedia (idioma salida y luego en)
     langs = [prof.get("language_output") or "es", "en"]
