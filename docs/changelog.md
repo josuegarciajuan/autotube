@@ -1,3 +1,28 @@
+## 2026-12-28 — Motor multifuente de ideas (sin Reddit)
+
+Nuevo motor de captación, normalización, agrupación, scoring y banco de ideas
+(`pipeline/ideas/`, migración v79). ADR: `docs/adr/ADR-20261228-motor-ideas-multifuente.md`.
+Spec: `specs/motor-ideas-multifuente.md`. Operación: `docs/motor-ideas-operacion.md`.
+Fuentes verificadas: `docs/motor-ideas-fuentes.md`.
+
+- **Conectores** (contrato común, `SafeHttp` con SSRF/XXE/secretos): Discourse
+  Discover y Forums, RSS genérico, Stack Exchange, Lemmy (v3), Hacker News,
+  Google Trends RSS, Bluesky, Mastodon, GDELT, Wikimedia Pageviews, adaptadores
+  legacy Wikipedia y YouTube Data API.
+- **Reddit BLOCKED sin evasión**: `REDDIT_SOURCE_STATE=blocked` → cero peticiones
+  (sin mirrors Arctic Shift/PullPush, sin old.reddit, sin proxy). Retirado del
+  orquestador.
+- **Banco de ideas** (`idea_candidates`, `idea_source_links`, línea de estados
+  READY→RESERVED→SCRIPT_CREATED, lease y reserva atómica). Puente al pool de
+  guiones vía `raw_content.idea_id` (`source='idea:<proveedor>'`), con
+  `IDEA_ENGINE_MODE=on` por defecto (`shadow`/`canary`/`off` disponibles).
+- **Scoring v1** explicable y versionado (evergreen/trending), dedupe contra
+  `consumed_topics`, provenance con la fuente real del candidato.
+- **Loop** `ideas_ingest` (supervisado, 60 min, `flock` por DB), API
+  `/api/ideas/*`, salud persistida en `/api/sources/health`, CLI
+  `scripts/ideas_cli.py`.
+- **Pruebas**: `tests/test_ideas_engine.py` (53 offline) + 75 de regresión en verde.
+
 ## 2026-12-15 — Experimento de crecimiento: nicho fail-closed, cohortes y YPP desde Studio
 
 Correcciones post-S1 del experimento `growth-identidad-clusters-2026-12`

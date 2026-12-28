@@ -160,9 +160,13 @@ class PipelineOrchestrator:
             from scrapers.reddit import RedditScraper
             from scrapers.wikipedia import WikipediaScraper
             self._scraper = {
-                "reddit": RedditScraper(config=self.config),
                 "wikipedia": WikipediaScraper(config=self.config),
             }
+            # Reddit: acceso bloqueado (429/403) y SIN evasión (ni mirrors de
+            # terceros ni proxy residencial). Solo se instancia si el operador
+            # lo habilita explícitamente tras restablecer un acceso legítimo.
+            if str(getattr(self.config, "REDDIT_SOURCE_STATE", "blocked")).lower() != "blocked":
+                self._scraper["reddit"] = RedditScraper(config=self.config)
             # ── Secondary scrapers (fallback when primaries yield too little) ──
             self._secondary_scrapers = {}
             # Atlas/Quora lack a working residential proxy (direct 403) and are
@@ -684,6 +688,19 @@ class PipelineOrchestrator:
                             "[%s] I-06: añadidos %d tema(s) sembrado(s) desde shorts ganadores",
                             self.canal, len(_extra),
                         )
+        # ── Motor multifuente de ideas: banco READY → pool ────────────
+        # Las ideas del banco se añaden ADEMÁS de las fuentes existentes (no
+        # las sustituyen) y pasan por el mismo ranking, niche-guard, dedup,
+        # content_safety y provenance. IDEA_ENGINE_MODE=off/shadow → no toca.
+        if self._ideas_enabled():
+            try:
+                _idea_items = self._idea_content_items(limit=min(5, _pool))
+                if _idea_items:
+                    content_items = _idea_items + list(content_items or [])
+                    logger.info("[%s] motor de ideas: %d idea(s) READY añadidas al pool",
+                                self.canal, len(_idea_items))
+            except Exception as _ex:  # noqa: BLE001
+                logger.debug("[%s] ideas pool no disponible (fail-open): %s", self.canal, _ex)
         if not content_items:
             if getattr(self, "_last_demand_all_off_niche", False):
                 logger.warning(
@@ -948,6 +965,26 @@ class PipelineOrchestrator:
             )
             return None
 
+        # ── Reserva atómica de la idea del banco (un solo worker la consume) ──
+        self._last_selected_source = content_item.get("source")
+        _idea_id = content_item.get("idea_id")
+        _idea_store = None
+        if _idea_id:
+            try:
+                from pipeline.ideas import selector as _ideas_selector
+                from pipeline.ideas.store import IdeaStore as _IdeaStore
+                _idea_store = _IdeaStore()
+                _idea_job = f"{self.canal}:{int(time.time())}"
+                if not _ideas_selector.try_reserve(_idea_store, int(_idea_id), job_id=_idea_job):
+                    logger.info(
+                        "[%s] idea %s ya reservada/consumida por otro worker — descartando candidato",
+                        self.canal, _idea_id)
+                    self.db.mark_content_used(content_item.get("id"))
+                    return self.phase_generate_script()
+            except Exception as _ir:  # noqa: BLE001
+                logger.warning("[%s] reserva de idea falló (fail-open): %s", self.canal, _ir)
+                _idea_store = None
+
         # ── Marca de consumo del candidato de demanda (evita repetición) ──
         if content_item.get("source") == "topic_demand" and content_item.get("demand_query"):
             try:
@@ -976,6 +1013,18 @@ class PipelineOrchestrator:
             _llm_reason = getattr(self.script_gen, "last_failure_reason", "") or ""
             if _llm_reason:
                 self._script_failure_reason = _llm_reason
+
+        # ── Banco de ideas: consumir si hubo guion, liberar si falló ──
+        if _idea_id and _idea_store is not None:
+            try:
+                from pipeline.ideas import selector as _ideas_selector
+                if result:
+                    _ideas_selector.consume(_idea_store, int(_idea_id),
+                                            script_id=result.get("id"))
+                else:
+                    _ideas_selector.release(_idea_store, int(_idea_id), reason="script_failed")
+            except Exception as _ic:  # noqa: BLE001
+                logger.debug("[%s] transición de idea falló: %s", self.canal, _ic)
 
         # ── P4 fix: re-anchor the theme to the FINAL script (source may drift) ──
         if result:
@@ -1057,6 +1106,27 @@ class PipelineOrchestrator:
         except Exception:  # noqa: BLE001
             from datetime import date
             return date.today().isoformat()
+
+    def _ideas_enabled(self) -> bool:
+        """¿El motor multifuente de ideas puede alimentar el pool de este canal?"""
+        try:
+            from pipeline.ideas.selector import mode_allows_channel
+            return bool(mode_allows_channel(self.canal, self.config))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _idea_content_items(self, limit: int = 5) -> list[dict]:
+        """Ideas READY del banco, materializadas como filas de raw_content."""
+        try:
+            from pipeline.ideas import selector as _ideas_selector
+            from pipeline.ideas.store import IdeaStore as _IdeaStore
+            cid = self._get_channel_id()
+            if cid is None:
+                return []
+            return _ideas_selector.idea_content_items(_IdeaStore(), cid, self.canal, limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] ideas content items no disponibles: %s", self.canal, exc)
+            return []
 
     def _recent_topic_texts(self) -> list[str]:
         """Títulos recientes del canal para novedad/diversidad (Fase 4)."""
@@ -1179,7 +1249,8 @@ class PipelineOrchestrator:
             self.db.record_selection_provenance(
                 channel_id=cid, entity_type="script", entity_id=result.get("id"),
                 route=route, topic=topic, demand_query=best_q,
-                source="autocomplete", demand_score=best_score, niche_fit=niche,
+                source=(getattr(self, "_last_selected_source", None) or "autocomplete"),
+                demand_score=best_score, niche_fit=niche,
                 novelty_ok=novelty_ok,
                 reason=(f"ruta={route}; demanda={'sí' if best_q else 'no'}; "
                         f"nicho={niche:.2f}"

@@ -1,0 +1,4 @@
+{"posts": [
+  {"uri": "at://did:plc:abc/app.bsky.feed.post/123", "cid": "cid1", "author": {"handle": "sci.bsky.social"}, "record": {"text": "Why do we dream about falling? New research suggests...", "createdAt": "2026-12-27T10:00:00Z", "langs": ["en"]}, "indexedAt": "2026-12-27T10:01:00Z", "likeCount": 55, "repostCount": 4, "replyCount": 9, "quoteCount": 1},
+  {"uri": "at://did:plc:xyz/app.bsky.feed.post/456", "cid": "cid2", "record": {"text": "", "createdAt": "2026-12-27T10:00:00Z"}, "labels": [{"val": "nsfw"}]}
+], "cursor": "next-cursor-1"}

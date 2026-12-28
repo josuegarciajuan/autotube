@@ -1,0 +1,1 @@
+[{"id": "111", "uri": "https://mastodon.example.org/users/x/statuses/111", "url": "https://mastodon.example.org/@x/111", "content": "<p>Hello <script>alert(1)</script> world</p>", "created_at": "2026-12-27T10:00:00Z", "reblogs_count": 5, "favourites_count": 20, "replies_count": 2, "language": "en", "visibility": "public", "sensitive": false, "tags": [{"name": "science"}]}]

@@ -31,6 +31,7 @@ from api.routers import insights
 from api.routers import view_gap as view_gap_router
 from api.routers import quota as quota_router
 from api.routers import redistribution as redistribution_router
+from api.routers import ideas as ideas_router
 from api.routers import pacing as pacing_router
 from api.routers import growth_experiment as growth_experiment_router
 from database.db_extended import migrate_v2, ExtendedDatabase
@@ -776,6 +777,19 @@ async def lifespan(app: FastAPI):
         "generation_hold_refresh", _generation_hold_refresh_loop
     )
 
+    # ── Motor multifuente de ideas (dic 2026) ──
+    # Captación + scoring en shadow/on según IDEA_ENGINE_MODE.
+    # Kill-switch: IDEA_INGEST_ENABLED=false.
+    try:
+        from config.defaults import IDEA_INGEST_ENABLED as _ideas_ingest_enabled
+    except Exception:  # noqa: BLE001
+        _ideas_ingest_enabled = True
+    ideas_ingest_task = (
+        _supervised_loop("ideas_ingest", _ideas_ingest_loop)
+        if _ideas_ingest_enabled
+        else asyncio.create_task(_ideas_ingest_loop())
+    )
+
     yield
     
     # Shutdown
@@ -802,6 +816,7 @@ async def lifespan(app: FastAPI):
         playwright_reaper_task,
         media_retention_task,
         generation_hold_refresh_task,
+        ideas_ingest_task,
     ]
     if _startup_tasks is not None:
         _shutdown_tasks.append(_startup_tasks)
@@ -1360,6 +1375,41 @@ async def _generation_hold_refresh_loop():
             logger.warning("Generation hold refresh error: %s", exc)
 
         await asyncio.sleep(21600)  # Every 6 hours
+
+
+async def _ideas_ingest_loop():
+    """Loop supervisado del motor multifuente de ideas (captación + scoring).
+
+    Duerme IDEA_INGEST_INTERVAL_MINUTES (def. 60) y ejecuta ``run_once`` en un
+    hilo (HTTP + DB). El worker toma un flock por DB: nunca corre dos veces a
+    la vez aunque coincida con un run manual. Con IDEA_INGEST_ENABLED=false el
+    loop sale de forma intencional (no supervisado). Fail-open: un error de
+    una fuente nunca detiene el resto ni la API.
+    """
+    import asyncio
+    import logging
+    logger = logging.getLogger("autotube.ideas_ingest")
+    try:
+        from config.defaults import IDEA_INGEST_ENABLED as _enabled, \
+            IDEA_INGEST_INTERVAL_MINUTES as _interval
+    except Exception:  # noqa: BLE001
+        _enabled, _interval = True, 60
+    if not _enabled:
+        logger.info("ideas_ingest disabled by IDEA_INGEST_ENABLED=false")
+        return
+    await asyncio.sleep(120)
+    while True:
+        try:
+            from api.services.lifecycle_monitor import touch_task_heartbeat as _tth
+            _tth("ideas_ingest")
+            from pipeline.ideas.worker import run_once, summary_line
+            res = await asyncio.wait_for(asyncio.to_thread(run_once), timeout=900)
+            logger.info("ideas_ingest: %s", summary_line(res))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ideas_ingest error: %s", exc)
+        await asyncio.sleep(max(300, int(_interval) * 60))
 
 
 async def _ia_mark_reconcile_loop():
@@ -4781,6 +4831,7 @@ app.include_router(jobs.router, prefix="/api/jobs", tags=["Jobs"])
 app.include_router(schedules.router, prefix="/api/schedules", tags=["Schedules"])
 app.include_router(planning.router, prefix="/api/planning", tags=["Planning"])
 app.include_router(sources.router, prefix="/api/sources", tags=["Sources"])
+app.include_router(ideas_router.router, prefix="/api/ideas", tags=["Ideas"])
 app.include_router(voices.router, prefix="/api", tags=["Voices"])
 app.include_router(dashboard.router, prefix="/api", tags=["Dashboard"])
 app.include_router(system.router, prefix="/api", tags=["System"])

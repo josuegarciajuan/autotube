@@ -1,0 +1,4 @@
+{"posts": [
+  {"post": {"id": 9001, "ap_id": "https://lemmy.example.org/post/9001", "name": "The mystery of the Mary Celeste", "url": "https://en.wikipedia.org/wiki/Mary_Celeste", "published": "2026-12-22T08:00:00Z", "nsfw": false, "removed": false, "deleted": false}, "counts": {"score": 150, "comments": 30, "upvotes": 160}, "community": {"name": "history"}},
+  {"post": {"id": 9002, "ap_id": "https://lemmy.example.org/post/9002", "name": "Spam post", "published": "2026-12-22T08:00:00Z", "nsfw": true}, "counts": {"score": 1}, "community": {"name": "all"}}
+], "next_page": null}

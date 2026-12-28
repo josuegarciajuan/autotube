@@ -1556,3 +1556,31 @@ TOPIC_RANKING_RECENT_WINDOW = 20
 # Penalización cuando el tipo de tensión dominante ya se usó dentro de la
 # ventana de diversidad editorial (EDITORIAL_RECENT_DIVERSITY_MIN).
 TOPIC_RANKING_REPEAT_PENALTY = 0.20
+
+
+# ── Motor multifuente de ideas (dic 2026) ─────────────────────────────
+# Ver specs/motor-ideas-multifuente.md. El motor capta de fuentes externas
+# independientes, normaliza, agrupa, puntúa y deja ideas READY en un banco
+# persistente. El puente con el pipeline de guiones lo controla IDEA_ENGINE_MODE:
+#   off    → desactivado
+#   shadow → capta y puntúa, pero no toca la selección de producción
+#   canary → banco añadido solo en canales con IDEA_CANARY=1
+#   on     → banco añadido si hay ideas READY (no sustituye a las fuentes)
+IDEA_ENGINE_MODE = "on"
+IDEA_INGEST_ENABLED = True
+IDEA_INGEST_INTERVAL_MINUTES = 60
+IDEA_MAX_IDEAS_PER_CHANNEL_RUN = 25
+IDEA_TARGET_RESERVE_DAYS = 14
+IDEA_MIN_SCORE = 65.0
+IDEA_EVERGREEN_SHARE = 0.65
+IDEA_MAX_SOURCE_SHARE = 0.40
+IDEA_CANARY = False
+# Perfil de canal (vacío por defecto; cada canal sobrescribe en su config).
+IDEA_THEMES = []
+IDEA_EXCLUDED_THEMES = []
+IDEA_SEARCH_SEEDS = []
+IDEA_TARGETS = []
+IDEA_LANGUAGES_SOURCE = ["es", "en"]
+IDEA_LLM_DAILY_BUDGET_USD = 0.50
+# Reddit: bloqueado (sin peticiones, sin mirrors ni proxy). No activar sin acceso legítimo.
+REDDIT_SOURCE_STATE = "blocked"
