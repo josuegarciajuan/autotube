@@ -446,7 +446,7 @@ def _save_eval(store: IdeaStore, idea_id: int, parsed: dict, *, evidence: Option
 
 
 def evaluate_pending(store: IdeaStore, contexts: list[dict], *,
-                     limit_per_channel: int = 6, http=None, llm=None) -> dict:
+                     limit_per_channel: int = 12, http=None, llm=None) -> dict:
     """Evalúa las ideas NEEDS_RESEARCH de cada canal (presupuesto compartido)."""
     stats = {"evaluated": 0, "ready": 0, "scored": 0, "rejected": 0, "skipped_budget": 0}
     for ch in contexts:

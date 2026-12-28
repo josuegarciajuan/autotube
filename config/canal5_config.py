@@ -646,6 +646,14 @@ IDEA_SEARCH_SEEDS = list(NICHE_KEYWORDS_ENG)
 IDEA_EXCLUDED_THEMES = ["asesinato", "crimen", "paranormal"]
 IDEA_RSS_VERIFIED_URLS = []
 IDEA_TARGETS = [
+    {"source_key": "rss_generic", "target_key": "canal5-sciencenews-health",
+     "label": "RSS Science News Health & Medicine",
+     "base_url": "https://www.sciencenews.org/topic/health-medicine/feed",
+     "params": {"feed_url": "https://www.sciencenews.org/topic/health-medicine/feed",
+                "publisher": "sciencenews.org", "language": "en",
+                "rights_policy": "metadata_and_reference_only"},
+     "language": "en", "country": None, "themes": ["medicine", "health"],
+     "interval_minutes": 360, "max_items": 20},
     {"source_key": "stackexchange", "target_key": "medicalsciences:hot",
      "label": "Stack Exchange medicalsciences (hot)",
      "params": {"site": "medicalsciences", "api_site_parameter": "medicalsciences", "mode": "hot"},

@@ -476,7 +476,8 @@ def generate_ideas(
                     stats["duplicates"] += 1
     if evaluate and not dry_run:
         from pipeline.ideas import evaluate as _eval
-        stats["evaluated"] = _eval.evaluate_pending(store, contexts, llm=llm, http=http)
+        stats["evaluated"] = _eval.evaluate_pending(
+            store, contexts, limit_per_channel=12, llm=llm, http=http)
     return stats
 
 
