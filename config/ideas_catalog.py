@@ -143,8 +143,13 @@ def _categories_by_lang(categories: list[str]) -> tuple[list[str], list[str]]:
 
 
 def _channel_targets_from_config(db_path: str | None = None,
-                                 slugs: list[str] | None = None) -> list[dict]:
-    """Targets declarados en cada canal: IDEA_TARGETS, RSS_FEEDS y Wikipedia."""
+                                 slugs: list[str] | None = None,
+                                 active_slugs: list[str] | None = None) -> list[dict]:
+    """Targets declarados en cada canal: IDEA_TARGETS, RSS_FEEDS y Wikipedia.
+
+    Un canal inactivo (``active_slugs`` sin él) conserva sus targets pero
+    desactivados (``verified=False``): no se capta para canales apagados.
+    """
     out: list[dict] = []
     channel_slugs: list[str] = []
     if slugs:
@@ -162,6 +167,7 @@ def _channel_targets_from_config(db_path: str | None = None,
     for slug in channel_slugs:
         if not slug or slug == "test":
             continue
+        channel_active = True if active_slugs is None else slug in active_slugs
         try:
             cfg = get_channel_config(slug)
         except Exception:  # noqa: BLE001
@@ -199,7 +205,7 @@ def _channel_targets_from_config(db_path: str | None = None,
                            "rights_policy": "metadata_and_reference_only"},
                 "language": lang, "country": None, "themes": [], "interval_minutes": 360,
                 "max_pages": 1, "max_items": 20,
-                "verified": url in (getattr(cfg, "IDEA_RSS_VERIFIED_URLS", None) or []),
+                "verified": (url in (getattr(cfg, "IDEA_RSS_VERIFIED_URLS", None) or [])) and channel_active,
                 "channels": [slug],
             })
         # 3) Wikipedia legacy con las categorías reales del canal
@@ -217,7 +223,7 @@ def _channel_targets_from_config(db_path: str | None = None,
                                "per_category": 2, "max_categories": 6},
                     "language": lang_code, "country": None,
                     "themes": [], "interval_minutes": 720, "max_pages": 1,
-                    "max_items": 12, "verified": True, "channels": [slug],
+                    "max_items": 12, "verified": True and channel_active, "channels": [slug],
                 })
     return out
 
@@ -247,11 +253,14 @@ def ensure_catalog(store, *, include_channel_targets: bool = True) -> dict:
     if include_channel_targets:
         try:
             from database.db_extended import ExtendedDatabase
-            slugs = [c.get("slug") if isinstance(c, dict) else c["slug"]
-                     for c in (ExtendedDatabase(store.db_path).get_channels(active_only=False) or [])]
+            _all = ExtendedDatabase(store.db_path).get_channels(active_only=False) or []
+            slugs = [c.get("slug") if isinstance(c, dict) else c["slug"] for c in _all]
+            active = [(c.get("slug") if isinstance(c, dict) else c["slug"])
+                      for c in _all
+                      if bool((c.get("active") if isinstance(c, dict) else c["active"]))]
         except Exception:  # noqa: BLE001
-            slugs = None
-        targets += _channel_targets_from_config(store.db_path, slugs)
+            slugs, active = None, None
+        targets += _channel_targets_from_config(store.db_path, slugs, active)
 
     # fusiona entradas con la misma (source_key, target_key) y une canales
     merged: dict[tuple, dict] = {}
@@ -266,9 +275,31 @@ def ensure_catalog(store, *, include_channel_targets: bool = True) -> dict:
         else:
             merged[key] = dict(t, channels=list(t.get("channels") or []))
 
-    existing = {(t["source_key"], t["target_key"]): t for t in store.list_targets()}
+    existing_list = store.list_targets()
+    existing = {(t["source_key"], t["target_key"]): t for t in existing_list}
+    # rss_generic: targets antiguos con otra clave pero mismo feed_url
+    rss_by_url = {}
+    for t in existing_list:
+        if t["source_key"] == "rss_generic":
+            url = (t.get("params") or {}).get("feed_url")
+            if url:
+                rss_by_url.setdefault(url, t)
     added = 0
     for key, t in merged.items():
+        if key not in existing and t["source_key"] == "rss_generic":
+            _url = (t.get("params") or {}).get("feed_url")
+            _old = rss_by_url.get(_url) if _url else None
+            if _old is not None:
+                verified = bool(t.get("verified"))
+                inactive = INACTIVE_SOURCES.get(t["source_key"])
+                cur_ch = _old.get("channels") or []
+                new_ch = [c for c in (t.get("channels") or []) if c not in cur_ch]
+                if new_ch:
+                    store.set_target_channels(t["source_key"], _old["target_key"], cur_ch + new_ch)
+                if verified and inactive is None and not _old.get("enabled"):
+                    store.set_target_enabled(t["source_key"], _old["target_key"], True,
+                                             status="VERIFIED", reason=None)
+                continue
         if key in existing:
             # une canales nuevos sin pisar configuración existente
             cur = existing[key]
