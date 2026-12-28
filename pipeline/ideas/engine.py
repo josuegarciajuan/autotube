@@ -241,12 +241,47 @@ def execute_target(store: IdeaStore, target: dict, ctx_global: dict, *,
 
     # ── persistencia (idempotente) ─────────────────────────────
     observed_at = _iso(now)
-    seen_external = store.existing_external_ids(sk)
     batch_seen: set[tuple] = set()
     counts = {"raw": len(items), "valid": 0, "rejected": 0, "new": 0, "updated": 0, "duplicates": 0}
     new_cluster_ids: list[int] = []
+    # La persistencia nunca debe dejar un run en RUNNING (si falla el clustering
+    # o una escritura, el run se cierra igualmente con el error saneado).
+    try:
+        _persist_batch(store, items, sk, run_id, observed_at, counts, batch_seen,
+                       new_cluster_ids)
+    except Exception as exc:  # noqa: BLE001
+        err_code = err_code or "PERSIST_ERROR"
+        err_msg = err_msg or str(exc)[:200]
+        if status in (contract.SUCCESS, contract.SUCCESS_EMPTY):
+            status = contract.PARTIAL if counts["valid"] else "FAILED"
+
+    if status not in ("FAILED",) and counts["valid"] == 0:
+        status = contract.SUCCESS_EMPTY
+
+    elapsed_ms = int((time.time() - t0) * 1000)
+    store.finish_run(
+        run_id, status=status, cursor_out=cursor_out, requests=requests, bytes=bytes_read,
+        elapsed_ms=elapsed_ms, http_codes=http_codes, raw_count=counts["raw"],
+        valid_count=counts["valid"], rejected_count=counts["rejected"],
+        new_count=counts["new"], updated_count=counts["updated"],
+        duplicates_count=counts["duplicates"], quota_remaining=quota_remaining,
+        retry_after_sec=retry_after, error_code=err_code, error_message=err_msg, meta=meta,
+    )
+    _update_health(store, sk, tk, status, err_code, err_msg, retry_after, counts["new"] > 0)
+    return {
+        "run_id": run_id, "source_key": sk, "target_key": tk, "status": status,
+        "requests": requests, "elapsed_ms": elapsed_ms, **counts,
+        "error_code": err_code, "error_message": err_msg,
+        "warnings": warnings[:5], "cluster_ids": new_cluster_ids,
+    }
+
+
+def _persist_batch(store, items, sk, run_id, observed_at, counts, batch_seen,
+                   new_cluster_ids) -> None:
+    """Upsert de ítems + observación + cluster (idempotente)."""
+    import json  # noqa: F401
+    seen_external = store.existing_external_ids(sk)
     recent_clusters = clustering._recent_clusters(store) if items else []
-    stored_ip = None
     for item in items:
         if not isinstance(item, dict):
             counts["rejected"] += 1
@@ -280,26 +315,6 @@ def execute_target(store: IdeaStore, target: dict, ctx_global: dict, *,
                 new_cluster_ids.append(cid)
         except Exception as exc:  # noqa: BLE001
             logger.debug("ideas: cluster falló: %s", exc)
-
-    if status not in ("FAILED",) and counts["valid"] == 0:
-        status = contract.SUCCESS_EMPTY
-
-    elapsed_ms = int((time.time() - t0) * 1000)
-    store.finish_run(
-        run_id, status=status, cursor_out=cursor_out, requests=requests, bytes=bytes_read,
-        elapsed_ms=elapsed_ms, http_codes=http_codes, raw_count=counts["raw"],
-        valid_count=counts["valid"], rejected_count=counts["rejected"],
-        new_count=counts["new"], updated_count=counts["updated"],
-        duplicates_count=counts["duplicates"], quota_remaining=quota_remaining,
-        retry_after_sec=retry_after, error_code=err_code, error_message=err_msg, meta=meta,
-    )
-    _update_health(store, sk, tk, status, err_code, err_msg, retry_after, counts["new"] > 0)
-    return {
-        "run_id": run_id, "source_key": sk, "target_key": tk, "status": status,
-        "requests": requests, "elapsed_ms": elapsed_ms, **counts,
-        "error_code": err_code, "error_message": err_msg,
-        "warnings": warnings[:5], "cluster_ids": new_cluster_ids,
-    }
 
 
 def _connector_version(source_key: str) -> str:
