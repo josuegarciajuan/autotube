@@ -891,6 +891,13 @@ SHORTS_MAX_DURATION_SEC = 58.0          # YouTube Shorts max = 60 s; leave 2 s b
 # pacing (1/día por canal en strike).
 MAX_QUEUED_NATIVE_SHORTS_PER_CHANNEL = 60
 
+# Shorts "standalone" (tema descubierto on-demand, sin slot planificado).
+# DESACTIVADO por defecto: el valor de DB `shorts_standalone_per_day` manda; si
+# la fila falta/NULL se usa esto. Antes el fallback era 2 y el 0 explícito se
+# trataba como 2 (verdad en dic-2026: los 4 canales tenían 0 y solo el canal
+# más reciente generaba todos los standalone).
+SHORTS_STANDALONE_PER_DAY = 0
+
 # ═══════════════════════════════════════════════════════════════════
 # THUMBNAIL DEFAULTS
 # ═══════════════════════════════════════════════════════════════════

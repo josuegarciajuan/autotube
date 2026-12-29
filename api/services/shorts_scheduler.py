@@ -490,23 +490,74 @@ SHORT_DRAIN_FLOOR_PER_CHANNEL = 3
 
 
 def _channel_queued_native_shorts(cid: int, db=None) -> int:
-    """Shorts nativos 'generated' y subibles (con archivo en disco, sin
-    youtube_id). Excluye standalone (la válvula solo sube type='native')."""
+    """Shorts nativos 'generated' y REALMENTE subibles (archivo en disco,
+    sin youtube_id y con marcador ASR válido).
+
+    Cuenta solo lo que la válvula podría subir de verdad: un canal cuya cola
+    son shorts sin certificado ASR (p. ej. standalone con el marcador perdido)
+    no está "drenando" nada, así que no debe quedar suprimido por el drenaje
+    ni impedir su auto-resume.
+    """
     import sqlite3 as _sql_qn
     from config.settings import DATABASE_PATH as _DBP_QN
     try:
         with _sql_qn.connect(str(_DBP_QN), timeout=10) as _conn_qn:
-            row = _conn_qn.execute(
-                """SELECT COUNT(*) FROM shorts
+            rows = _conn_qn.execute(
+                """SELECT file_path FROM shorts
                    WHERE channel_id = ? AND type = 'native'
                      AND status = 'generated'
                      AND file_path IS NOT NULL AND file_path != ''
                      AND (youtube_id IS NULL OR youtube_id = '')""",
                 (cid,),
-            ).fetchone()
-        return int(row[0]) if row else 0
+            ).fetchall()
+        n = 0
+        for (fp,) in rows or []:
+            if not fp or not Path(fp).exists():
+                continue
+            try:
+                from pipeline import narration_verify as _nv
+                if _nv.upload_gate_enabled() and not _nv.has_valid_video_marker(fp):
+                    continue
+            except Exception:
+                # Si el gate no se puede evaluar, contar (lado conservador: no
+                # reanudar el drenaje a ciegas).
+                pass
+            n += 1
+        return n
     except Exception:
         return 0
+
+
+# ── Reparto justo (round-robin) entre canales ─────────────────────
+# get_channels() ordena por created_at DESC, así que el canal activo más
+# reciente sale siempre primero en CUALQUIER bucle. Con "break al primer
+# despacho" (standalone) o "max_per_pass" (válvula), ese canal acaparaba los
+# cupos (caso dic-2026: canal5 generaba todos los standalone). Estos helpers
+# ordenan por el último turno: el que lleva más tiempo sin recibir uno, va
+# primero. Estado en system_state, sin migración.
+
+def _round_robin_channels(channels: list[dict], db, key: str) -> list[dict]:
+    """Ordena canales por su último turno (más antiguo primero)."""
+    def _last(ch: dict) -> float:
+        cid = int(ch.get("id", 0) or 0)
+        try:
+            v = db.get_system_state(f"shorts_rr_{key}_{cid}") if db is not None else None
+            return float(v) if v else 0.0
+        except Exception:
+            return 0.0
+
+    return sorted(
+        channels or [],
+        key=lambda ch: (_last(ch), int(ch.get("id", 0) or 0)),
+    )
+
+
+def _mark_round_robin_turn(db, key: str, channel_id: int) -> None:
+    try:
+        if db is not None:
+            db.set_system_state(f"shorts_rr_{key}_{int(channel_id)}", str(time.time()))
+    except Exception:
+        pass
 
 
 def _short_drain_enabled(db=None) -> bool:
@@ -7173,18 +7224,35 @@ def _upload_queued_short(short_record: dict, db=None, force_immediate: bool = Fa
         logger.error(
             "[%s] Queued short #%d held: %s", slug, short_id, _narration_reason,
         )
+        # Sacar de la cola: reintentarlo en cada tick sólo consumía el turno de
+        # la válvula (head-of-line) y proclamaba la misma alerta eternamente.
+        # `held` queda fuera de get_queued_shorts; verify_narration_inventory
+        # lo vuelve a 'generated' si un marcador válido aparece.
         try:
-            from api.services.lifecycle_monitor import emit_alert
-            emit_alert(
-                db, entity_type="short", entity_id=short_id,
-                channel_id=channel_id, alert_type="narration_unverified",
-                severity="critical",
-                title=f"Short sin verificar — {slug}",
-                message="Short en cola sin marcador ASR; retenido",
-                metadata={"file_path": str(file_path)},
-            )
+            with db._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE shorts SET status='held', error_message=?, "
+                    "updated_at=datetime('now') "
+                    "WHERE id=? AND status='generated'",
+                    (f"narración sin verificación ASR ({_narration_reason})"[:200], short_id),
+                )
+                conn.commit()
+                _just_held = cur.rowcount > 0
         except Exception:
-            pass
+            _just_held = False
+        if _just_held:
+            try:
+                from api.services.lifecycle_monitor import emit_alert
+                emit_alert(
+                    db, entity_type="short", entity_id=short_id,
+                    channel_id=channel_id, alert_type="narration_unverified",
+                    severity="critical",
+                    title=f"Short sin verificar — {slug}",
+                    message="Short en cola sin marcador ASR; retenido (status=held)",
+                    metadata={"file_path": str(file_path)},
+                )
+            except Exception:
+                pass
         return False
 
     # ── Gate de duración/formato antes de subir (oct 2026) ──
@@ -7622,7 +7690,9 @@ def _upload_queued_shorts(db=None, max_per_pass: int = 3) -> int:
         return 0
 
     try:
-        channels = db.get_channels(active_only=True) or []
+        channels = _round_robin_channels(
+            db.get_channels(active_only=True) or [], db, "valve"
+        )
     except Exception:
         return 0
 
@@ -7707,6 +7777,7 @@ def _upload_queued_shorts(db=None, max_per_pass: int = 3) -> int:
             try:
                 if _upload_queued_short(_cand, db=db):
                     uploaded += 1
+                    _mark_round_robin_turn(db, "valve", cid)
                     break
             except Exception as exc:
                 logger.warning("[%s] Queued short upload error: %s", slug, exc)
@@ -9348,7 +9419,10 @@ def dispatch_standalone_shorts_daily() -> dict:
             logger.warning("[standalone] RAM insuficiente — skip daily dispatch")
             return result
 
-        channels = db.get_channels(active_only=True)
+        # Reparto justo: el canal que lleva más tiempo sin turno va primero
+        # (get_channels() ordena por created_at DESC y siempre ponía el mismo
+        # canal delante, acaparando los 2 cupos diarios).
+        channels = _round_robin_channels(db.get_channels(active_only=True), db, "standalone")
         for ch in channels:
             channel_id = ch["id"]
             slug = ch["slug"]
@@ -9358,8 +9432,9 @@ def dispatch_standalone_shorts_daily() -> dict:
                 logger.info("[standalone] %s spam-blocked — skip", slug)
                 continue
 
-            # Tope diario por canal
-            today_dt = __import__("datetime").datetime.now().strftime("%Y-%m-%d")
+            # Tope diario POR CANAL (día natural de Madrid).
+            from api.time_utils import madrid_day_range as _mdr
+            _day_start, _day_end = _mdr()
             conn = __import__("sqlite3").connect(
                 str(__import__("config.settings", fromlist=["DATABASE_PATH"]).DATABASE_PATH), timeout=10
             )
@@ -9368,13 +9443,17 @@ def dispatch_standalone_shorts_daily() -> dict:
             # un fallo (p. ej. timeout de render) no consumía el cupo y el
             # dispatcher reintentaba cada tick (2 h) indefinidamente, quemando
             # CPU. Incluir failed/retrying/deferred acota los intentos/día.
+            # El filtro por channel_id es imprescindible: antes el cupo era
+            # global y el primer canal del bucle (el más reciente) se llevaba
+            # todos los standalone del día (caso dic-2026: solo canal5).
             today_count = conn.execute(
                 """SELECT COUNT(*) FROM generation_jobs
                    WHERE action = 'generate_standalone_short'
+                     AND channel_id = ?
                      AND status IN ('completed', 'running', 'queued',
                                     'retrying', 'deferred', 'failed')
-                     AND created_at >= ?""",
-                (today_dt,),
+                     AND created_at >= ? AND created_at < ?""",
+                (channel_id, _day_start, _day_end),
             ).fetchone()[0]
             conn.close()
 
@@ -9386,7 +9465,20 @@ def dispatch_standalone_shorts_daily() -> dict:
                 (channel_id,),
             ).fetchone()
             conn2.close()
-            max_per_day = row[0] if row and row[0] else 2
+            # El 0 es una pausa explícita (`0 or 2` lo convertía en 2 y activaba
+            # el standalone en canales que lo tenían desactivado). Sin fila/SQL
+            # NULL se usa el default del canal (defaults.py: 0 = desactivado).
+            if row is None or row[0] is None:
+                try:
+                    from config.config_bridge import get_channel_config as _gcc
+                    max_per_day = int(getattr(_gcc(slug), "SHORTS_STANDALONE_PER_DAY", 0) or 0)
+                except Exception:
+                    max_per_day = 0
+            else:
+                max_per_day = int(row[0])
+            if max_per_day <= 0:
+                logger.debug("[standalone] %s: standalone desactivado (per_day=0) — skip", slug)
+                continue
 
             if today_count >= max_per_day:
                 continue
@@ -9411,6 +9503,7 @@ def dispatch_standalone_shorts_daily() -> dict:
                 )
                 if proc is not None:
                     result["dispatched"] += 1
+                    _mark_round_robin_turn(db, "standalone", channel_id)
                     logger.info("[standalone] %s lanzado en worker subprocess pid=%d (%d/%d today)",
                                 slug, proc.pid, today_count + 1, max_per_day)
                 else:
@@ -9426,6 +9519,7 @@ def dispatch_standalone_shorts_daily() -> dict:
                 if short_id:
                     db.update_job(job_id, status="completed", progress=100)
                     result["dispatched"] += 1
+                    _mark_round_robin_turn(db, "standalone", channel_id)
                     logger.info("[standalone] %s OK (%d/%d today)", slug, today_count + 1, max_per_day)
                 else:
                     db.update_job(job_id, status="failed", error_msg="No short_id returned (standalone)")

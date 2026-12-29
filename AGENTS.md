@@ -644,9 +644,13 @@ la subida libera).
   `dispatch_standalone_shorts_daily`.
 - **Auto-resume:** cuando TODOS los canales activos bajan de
   `SHORT_DRAIN_FLOOR_PER_CHANNEL` (=3) nativos subibles (`type='native'`,
-  `status='generated'`, archivo en disco, sin `youtube_id`), el flag se apaga
+  `status='generated'`, archivo en disco, sin `youtube_id`, **y con marcador
+  ASR válido**), el flag se apaga
   solo y la fábrica vuelve a generar. Los slots `pending` acumulados siguen su
-  horario programado (sin ráfaga al reanudar).
+  horario programado (sin ráfaga al reanudar). El contador
+  (`_channel_queued_native_shorts`) solo cuenta lo que la válvula podría subir
+  de verdad: una cola de shorts sin certificado (dic-2026, 41 standalone)
+  congelaba el drenaje y hacía creer que el canal iba sobrado.
 - **Endpoints:** `GET /api/shorts/drain` (estado + cola por canal + ETA) y
   `PUT /api/shorts/drain` `{"enabled": bool}` (activar/desactivar).
 - **Cupo de subida:** la válvula usa `shorts_planning_config.shorts_native_per_day`

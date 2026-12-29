@@ -1564,6 +1564,9 @@ def migrate_v2(db_path: str = None):
     # ── v80: motor de ideas — targets por canal + limpieza de duplicados RSS ──
     _migrate_v80(conn, logger)
 
+    # ── v81: shorts.script_text (referencia de narración para re-verificar ASR) ──
+    _migrate_v81(conn, logger)
+
     conn.commit()
     conn.close()
     
@@ -13880,6 +13883,24 @@ def _migrate_v78(conn, logger):
             logger.debug("Migration v78 %s: %s", table, exc)
     conn.commit()
     logger.info("Migration v78: experiment cluster tag ready")
+
+
+def _migrate_v81(conn, logger):
+    """Idempotent v81 (dic 2026): ``shorts.script_text``.
+
+    Texto narrado del short, como referencia durable para re-verificar la pista
+    del MP4 (``narration_verify.verify_video_audio``) si el marcador ASR se
+    pierde. No es destructiva: columna nullable.
+    """
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info('shorts')")}
+        if cols and "script_text" not in cols:
+            conn.execute("ALTER TABLE shorts ADD COLUMN script_text TEXT")
+            logger.info("Migration v81: shorts.script_text added")
+    except sqlite3.OperationalError as exc:
+        logger.debug("Migration v81 shorts.script_text: %s", exc)
+    conn.commit()
+    logger.info("Migration v81: shorts script_text ready")
 
 
 def _migrate_v80(conn, logger):

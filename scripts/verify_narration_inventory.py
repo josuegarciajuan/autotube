@@ -33,7 +33,7 @@ from pipeline import narration_verify as nv  # noqa: E402
 from pipeline.audio_utils import media_duration  # noqa: E402
 
 LONGFORM_STATUSES = ("awaiting_upload", "uploaded_private", "validation_failed")
-SHORT_STATUSES = ("generated", "ready")
+SHORT_STATUSES = ("generated", "ready", "held")
 
 
 def resolve_db_path(value) -> Path:
@@ -285,6 +285,16 @@ def _release_short(conn: sqlite3.Connection, short_id: int, reason: str) -> None
         "OR error_message LIKE '%ASR%')",
         (short_id,),
     )
+    # Los cortados por el gate ASR quedan en 'held' (fuera de la válvula). Con
+    # certificado válido vuelven a la cola.
+    try:
+        conn.execute(
+            "UPDATE shorts SET status='generated' "
+            "WHERE id=? AND status='held' AND (youtube_id IS NULL OR youtube_id='')",
+            (short_id,),
+        )
+    except sqlite3.Error:
+        pass
     try:
         conn.execute(
             """UPDATE pipeline_alerts
