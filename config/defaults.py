@@ -1218,6 +1218,21 @@ VIRAL_MAX_AGE_DAYS = 29
 # Usa el mismo guardián que `_defer_if_off_niche` (token + semántico). Kill-switch.
 VIRAL_PRECHECK_NICHE = True
 
+# ── Discovery v2 (dic-2026): velocidad, umbral por edad y búsqueda más ancha ──
+# "velocity" = vistas/día × frescura (un vídeo de 200k en 5 días gana a uno de
+# 11M de hace 4 años). "views" = comportamiento legacy (vistas totales).
+VIRAL_SCORING = "velocity"
+# Vistas mínimas según la EDAD del vídeo (días). None = sin tope de edad.
+VIRAL_MIN_VIEWS_BY_AGE = ((30, 50_000), (180, 150_000), (730, 400_000), (None, 1_000_000))
+# Resultados por consulta en yt-dlp (antes 15: los top históricos copaban todo).
+VIRAL_DISCOVERY_RESULTS_PER_QUERY = 25
+# Segunda búsqueda por consulta ordenada por fecha de subida (ytsearchdate).
+VIRAL_DISCOVERY_DATE_SORT = True
+# Rotación determinista (día+canal) de las consultas para explorar el pool.
+VIRAL_QUERY_ROTATION = True
+# Sembrar consultas con títulos de ideas READY del motor multifuente.
+VIRAL_SEED_FROM_IDEAS = True
+
 # ── Planificación de fuente viral (Configuración de Programación) ──
 # viral_per_day: mínimo GARANTIZADO de long-forms virales por día para el canal.
 # viral_day_boost_weight: probabilidad (0-1) de que CADA slot restante por

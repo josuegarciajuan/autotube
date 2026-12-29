@@ -60,6 +60,18 @@ DEFAULT_MAX_QUERIES = 8
 DEFAULT_RESULTS_PER_QUERY = 15
 DEFAULT_MAX_CANDIDATES = 20
 
+# Discovery v2 (dic-2026): umbral de vistas según la EDAD del vídeo. Un vídeo
+# reciente con 50k vistas puede ser un buen candidato; uno de hace 2 años
+# necesita 1M. Antes se exigía 500k a todos y los top históricos (ya usados)
+# acaparaban los 20 huecos de la cola.
+DEFAULT_MIN_VIEWS_BY_AGE = (
+    (30, 50_000),
+    (180, 150_000),
+    (730, 400_000),
+    (None, 1_000_000),
+)
+DEFAULT_DISCOVERY_RESULTS_PER_QUERY = 25
+
 # ── Duration gate: reject short-form content (comedy/sketch/meme)
 # Documentary content is overwhelmingly >10 min. This replaces the
 # hardcoded comedy_channels blocklist with an objective, self-updating filter.
@@ -237,6 +249,18 @@ class YouTubeViralScraper(BaseScraper):
                 self.config, "VIRAL_MIN_DURATION_SEC", MIN_DOCUMENTARY_DURATION_SEC))
             self.require_verified_date = bool(getattr(
                 self.config, "VIRAL_REQUIRE_VERIFIED_DATE", False))
+            # ── Discovery v2 (dic-2026) ──
+            self.scoring_mode = str(
+                getattr(self.config, "VIRAL_SCORING", "velocity") or "velocity").lower()
+            self.min_views_by_age = tuple(
+                getattr(self.config, "VIRAL_MIN_VIEWS_BY_AGE", DEFAULT_MIN_VIEWS_BY_AGE)
+                or DEFAULT_MIN_VIEWS_BY_AGE)
+            self.results_per_query = int(getattr(
+                self.config, "VIRAL_DISCOVERY_RESULTS_PER_QUERY",
+                DEFAULT_DISCOVERY_RESULTS_PER_QUERY) or DEFAULT_DISCOVERY_RESULTS_PER_QUERY)
+            self.date_sort = bool(getattr(self.config, "VIRAL_DISCOVERY_DATE_SORT", True))
+            self.query_rotation = bool(getattr(self.config, "VIRAL_QUERY_ROTATION", True))
+            self.seed_from_ideas = bool(getattr(self.config, "VIRAL_SEED_FROM_IDEAS", True))
         else:
             self.min_views = DEFAULT_MIN_VIEWS
             self.max_age_days = DEFAULT_MAX_AGE_DAYS
@@ -244,6 +268,23 @@ class YouTubeViralScraper(BaseScraper):
             self.max_candidates = DEFAULT_MAX_CANDIDATES
             self.min_duration_sec = MIN_DOCUMENTARY_DURATION_SEC
             self.require_verified_date = False
+            self.scoring_mode = "velocity"
+            self.min_views_by_age = DEFAULT_MIN_VIEWS_BY_AGE
+            self.results_per_query = DEFAULT_DISCOVERY_RESULTS_PER_QUERY
+            self.date_sort = True
+            self.query_rotation = True
+            self.seed_from_ideas = True
+
+        # Umbral previo (antes de conocer la fecha) = el más bajo de la escalera.
+        self._min_views_prefilter = self.min_views
+        if self.scoring_mode == "velocity" and self.min_views_by_age:
+            try:
+                self._min_views_prefilter = min(
+                    int(mv) for _d, mv in self.min_views_by_age if mv)
+            except Exception:  # noqa: BLE001
+                self._min_views_prefilter = self.min_views
+        # IDs ya conocidos (raw_content viral): se excluyen ANTES de recortar.
+        self._known_ids: set[str] = set()
 
         # English keywords (pulled from channel config or viral_keywords module)
         self.keywords_eng: list[str] = []
@@ -505,7 +546,69 @@ class YouTubeViralScraper(BaseScraper):
 
     # ── YouTube discovery via yt-dlp ────────────────────────────
 
-    def _search_youtube(self, query: str, max_results: int = 15) -> list[dict]:
+    # ── Discovery v2: scoring por velocidad + umbral por edad ────
+
+    def _min_views_for_age_days(self, days: float | None) -> int:
+        """Vistas mínimas según la EDAD del candidato (días)."""
+        if self.scoring_mode != "velocity" or not self.min_views_by_age:
+            return int(self.min_views)
+        try:
+            for max_days, mv in self.min_views_by_age:
+                if max_days is None or days is None or float(days) <= float(max_days):
+                    return int(mv)
+        except Exception:  # noqa: BLE001
+            pass
+        return int(self.min_views)
+
+    def _viral_score(self, views, hours) -> float:
+        """Puntuación viral. ``velocity`` = vistas/día × frescura (v2).
+
+        ``views`` (legacy) = vistas totales, comportamiento anterior. Con
+        velocity, un vídeo de 200k en 5 días (40k/día) supera a uno de 11M de
+        hace 4 años (7.5k/día) — antes el top histórico acaparaba todo.
+        """
+        v = float(views or 0)
+        h = float(hours or 0)
+        if self.scoring_mode != "velocity":
+            return v
+        days = max(h / 24.0, 1.0)
+        if h < 168:
+            freshness = 1.0
+        elif h < 336:
+            freshness = 0.7
+        else:
+            freshness = 0.4
+        return v / days * freshness
+
+    def load_known_video_ids(self, db) -> set[str]:
+        """video_id de raw_content viral ya conocidos (cualquier canal/estado)."""
+        ids: set[str] = set()
+        if db is None:
+            return ids
+        try:
+            import re as _re
+            with db._connect() as conn:
+                rows = conn.execute(
+                    "SELECT url FROM raw_content WHERE source_mode = 'viral'"
+                ).fetchall()
+            for r in rows or []:
+                try:
+                    u = r["url"] if hasattr(r, "keys") else r[0]
+                except Exception:  # noqa: BLE001
+                    u = None
+                if not u:
+                    continue
+                m = _re.search(r"[?&]v=([A-Za-z0-9_-]{11})", str(u)) or \
+                    _re.search(r"youtu\.be/([A-Za-z0-9_-]{11})", str(u)) or \
+                    _re.search(r"/shorts/([A-Za-z0-9_-]{11})", str(u))
+                if m:
+                    ids.add(m.group(1))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] load_known_video_ids falló: %s", self.canal, exc)
+        return ids
+
+    def _search_youtube(self, query: str, max_results: int = 15,
+                        date_sort: bool = False) -> list[dict]:
         """Search YouTube with yt-dlp and extract metadata. No API quota used."""
         _slug = getattr(self, "slug", None) or getattr(self, "canal", None)
         if _is_managed_channel(_slug):
@@ -514,7 +617,8 @@ class YouTubeViralScraper(BaseScraper):
                 "debe delegarse al gateway (no se usa yt-dlp local)", _slug,
             )
             return []
-        ytdl_query = f"ytsearch{max_results}:{query}"
+        _prefix = "ytsearchdate" if date_sort else "ytsearch"
+        ytdl_query = f"{_prefix}{max_results}:{query}"
         results = []
 
         user_agent = random.choice(_USER_AGENTS)
@@ -714,8 +818,10 @@ class YouTubeViralScraper(BaseScraper):
                 view_count = int(view_count) if view_count.isdigit() else 0
             view_count = int(view_count)
 
-            # Skip videos with too few views
-            if view_count < self.min_views:
+            # Skip videos with too few views. Con scoring por velocidad el
+            # umbral definitivo depende de la edad (se aplica tras verificar la
+            # fecha); aquí solo un pre-filtro barato (el más bajo de la escalera).
+            if view_count < getattr(self, "_min_views_prefilter", self.min_views):
                 return None
 
             title = data.get("title", "") or ""
@@ -786,16 +892,10 @@ class YouTubeViralScraper(BaseScraper):
                 )
                 return None
 
-            # Provisional score: views-based, neutral for unverified dates
+            # Provisional score: velocidad (vistas/día × frescura) si la fecha
+            # es verificada; sin fecha, score neutro para el segundo pase.
             if date_verified:
-                viral_score = view_count / max(hours_since_pub, 1)
-                # Freshness bonus for verified dates
-                if hours_since_pub < 168:       # < 7 days
-                    viral_score *= 1.0
-                elif hours_since_pub < 336:      # 7-14 days
-                    viral_score *= 0.7
-                else:                            # 14+ days
-                    viral_score *= 0.4
+                viral_score = self._viral_score(view_count, hours_since_pub)
             else:
                 # No date = neutral score (views / 100 ≈ ~4-day equivalent).
                 # This keeps high-view candidates ranked high for second-pass
@@ -932,7 +1032,20 @@ class YouTubeViralScraper(BaseScraper):
                     formatted = fmt.format(kw)
                     if formatted not in queries and len(queries) < self.max_queries:
                         queries.append(formatted)
-        random.shuffle(queries)
+        if getattr(self, "query_rotation", False):
+            # Rotación determinista por día+canal: cada día se exploran
+            # consultas distintas del pool (antes random.shuffle sin semilla
+            # repetía / dejaba consultas sin usar de forma inconsistente).
+            try:
+                import hashlib as _hl
+                _seed = int(_hl.sha1(
+                    f"{datetime.now(timezone.utc).strftime('%Y%m%d')}|{self.slug}".encode()
+                ).hexdigest()[:8], 16)
+                random.Random(_seed).shuffle(queries)
+            except Exception:  # noqa: BLE001
+                random.shuffle(queries)
+        else:
+            random.shuffle(queries)
         return queries[:self.max_queries]
 
     def _discover_candidates(self, force_refresh: bool = False) -> list[dict]:
@@ -966,13 +1079,29 @@ class YouTubeViralScraper(BaseScraper):
 
         for i, query in enumerate(queries):
             logger.info("[%s] Query %d/%d: '%s'", self.canal, i + 1, len(queries), query)
-            raw_results = self._search_youtube(query, DEFAULT_RESULTS_PER_QUERY)
+            _n_results = int(getattr(self, "results_per_query", DEFAULT_RESULTS_PER_QUERY)
+                             or DEFAULT_RESULTS_PER_QUERY)
+            raw_results = self._search_youtube(query, _n_results)
+            if getattr(self, "date_sort", False):
+                # Segunda búsqueda ordenada por fecha de subida: alcanza vídeos
+                # recientes que la búsqueda por relevancia no muestra nunca.
+                raw_results = list(raw_results) + list(
+                    self._search_youtube(query, _n_results, date_sort=True) or [])
+                # _search_youtube ya rate-limita; la segunda pasada va seguida.
 
             for result in raw_results:
                 parsed = self._parse_ytdlp_result(result)
-                if parsed and parsed["video_id"] not in seen_ids:
-                    seen_ids.add(parsed["video_id"])
-                    all_candidates.append(parsed)
+                if not parsed:
+                    continue
+                _vid = parsed["video_id"]
+                # Excluir los YA CONOCIDOS antes de recortar: antes se ordenaba
+                # por vistas y se cortaba a max_candidates*2 ANTES de deduplicar
+                # → los 20 huecos los ocupaban siempre los mismos clásicos usados
+                # y nunca se alcanzaban vídeos nuevos.
+                if _vid in seen_ids or _vid in getattr(self, "_known_ids", set()):
+                    continue
+                seen_ids.add(_vid)
+                all_candidates.append(parsed)
 
             if len(all_candidates) >= self.max_candidates * 2:
                 break
@@ -1007,20 +1136,26 @@ class YouTubeViralScraper(BaseScraper):
                         discarded_count += 1
                         continue
 
+                    # Umbral de vistas según la EDAD (scoring por velocidad):
+                    # un vídeo de hace 2 años exige 1M; uno de hace 20 días 50k.
+                    _mv_min = self._min_views_for_age_days(hours / 24.0)
+                    if int(candidate.get("views") or 0) < _mv_min:
+                        logger.info(
+                            "[%s] descartado por vistas insuficientes para su edad "
+                            "(%s < %s en %.0f días): '%s'",
+                            self.canal, candidate.get("views"), _mv_min,
+                            hours / 24.0, candidate.get("title", "")[:50])
+                        discarded_count += 1
+                        continue
+
                     # Update candidate with real date
                     candidate["upload_date"] = real_date.strftime("%Y%m%d")
                     candidate["hours_since_pub"] = round(hours, 1)
                     candidate["date_verified"] = True
 
-                    # Re-score with real date
-                    if hours < 168:
-                        freshness = 1.0
-                    elif hours < 336:
-                        freshness = 0.7
-                    else:
-                        freshness = 0.4
+                    # Re-score with real date (velocity o views según modo)
                     candidate["viral_score"] = round(
-                        candidate["views"] / max(hours, 1) * freshness, 1
+                        self._viral_score(candidate["views"], hours), 1
                     )
 
                     tag = "✅" if hours <= self.max_age_days * 24 else "📦"
@@ -1044,8 +1179,9 @@ class YouTubeViralScraper(BaseScraper):
                         candidate.setdefault("hours_since_pub", -1)
                         verified.append(candidate)
 
-            # Sort by views descending — take best regardless of age
-            verified.sort(key=lambda x: x.get("views", 0), reverse=True)
+            # Ordena por señal: viral_score (velocidad) en v2; vistas en legacy.
+            _sort_field = "viral_score" if getattr(self, "scoring_mode", "views") == "velocity" else "views"
+            verified.sort(key=lambda x: x.get(_sort_field, 0), reverse=True)
             # Preservar también los que YA traían fecha verificada: antes
             # `all_candidates = verified` los descartaba al fusionar, reduciendo
             # el pool disponible (otra causa de fallback a original).
@@ -1067,8 +1203,9 @@ class YouTubeViralScraper(BaseScraper):
                                self.canal, self.max_age_days,
                                verified[0].get("title", "")[:60], verified[0].get("views", 0))
 
-        # Sort by views descending
-        all_candidates.sort(key=lambda x: x.get("views", 0), reverse=True)
+        # Ordena por viral_score (velocidad) o vistas según modo
+        _sort_field = "viral_score" if getattr(self, "scoring_mode", "views") == "velocity" else "views"
+        all_candidates.sort(key=lambda x: x.get(_sort_field, 0), reverse=True)
         top_candidates = all_candidates[:self.max_candidates]
 
         # Cache
@@ -1268,6 +1405,43 @@ class YouTubeViralScraper(BaseScraper):
         all_candidates: list[dict] = []
         strategy_results: dict[str, int] = {}
 
+        # Known ids: cualquier raw_content viral ya visto (cualquier canal/estado)
+        # se excluye en el parseo, antes de ordenar y recortar.
+        try:
+            self._known_ids = self.load_known_video_ids(db)
+            if self._known_ids:
+                logger.info("[%s] known viral ids: %d (se excluyen en el parseo)",
+                            self.canal, len(self._known_ids))
+        except Exception:  # noqa: BLE001
+            self._known_ids = set()
+
+        # ── Strategy 0 (v2): ideas READY del banco como consultas ──
+        if getattr(self, "seed_from_ideas", False) and db is not None:
+            try:
+                ch = db.get_channel_by_slug(self.slug) if hasattr(db, "get_channel_by_slug") else None
+                cid = int(ch["id"]) if ch else None
+                if cid:
+                    from pipeline.ideas.selector import ready_ideas
+                    from pipeline.ideas.store import IdeaStore
+                    _store = IdeaStore(getattr(db, "db_path", None))
+                    _queries: list[str] = []
+                    for it in ready_ideas(_store, cid, limit=8):
+                        t = (it.get("working_title") or it.get("title") or "").strip()
+                        if not t:
+                            continue
+                        _queries.append(f"{t} documentary")
+                        _queries.append(f"{t} explained")
+                    _queries = _queries[: self.max_queries]
+                    if _queries:
+                        logger.info("[%s] Strategy 0/6: ideas del banco (%d queries)",
+                                    self.canal, len(_queries))
+                        cand0 = self._discover_with_queries(_queries)
+                        all_candidates.extend(cand0)
+                        strategy_results["0_ideas"] = len(cand0)
+                        logger.info("[%s]   Strategy 0: %d candidates", self.canal, len(cand0))
+            except Exception as _e0:  # noqa: BLE001
+                logger.debug("[%s] Strategy 0 (ideas) no disponible: %s", self.canal, _e0)
+
         # ── Collect playlist keyword info ──
         pl_keywords = []
         try:
@@ -1420,6 +1594,8 @@ class YouTubeViralScraper(BaseScraper):
             vid = c.get("video_id", "")
             url = c.get("url", "")
             if not vid or vid in seen_vids:
+                continue
+            if vid in getattr(self, "_known_ids", set()):
                 continue
             # Check if already in DB (already used in another generation)
             if db and url:
