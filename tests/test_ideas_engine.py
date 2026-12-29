@@ -801,3 +801,105 @@ def test_no_ready_ideas_means_no_idea_items(store):
     from pipeline.ideas import selector
     assert selector.idea_content_items(store, 999, "canalX") == []
     assert selector.reserve_stats(store, 999)["ready"] == 0
+
+
+# ── 10. Dedup de ideas READY que el pipeline rechaza siempre (dic 2026) ──
+def _insert_idea(store, *, status="READY", channel_id=1,
+                 title="Why does helium escape a balloon overnight?",
+                 working_title=None, fingerprint=None, cluster_id=1):
+    """Inserta una idea con status dado sin depender del scoring (fecha)."""
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    fp = fingerprint or hashlib.sha1(title.encode()).hexdigest()[:24]
+    exp = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.upsert_idea({
+        "channel_id": channel_id, "cluster_id": cluster_id, "format": "long",
+        "source_key": "stackexchange", "title": title, "premise": title,
+        "angle": "angle", "summary": "resumen", "kind": "evergreen",
+        "working_title": working_title or title, "language_output": "es",
+        "language_source": "en", "score": 80.0, "score_version": "v1",
+        "score_coverage": 1.0, "features": {"R": 0.9}, "explanation": {},
+        "dossier": {"eval": {"ok": True}, "summary": "resumen"},
+        "status": status, "fingerprint": fp, "config_version": "v1",
+        "expiry_at": exp,
+    })
+
+
+def test_reject_idea_transitions_ready_to_rejected(store):
+    from pipeline.ideas import selector
+    idea_id = _insert_idea(store)
+    assert store.get_idea(idea_id)["status"] == "READY"
+    assert selector.reject_idea(store, idea_id, reason="TOPIC_CONSUMED",
+                                detail="match") is True
+    idea = store.get_idea(idea_id)
+    assert idea["status"] == "REJECTED"
+    assert idea["reject_reason"] == "TOPIC_CONSUMED"
+    # ya no se ofrece al pipeline
+    assert idea_id not in [i["idea_id"] for i in
+                           selector.idea_content_items(store, 1, "canalX", limit=5)]
+    # rechazar dos veces es idempotente (False la segunda)
+    assert selector.reject_idea(store, idea_id, reason="TOPIC_CONSUMED") is False
+
+
+def test_evaluate_skips_topic_already_consumed_without_llm(store, monkeypatch):
+    from pipeline.ideas import evaluate
+    idea_id = _insert_idea(store, status="SCORED")
+    ch = _channel(store)
+    called = {"n": 0}
+
+    def _boom(messages):
+        called["n"] += 1
+        return _fake_llm_payload(), None
+
+    monkeypatch.setattr(evaluate, "_topic_consumed_semantic",
+                        lambda *a, **k: (True, "tema publicado antes"))
+    out = evaluate.evaluate_idea(store, idea_id, ch, llm=_boom, http=_wiki_http())
+    assert out["status"] == "REJECTED" and out["reason"] == "TOPIC_CONSUMED"
+    assert called["n"] == 0  # no gastó LLM
+    assert store.get_idea(idea_id)["status"] == "REJECTED"
+
+
+def test_evaluate_dedup_real_path_with_consumed_topic(store):
+    """El dedup real (tokens contra consumed_topics) también rechaza."""
+    from pipeline.ideas import evaluate
+    title = "Why does helium escape a balloon overnight?"
+    idea_id = _insert_idea(store, status="SCORED", title=title)
+    ch = _channel(store)
+    with store.connect() as c:
+        c.execute(
+            "INSERT INTO consumed_topics (channel_id, topic_label, topic_norm, tokens_json, source) "
+            "VALUES (?,?,?,?,?)",
+            (1, title, title.lower(), None, "test"))
+    out = evaluate.evaluate_idea(store, idea_id, ch, llm=_fake_llm, http=_wiki_http())
+    assert out["status"] == "REJECTED" and out["reason"] == "TOPIC_CONSUMED"
+
+
+def test_selector_skips_ready_with_used_raw_content(store):
+    from pipeline.ideas import selector
+    idea_id = _insert_idea(store)
+    items = selector.idea_content_items(store, 1, "canalX", limit=5)
+    assert items and items[0]["idea_id"] == idea_id
+    with store.connect() as c:
+        c.execute("UPDATE raw_content SET used=1 WHERE id=?", (items[0]["id"],))
+    assert selector.idea_content_items(store, 1, "canalX", limit=5) == []
+    assert store.get_idea(idea_id)["status"] == "REJECTED"
+
+
+def test_demote_existing_ready_rejects_consumed(store, monkeypatch):
+    from pipeline.ideas import engine, evaluate
+    idea_id = _insert_idea(store)
+    ch = _channel(store)
+    monkeypatch.setattr(evaluate, "_topic_consumed_semantic",
+                        lambda *a, **k: (True, "repetido"))
+    demoted = engine._demote_existing_ready(store, ch)
+    assert demoted >= 1
+    idea = store.get_idea(idea_id)
+    assert idea["status"] == "REJECTED" and idea["reject_reason"] == "TOPIC_CONSUMED"
+
+
+def test_dedup_on_evaluate_kill_switch(monkeypatch):
+    from pipeline.ideas import evaluate
+    monkeypatch.setenv("IDEA_DEDUP_ON_EVALUATE", "false")
+    assert evaluate._dedup_on_evaluate_enabled() is False
+    monkeypatch.setenv("IDEA_DEDUP_ON_EVALUATE", "true")
+    assert evaluate._dedup_on_evaluate_enabled() is True

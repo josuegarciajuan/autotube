@@ -226,6 +226,51 @@ def cmd_ideas_recheck(args) -> None:
     _print(stats)
 
 
+def cmd_ideas_recheck_dedup(args) -> None:
+    """Revisa las READY contra el dedup semántico del pipeline (dry-run por defecto).
+
+    Las que el pipeline rechazaría por tema ya consumido pasan a REJECTED
+    (TOPIC_CONSUMED). Sin --apply solo informa.
+    """
+    from pipeline.ideas import selector as sel
+    from pipeline.ideas.store import IdeaStore
+    store = _store()
+    cid = _channel_id(args.channel) if args.channel else None
+    with store.connect() as conn:
+        q = ("SELECT i.id, i.channel_id, i.title, c.slug FROM idea_candidates i "
+             "LEFT JOIN channels c ON c.id = i.channel_id WHERE i.status='READY'")
+        params: list = []
+        if cid is not None:
+            q += " AND i.channel_id=?"
+            params.append(cid)
+        rows = [dict(r) for r in conn.execute(q, params).fetchall()]
+    from config.config_bridge import get_channel_config
+    from database.db_extended import ExtendedDatabase
+    dbx = ExtendedDatabase(store.db_path)
+    dups: list[dict] = []
+    for r in rows:
+        slug = r.get("slug")
+        if not slug:
+            continue
+        try:
+            cfg = get_channel_config(slug)
+            is_dup, match = dbx.is_topic_consumed_semantic(
+                int(r["channel_id"]), r.get("title") or "", config=cfg,
+                cross_channel=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"recheck-dedup idea {r['id']}: {exc}", file=sys.stderr)
+            continue
+        if is_dup:
+            dups.append({"idea_id": r["id"], "channel": slug,
+                         "title": (r.get("title") or "")[:80], "match": match})
+    if args.apply:
+        for d in dups:
+            sel.reject_idea(store, d["idea_id"], reason="TOPIC_CONSUMED",
+                            detail=str(d.get("match") or ""))
+    _print({"checked": len(rows), "duplicates": len(dups),
+            "applied": bool(args.apply), "items": dups[:50]})
+
+
 def _channel_id(slug: str | None):
     if not slug:
         return None
@@ -271,6 +316,8 @@ def main() -> None:
     ip = ii.add_parser("trace"); ip.add_argument("--video", type=int); ip.add_argument("--script", type=int)
     ip.set_defaults(func=cmd_ideas_trace)
     ip = ii.add_parser("recheck"); ip.add_argument("--channel"); ip.add_argument("--no-llm", action="store_true")
+    ip = ii.add_parser("recheck-dedup"); ip.add_argument("--channel"); ip.add_argument("--apply", action="store_true")
+    ip.set_defaults(func=cmd_ideas_recheck_dedup)
     ip.set_defaults(func=cmd_ideas_recheck)
 
     args = p.parse_args()

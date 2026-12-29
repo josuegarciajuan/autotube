@@ -126,13 +126,80 @@ def materialize_idea(store: IdeaStore, idea: dict, canal: str) -> Optional[int]:
     return row_id
 
 
+def reject_idea(store: IdeaStore, idea_id: int, reason: str = "TOPIC_CONSUMED",
+                detail: str = "") -> bool:
+    """Rechaza una idea que el pipeline descartó (p.ej. tema ya consumido).
+
+    Sin esto una idea READY rechazada por el dedup del pipeline seguía en READY
+    y se volvía a ofrecer en cada pasada (bucle READY → rechazo → READY:
+    «Sin guion: 5 candidatos rechazados (dedup=5)» en canal2, dic-2026).
+    """
+    if not idea_id:
+        return False
+    try:
+        with store.connect() as conn:
+            for from_state in ("READY", "RESERVED"):
+                cur = conn.execute(
+                    """UPDATE idea_candidates SET status='REJECTED', reject_reason=?,
+                       reserved_job_id=NULL, lease_until=NULL,
+                       updated_at=CURRENT_TIMESTAMP
+                       WHERE id=? AND status=?""",
+                    (reason[:64], int(idea_id), from_state))
+                if cur.rowcount > 0:
+                    conn.execute(
+                        "INSERT INTO idea_state_history (idea_id, from_state, to_state, reason) "
+                        "VALUES (?,?,?,?)",
+                        (int(idea_id), from_state, "REJECTED",
+                         (reason + (f": {detail[:120]}" if detail else ""))[:200]))
+                    return True
+    except sqlite3.Error as exc:  # noqa: BLE001
+        logger.debug("ideas selector: reject_idea falló: %s", exc)
+    return False
+
+
+def reject_used_ready_ideas(store: IdeaStore, channel_id: int | None = None) -> int:
+    """READY cuyo raw_content ya está marcado used=1 → REJECTED (red de seguridad)."""
+    rejected = 0
+    try:
+        q = """SELECT i.id FROM idea_candidates i
+                 JOIN raw_content rc ON rc.id = i.raw_content_id
+                WHERE i.status='READY' AND rc.used = 1"""
+        args: list = []
+        if channel_id is not None:
+            q += " AND i.channel_id=?"
+            args.append(int(channel_id))
+        with store.connect() as conn:
+            rows = conn.execute(q, args).fetchall()
+        for r in rows:
+            if reject_idea(store, r["id"], reason="TOPIC_CONSUMED", detail="raw_content used"):
+                rejected += 1
+    except sqlite3.Error as exc:  # noqa: BLE001
+        logger.debug("ideas selector: reject_used_ready_ideas falló: %s", exc)
+    return rejected
+
+
 def idea_content_items(store: IdeaStore, channel_id: int, canal: str, limit: int = 5) -> list[dict]:
     """Ideas READY convertidas en filas de ``raw_content`` (formato content_item)."""
+    try:
+        reject_used_ready_ideas(store, channel_id)
+    except Exception:  # noqa: BLE001
+        pass
     items: list[dict] = []
     for idea in ready_ideas(store, channel_id, limit=limit):
         rid = materialize_idea(store, idea, canal)
         if not rid:
             continue
+        # Si el raw_content ya se consumió (usado por otro guion), la idea no
+        # debe volver a ofrecerse: se rechaza y se sigue.
+        try:
+            with store.connect() as conn:
+                r = conn.execute("SELECT used FROM raw_content WHERE id=?", (rid,)).fetchone()
+            if r and r["used"]:
+                reject_idea(store, idea["id"], reason="TOPIC_CONSUMED",
+                            detail="raw_content used")
+                continue
+        except sqlite3.Error:
+            pass
         items.append({
             "id": rid, "source": f"idea:{idea.get('source_key') or 'engine'}",
             "url": f"idea://{idea['id']}", "title": idea.get("title") or "",
