@@ -1589,5 +1589,9 @@ IDEA_SEARCH_SEEDS = []
 IDEA_TARGETS = []
 IDEA_LANGUAGES_SOURCE = ["es", "en"]
 IDEA_LLM_DAILY_BUDGET_USD = 0.50
+# Dedup semántico del pipeline (embeddings + veto cruzado) al evaluar/promover
+# una idea. Evita marcar READY ideas que el pipeline rechazaría siempre
+# (bucle READY → dedup → READY, dic-2026). Kill-switch: IDEA_DEDUP_ON_EVALUATE=false.
+IDEA_DEDUP_ON_EVALUATE = True
 # Reddit: bloqueado (sin peticiones, sin mirrors ni proxy). No activar sin acceso legítimo.
 REDDIT_SOURCE_STATE = "blocked"

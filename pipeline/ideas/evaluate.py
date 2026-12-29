@@ -306,6 +306,41 @@ def _semantic_niche_ok(slug: str, text: str, db_path: str) -> tuple[bool, str]:
         return True, "error_failopen"
 
 
+def _dedup_on_evaluate_enabled() -> bool:
+    """Kill-switch: dedup semántico del pipeline aplicado al evaluar (default on)."""
+    raw = os.getenv("IDEA_DEDUP_ON_EVALUATE")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        from config.defaults import IDEA_DEDUP_ON_EVALUATE
+        return bool(IDEA_DEDUP_ON_EVALUATE)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _topic_consumed_semantic(channel_id, slug: str, text: str, db_path: str,
+                             cfg) -> tuple[bool, str | None]:
+    """Dedup semántico + veto cruzado (el MISMO que aplica phase_generate_script).
+
+    El motor ya deduplica por tokens al crear la idea, pero el pipeline rechaza
+    además por embeddings/cross-channel. Sin esta comprobación se marcaban READY
+    ideas que el pipeline rechazaba siempre (bucle READY → dedup → READY).
+    """
+    if channel_id is None or not slug:
+        return False, None
+    try:
+        from database.db_extended import ExtendedDatabase
+        from config.config_bridge import get_channel_config
+        _cfg = cfg or get_channel_config(slug)
+        dbx = ExtendedDatabase(db_path)
+        is_dup, matched = dbx.is_topic_consumed_semantic(
+            int(channel_id), text, config=_cfg, cross_channel=True)
+        return bool(is_dup), matched
+    except Exception as exc:  # noqa: BLE001 — fail-open (no bloquea evaluación)
+        logger.debug("ideas eval: dedup semántico falló: %s", exc)
+        return False, None
+
+
 # ── evaluación completa de una idea ────────────────────────────────
 def evaluate_idea(store: IdeaStore, idea_id: int, channel: dict, *,
                   http=None, llm=None) -> dict:
@@ -319,6 +354,19 @@ def evaluate_idea(store: IdeaStore, idea_id: int, channel: dict, *,
     items = store.idea_links(idea_id)
     prof = channel.get("profile") or {}
     slug = prof.get("slug") or channel.get("slug") or ""
+    cfg = channel.get("cfg")
+
+    # ── dedup semántico ANTES de gastar evaluación LLM ──
+    if _dedup_on_evaluate_enabled():
+        _title_dedup = idea.get("working_title") or idea.get("title") or ""
+        _dup, _match = _topic_consumed_semantic(
+            channel.get("channel_id") or idea.get("channel_id"), slug,
+            _title_dedup, store.db_path, cfg)
+        if _dup:
+            store.transition_idea(idea_id, idea.get("status"), "REJECTED",
+                                  "TOPIC_CONSUMED")
+            return {"status": "REJECTED", "changed": True,
+                    "reason": "TOPIC_CONSUMED", "match": _match}
 
     # ¿hay presupuesto? (el presupuesto cubre LLM; la evidencia es gratis)
     budget_ok = budget_left(store) > 0.001

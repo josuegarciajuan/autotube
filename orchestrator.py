@@ -919,6 +919,21 @@ class PipelineOrchestrator:
                         )
                         self._script_reject["dedup"] += 1
                         self.db.mark_content_used(content_item.get("id"))
+                        # La idea del banco que produjo este candidato se rechaza
+                        # también: si sigue READY se vuelve a ofrecer en cada
+                        # pasada (bucle READY → dedup → READY, canal2 dic-2026).
+                        if content_item.get("idea_id"):
+                            try:
+                                from pipeline.ideas import selector as _ideas_sel
+                                from pipeline.ideas.store import IdeaStore as _IdeaStore
+                                _ideas_sel.reject_idea(
+                                    _IdeaStore(), int(content_item["idea_id"]),
+                                    reason="TOPIC_CONSUMED",
+                                    detail=str(_dup_label or ""),
+                                )
+                            except Exception as _irj:  # noqa: BLE001
+                                logger.debug("[%s] reject_idea (dedup) falló: %s",
+                                             self.canal, _irj)
                         try:
                             self.db.bump_system_counter("topic_dedup_rejected")
                         except Exception:  # noqa: BLE001
@@ -948,6 +963,16 @@ class PipelineOrchestrator:
                     self.db.mark_content_used(content_item.get("id"))
                 except Exception as _mcu:
                     logger.warning(f"[{self.canal}] mark_content_used failed: {_mcu}")
+                if content_item.get("idea_id"):
+                    try:
+                        from pipeline.ideas import selector as _ideas_sel2
+                        from pipeline.ideas.store import IdeaStore as _IdeaStore2
+                        _ideas_sel2.reject_idea(
+                            _IdeaStore2(), int(content_item["idea_id"]),
+                            reason="RISK_FLAG", detail=content_item.get("source") or "")
+                    except Exception as _irj2:  # noqa: BLE001
+                        logger.debug("[%s] reject_idea (safety) falló: %s",
+                                     self.canal, _irj2)
                 continue
             # Tema seguro → generar guion con este item.
             break

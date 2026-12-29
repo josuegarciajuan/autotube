@@ -582,6 +582,25 @@ def _demote_existing_ready(store: IdeaStore, channel: dict) -> int:
                                   "LEGACY_UNVERIFIED")
             demoted += 1
             continue
+        # Tema ya consumido por el pipeline (dedup semántico + veto cruzado):
+        # una READY así se rechaza en el pipeline en cada pasada. Se retira ya.
+        try:
+            from pipeline.ideas.evaluate import (
+                _dedup_on_evaluate_enabled,
+                _topic_consumed_semantic,
+            )
+            if _dedup_on_evaluate_enabled():
+                _dup, _match = _topic_consumed_semantic(
+                    channel.get("channel_id"), slug,
+                    idea.get("working_title") or idea.get("title") or "",
+                    db_path, cfg)
+                if _dup:
+                    store.transition_idea(idea["id"], "READY", "REJECTED",
+                                          "TOPIC_CONSUMED")
+                    demoted += 1
+                    continue
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ideas: dedup de READY falló: %s", exc)
         try:
             cl_items = store.items_for_cluster(int(idea.get("cluster_id") or 0))
         except Exception:  # noqa: BLE001
