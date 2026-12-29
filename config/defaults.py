@@ -1213,6 +1213,10 @@ MARATHON_TITLE_REQUIREMENTS = [
 VIRAL_ENABLED = True
 VIRAL_CONTENT_MODE = "rewrite"
 VIRAL_MAX_AGE_DAYS = 29
+# Nicho ANTES de escribir guion (dic-2026): un candidato viral fuera de nicho se
+# descarta sin descargar/transcribir/generar (ahorra ~25 min de LLM por descarte).
+# Usa el mismo guardián que `_defer_if_off_niche` (token + semántico). Kill-switch.
+VIRAL_PRECHECK_NICHE = True
 
 # ── Planificación de fuente viral (Configuración de Programación) ──
 # viral_per_day: mínimo GARANTIZADO de long-forms virales por día para el canal.
