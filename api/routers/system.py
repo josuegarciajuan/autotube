@@ -351,6 +351,32 @@ def _generation_pause_status(db) -> dict:
     }
 
 
+@router.get("/system/script-routes")
+def get_script_routes(days: int = 7):
+    """Contador por día de la ruta/fuente que generó cada guion (dic-2026).
+
+    Claves: viral, viral_cascade, original, plus ``deferred:<motivo>``.
+    Lo escribe el orquestador en ``system_state["script_route_<YYYY-MM-DD>"]``.
+    """
+    from datetime import date, timedelta
+    db = get_db()
+    out = {}
+    try:
+        n = max(1, min(int(days or 7), 30))
+    except (TypeError, ValueError):
+        n = 7
+    for i in range(n):
+        day = (date.today() - timedelta(days=i)).isoformat()
+        raw = db.get_system_state(f"script_route_{day}")
+        if not raw:
+            continue
+        try:
+            out[day] = json.loads(raw)
+        except Exception:
+            out[day] = {"raw": raw}
+    return {"days": out}
+
+
 @router.get("/system/generation-pause")
 def get_generation_pause():
     """Estado de la pausa de generación (solo creación; subidas intactas)."""

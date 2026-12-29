@@ -167,3 +167,26 @@ def test_viral_branch_cascade_result_returned_as_is(monkeypatch):
         _record_selection_provenance=lambda r, route: None,
     )
     assert orchestrator.PipelineOrchestrator.phase_generate_script(stub) is res
+
+
+def test_record_script_route_counts_per_day():
+    """F6: contador por día de la ruta/fuente del guion."""
+    import json
+
+    class _Db:
+        def __init__(self):
+            self.state = {}
+
+        def get_system_state(self, k):
+            return self.state.get(k)
+
+        def set_system_state(self, k, v):
+            self.state[k] = v
+
+    stub = SimpleNamespace(canal="canal2", db=_Db(),
+                           _ranking_day_key=lambda: "2026-12-29")
+    orchestrator.PipelineOrchestrator._record_script_route(stub, "viral")
+    orchestrator.PipelineOrchestrator._record_script_route(stub, "viral")
+    orchestrator.PipelineOrchestrator._record_script_route(stub, "deferred:niche")
+    data = json.loads(stub.db.state["script_route_2026-12-29"])
+    assert data == {"viral": 2, "deferred:niche": 1}
