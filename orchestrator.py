@@ -628,7 +628,24 @@ class PipelineOrchestrator:
 
         if self.source_mode == "viral":
             _res = self._phase_generate_script_viral(start)
+            if _res is not None and getattr(self, "_viral_cascade_result", False):
+                # La cascada (ideas → original → demanda) ya pasó por la ruta
+                # original completa: ranking, guards, dedup, safety y provenance.
+                self._viral_cascade_result = False
+                return _res
             if self._defer_if_off_niche(_res):
+                # Guion viral escrito pero fuera de nicho. Antes se difería y se
+                # perdía el trabajo; ahora se intenta UNA cascada a ideas/original
+                # (si quedan fuentes) antes de diferir.
+                if not getattr(self, "_viral_cascade_used", False):
+                    self._script_deferred = False
+                    logger.warning(
+                        "[%s] guion viral fuera de nicho — cascada a ideas/original",
+                        self.canal)
+                    _cascade = self._viral_fallback_to_original(start)
+                    if _cascade is not None:
+                        return _cascade
+                    self._script_deferred = True
                 return None
             self._record_selection_provenance(_res, route="viral")
             return _res
@@ -1187,6 +1204,7 @@ class PipelineOrchestrator:
         """F3/F4: registra por qué se eligió el tema (auditable, fail-open)."""
         if not result or self.db is None:
             return
+        route = getattr(self, "_provenance_route_override", None) or route
         try:
             cid = self._get_channel_id()
             topic = ""
@@ -1566,6 +1584,66 @@ class PipelineOrchestrator:
         except Exception:  # noqa: BLE001
             return candidates[0]
 
+    def _viral_candidate_niche_ok(self, title: str, description: str = "") -> tuple[bool, str]:
+        """¿El candidato viral encaja con el nicho ANTES de gastar guion?
+
+        Mismo guardián que ``_defer_if_off_niche`` (token + semántico
+        fail-closed para participantes) pero sobre el título/descripción del
+        candidato, no sobre el guion ya escrito. Un candidato off-niche se
+        descarta sin descargar, transcribir ni escribir guion (dic-2026:
+        'The Rise of the Roman Empire' en Anomalías Médicas costó ~25 min de LLM
+        para acabar diferido). Fail-open si el guard no está activo.
+        """
+        try:
+            if not bool(getattr(self.config, "VIRAL_PRECHECK_NICHE", True)):
+                return True, "disabled"
+        except Exception:  # noqa: BLE001
+            pass
+        text = f"{title or ''} {description or ''}".strip()
+        if not text:
+            return True, "empty"
+        try:
+            from config.growth_experiment import is_participant as _is_gp
+            participant = bool(_is_gp(self.canal))
+        except Exception:  # noqa: BLE001
+            participant = False
+        strict = bool(getattr(self.config, "NICHE_GUARD_STRICT", False))
+        if not strict and not participant:
+            return True, "guard_off"
+        if strict:
+            try:
+                from pipeline.niche_guard import is_on_niche
+                if not is_on_niche(text, self.config):
+                    return False, "token_off_niche"
+            except Exception:  # noqa: BLE001
+                pass
+        if participant:
+            try:
+                ev = self._semantic_niche_eval(text[:400])
+                if ev.get("applied") and not ev.get("allowed"):
+                    if ev.get("reason") == "clasificador_fallo":
+                        # Sin clasificador no se descarta: se decide al final.
+                        return True, "classifier_failed"
+                    return False, f"semantic_off_niche:{ev.get('reason') or ''}"
+            except Exception as _ev_exc:  # noqa: BLE001
+                logger.debug("[%s] viral pre-check nicho error (fail-open): %s",
+                             self.canal, _ev_exc)
+        return True, "ok"
+
+    def _discard_viral_candidate(self, viral_content: dict, reason: str) -> None:
+        """Marca un candidato viral off-niche como consumido (no se reofrece)."""
+        try:
+            if viral_content and int(viral_content.get("id") or 0) > 0:
+                self.db.mark_content_used(viral_content["id"])
+        except Exception as _du:  # noqa: BLE001
+            logger.debug("[%s] no se pudo marcar candidato viral usado: %s",
+                         self.canal, _du)
+        logger.warning(
+            "[%s] candidato viral descartado antes del guion (fuera de nicho, %s): '%s'",
+            self.canal, reason,
+            str((viral_content or {}).get("viral_original_title")
+                or (viral_content or {}).get("title") or "")[:70])
+
     def _phase_generate_script_viral(self, start: float) -> Optional[dict]:
         """Generate script from a viral mirror candidate — two-phase approach.
 
@@ -1589,6 +1667,14 @@ class PipelineOrchestrator:
                 logger.info("[%s] Using explicit viral candidate #%d: '%s'",
                             self.canal, viral_content["id"],
                             viral_content.get("viral_original_title", "")[:60])
+                # Guardián de nicho ANTES de escribir guion (OEM/participantes).
+                _nik_ok, _nik_why = self._viral_candidate_niche_ok(
+                    viral_content.get("title") or viral_content.get("viral_original_title") or "",
+                    viral_content.get("text") or viral_content.get("viral_original_description") or "")
+                if not _nik_ok:
+                    self._discard_viral_candidate(viral_content, _nik_why)
+                    viral_content = None
+                    self.viral_candidate_id = None
             else:
                 logger.warning("[%s] Explicit candidate #%d not found or not viral",
                                self.canal, self.viral_candidate_id)
@@ -1598,13 +1684,23 @@ class PipelineOrchestrator:
         if not viral_content:
             candidates = self.db.get_viral_candidates(self.canal, limit=6)
             if candidates:
-                viral_content = self._pick_viral_candidate(candidates)
-                self.viral_candidate_id = viral_content["id"]
-                logger.info("[%s] Fast path: DB candidate #%d '%s' (score=%.1f, views=%d)",
-                            self.canal, viral_content["id"],
-                            viral_content.get("viral_original_title", "")[:60],
-                            viral_content.get("viral_score", 0),
-                            viral_content.get("viral_views", 0))
+                _kept: list[dict] = []
+                for _c in candidates:
+                    _ok, _why = self._viral_candidate_niche_ok(
+                        _c.get("title") or _c.get("viral_original_title") or "",
+                        _c.get("text") or _c.get("viral_original_description") or "")
+                    if _ok:
+                        _kept.append(_c)
+                    else:
+                        self._discard_viral_candidate(_c, _why)
+                if _kept:
+                    viral_content = self._pick_viral_candidate(_kept)
+                    self.viral_candidate_id = viral_content["id"]
+                    logger.info("[%s] Fast path: DB candidate #%d '%s' (score=%.1f, views=%d)",
+                                self.canal, viral_content["id"],
+                                viral_content.get("viral_original_title", "")[:60],
+                                viral_content.get("viral_score", 0),
+                                viral_content.get("viral_views", 0))
 
         # A3 — Broad discovery: run multi-strategy search on-demand
         if not viral_content:
@@ -1647,6 +1743,17 @@ class PipelineOrchestrator:
                             candidate.get("title", "")[:70],
                             candidate.get("viral_score", 0),
                             candidate.get("views", 0))
+
+                # Nicho ANTES de descargar/transcribir/escribir guion (0 coste LLM
+                # si el tema es off-niche; caso 'Roman Empire' en canal5).
+                _c_ok, _c_why = self._viral_candidate_niche_ok(
+                    candidate.get("title") or "",
+                    candidate.get("description") or "")
+                if not _c_ok:
+                    logger.warning(
+                        "[%s] candidato viral #%d '%s' descartado antes de procesar (%s)",
+                        self.canal, attempt, str(candidate.get("title") or "")[:70], _c_why)
+                    continue
 
                 try:
                     processed = scraper.process_candidate(candidate)
@@ -1823,56 +1930,49 @@ class PipelineOrchestrator:
         return result
 
     def _viral_fallback_to_original(self, start: float) -> Optional[dict]:
-        """Ultimate fallback: switch to original mode with explicit warning."""
+        """Cascada viral → ideas READY → original → demanda.
+
+        Antes este fallback cogía sólo ``get_unused_content`` y llamaba al
+        generador directamente (sin ideas del banco, ni ranking, ni guards,
+        ni dedup, ni safety). Ahora reutiliza la ruta original COMPLETA:
+        ``phase_generate_script()`` con ``source_mode='original'`` inyecta el
+        banco de ideas READY (si el motor está en ``on``), y aplica ranking,
+        niche-guard, dedup, content_safety y provenance. Si no hay ideas,
+        la misma ruta cae a contenido original y a demanda.
+        """
+        if getattr(self, "_viral_cascade_used", False):
+            logger.warning("[%s] viral cascada recursiva bloqueada", self.canal)
+            return None
         logger.warning(
             "[%s] ⚠ VIRAL FALLBACK: No viral candidates found after exhaustive search. "
-            "Switching to original mode as last resort.", self.canal
+            "Switching to original mode (ideas → original → demand) as last resort.", self.canal
         )
-        # Traza durable para poder medir cuántos slots virales caen a original.
+        # Traza durable para poder medir cuántos slots virales caen a la cascada.
         try:
             self.db.log_pipeline(
                 self.canal, "script", "warning",
-                "viral_fallback: sin candidatos virales viables; se generó original",
+                "viral_fallback: sin candidatos virales viables; cascada a ideas/original",
             )
         except Exception:
             pass
         self.source_mode = "original"
         self._emit_progress(15, "script",
-                            "⚠ Sin candidatos virales — generando guion original con IA...")
-        # ── Fase 4: el fallback viral→original también ordena por señales ──
+                            "⚠ Sin candidatos virales — generando con ideas/original...")
+        self._viral_cascade_used = True
+        self._viral_cascade_result = False
+        prev_override = getattr(self, "_provenance_route_override", None)
+        self._provenance_route_override = "viral_cascade"
         try:
-            _pool = max(5, min(30, int(getattr(
-                self.config, "TOPIC_RANKING_POOL_SIZE", 12) or 12)))
-        except (TypeError, ValueError):
-            _pool = 12
-        content_items = self.db.get_unused_content(canal=self.canal, limit=_pool)
-        if not content_items:
-            logger.error("[%s] No original content available either — pipeline cannot continue", self.canal)
+            _res = self.phase_generate_script()
+            if _res is not None:
+                self._viral_cascade_result = True
+            return _res
+        except Exception as _cascade_exc:  # noqa: BLE001
+            logger.warning("[%s] viral cascada error: %s", self.canal, _cascade_exc)
             return None
-        try:
-            from pipeline.topic_demand import rank_labels
-            from pipeline.topic_ranking import is_disabled, rank_candidates
-            if not is_disabled(self.db, self.config):
-                _labels = [(ci.get("title") or ci.get("text") or "")[:120]
-                           for ci in content_items]
-                _pillars, _usage = self._pillar_context()
-                _ranked = rank_candidates(
-                    content_items,
-                    cfg=self.config,
-                    demand_scores={lbl: sc for lbl, sc in rank_labels(_labels)},
-                    recent_texts=self._recent_topic_texts(),
-                    day_key=self._ranking_day_key(),
-                    channel_slug=self.canal,
-                    route="viral_fallback",
-                    pillars=_pillars,
-                    pillar_usage=_usage,
-                )
-                self._last_ranking = _ranked
-                content_items = [r.source_item for r in _ranked]
-        except Exception as _rk_exc:  # noqa: BLE001
-            logger.warning("[%s] viral_fallback ranking error (fail-open): %s",
-                           self.canal, _rk_exc)
-        return self.script_gen.generate(content_items[0])
+        finally:
+            self._viral_cascade_used = False
+            self._provenance_route_override = prev_override
 
     def _phase_generate_script_marathon(self, start: float) -> Optional[dict]:
         """Generate a long-form ~1h marathon script with deep content.
