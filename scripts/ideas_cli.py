@@ -316,9 +316,9 @@ def main() -> None:
     ip = ii.add_parser("trace"); ip.add_argument("--video", type=int); ip.add_argument("--script", type=int)
     ip.set_defaults(func=cmd_ideas_trace)
     ip = ii.add_parser("recheck"); ip.add_argument("--channel"); ip.add_argument("--no-llm", action="store_true")
+    ip.set_defaults(func=cmd_ideas_recheck)
     ip = ii.add_parser("recheck-dedup"); ip.add_argument("--channel"); ip.add_argument("--apply", action="store_true")
     ip.set_defaults(func=cmd_ideas_recheck_dedup)
-    ip.set_defaults(func=cmd_ideas_recheck)
 
     args = p.parse_args()
     args.func(args)
