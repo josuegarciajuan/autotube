@@ -124,6 +124,23 @@ Responde SOLO con un JSON array de {count} objetos."""
     return _fallback_topics_from_niche(ch_config, count=count)
 
 
+def _standalone_script_text(script: dict | None) -> str:
+    """Texto narrado (referencia para una re-verificación ASR futura).
+
+    El SRT temporal se borra al encolar; sin esta referencia no se podría
+    re-verificar la pista del MP4 si el marcador se perdiera (caso dic-2026).
+    """
+    try:
+        bloques = (script or {}).get("bloques") or []
+        partes = [
+            str(b.get("texto") or "").strip()
+            for b in bloques if isinstance(b, dict)
+        ]
+        return " ".join(p for p in partes if p)[:20000]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _render_shorts_dist_aware(assets, audio_path, output_path, audio_duration,
                               srt_path, scene_ranges, max_duration_sec=None):
     """Renderiza el short en la flota si `AUTOTUBE_DIST_SHORTS` está activo; si no
@@ -343,22 +360,20 @@ def run_standalone_short(
             render_path, max_duration_sec=_max_duration,
             expected_duration_sec=tts_result.get("duration_sec"),
         )
-        try:
-            from pipeline.narration_verify import link_marker_to_video
-            if not link_marker_to_video(audio_path, render_path):
-                logger.error(
-                    "[standalone] No valid narration marker for %s — upload will be held",
-                    render_path,
-                )
-        except Exception as _mk_exc:
-            logger.warning("[standalone] Could not link narration marker: %s", _mk_exc)
+        # El marcador ASR (certificado de narración) se enlaza al FICHERO FINAL,
+        # no al render temporal: en la cola unificada el render se MUEVE a
+        # output/videos/shorts/standalone_*.mp4 y el sidecar se quedaba atrás y
+        # se borraba con el temp dir → el 100 % de los standalone quedaba
+        # retenido por el gate ASR al subir (dic-2026).
+        from pipeline import narration_verify as _nv_so
 
-        # ── Cola unificada (ago 2026): generate_only → status='generated' ──
-        # El standalone renderizado se mueve a la cola de shorts (SIN subir);
-        # la válvula de goteo (_upload_queued_shorts) lo despachará respetando
-        # todos los topes. Además registra el short en la tabla `shorts` (antes
-        # los standalone subidos ni siquiera se registraban aquí).
         if generate_only:
+            if not _nv_so.has_valid_audio_marker(audio_path):
+                logger.error(
+                    "[standalone] %s: audio sin certificado ASR válido — short no encolado",
+                    channel_slug,
+                )
+                return None
             import shutil as _shutil_so
             import sqlite3 as _sql_so
             import time as _time_so
@@ -368,18 +383,59 @@ def run_standalone_short(
             _out_dir.mkdir(parents=True, exist_ok=True)
             _final = _out_dir / f"standalone_{channel_slug}_{int(_time_so.time())}.mp4"
             _shutil_so.move(str(render_path), str(_final))
+            # Certificado al fichero final (fingerprint del mp4 movido) + copia
+            # de subtítulos junto al vídeo para poder re-verificar por pista.
+            try:
+                _nv_so.link_marker_to_video(audio_path, _final)
+            except Exception as _mk_exc:  # noqa: BLE001
+                logger.warning("[standalone] link_marker_to_video falló: %s", _mk_exc)
+            _srt_src = Path(str(srt_path))
+            if _srt_src.exists():
+                try:
+                    _shutil_so.copy2(
+                        str(_srt_src), str(_out_dir / f"{_final.stem}_subtitles.srt")
+                    )
+                except Exception as _srt_exc:  # noqa: BLE001
+                    logger.warning("[standalone] no se pudo copiar el SRT: %s", _srt_exc)
+            if not _nv_so.has_valid_video_marker(_final):
+                logger.error(
+                    "[standalone] %s: sin certificado ASR válido en %s — short no encolado",
+                    channel_slug, _final.name,
+                )
+                try:
+                    with _sql_so.connect(str(_DBP_SO), timeout=30) as _conn_f:
+                        _conn_f.execute(
+                            """INSERT INTO shorts
+                               (channel_id, type, title, hook_title, hook_text, topic,
+                                duration, status, file_path, error_message)
+                               VALUES (?, 'native', ?, ?, ?, ?, ?, 'failed', ?, ?)""",
+                            (
+                                channel_id,
+                                (script.get("titulo") or script.get("title") or "Short")[:100],
+                                (script.get("titulo") or script.get("title") or "Short")[:60],
+                                (script.get("hook_text") or script.get("hook") or "")[:100],
+                                (topic.get("tema") or topic.get("title") or "")[:200],
+                                render_meta["duration_sec"], str(_final),
+                                "narración sin verificación ASR al generar",
+                            ),
+                        )
+                        _conn_f.commit()
+                except Exception:  # noqa: BLE001
+                    pass
+                return None
 
             _title = (script.get("titulo") or script.get("title") or "Short")[:100]
             _hook = (script.get("hook_text") or script.get("hook") or "")[:100]
             _topic = (topic.get("tema") or topic.get("title") or "")[:200]
+            _script_text = _standalone_script_text(script)
             with _sql_so.connect(str(_DBP_SO), timeout=30) as _conn_so:
                 cur = _conn_so.execute(
                     """INSERT INTO shorts
                        (channel_id, type, title, hook_title, hook_text, topic,
-                        duration, status, file_path)
-                       VALUES (?, 'native', ?, ?, ?, ?, ?, 'generated', ?)""",
+                        duration, status, file_path, script_text)
+                       VALUES (?, 'native', ?, ?, ?, ?, ?, 'generated', ?, ?)""",
                     (channel_id, _title, _title[:60], _hook, _topic,
-                     render_meta["duration_sec"], str(_final)),
+                     render_meta["duration_sec"], str(_final), _script_text),
                 )
                 _short_id_so = cur.lastrowid
                 if niche_meta:
@@ -427,6 +483,17 @@ def run_standalone_short(
             return _short_id_so
 
         # ── Upload (legacy inmediato, solo si generate_only=False) ──
+        # El certificado ASR va al render antes de subir (fail-closed).
+        try:
+            _nv_so.link_marker_to_video(audio_path, render_path)
+        except Exception as _mk_up:  # noqa: BLE001
+            logger.warning("[standalone] link_marker_to_video (upload) falló: %s", _mk_up)
+        if not _nv_so.has_valid_video_marker(render_path):
+            logger.error(
+                "[standalone] %s: sin certificado ASR válido — no se sube",
+                channel_slug,
+            )
+            return None
         # _phase_upload_short(script, video_path) — el título sale del script,
         # no se pasan kwargs extra (bug previo: 'short_content'/'render_path'/
         # 'target_upload_at' no existían en la firma → TypeError).

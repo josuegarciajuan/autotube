@@ -32,11 +32,22 @@ CREATE TABLE IF NOT EXISTS system_state (
 """
 
 
+def _valid_short_file(tmp_path, name: str) -> str:
+    """Crea un mp4 falso con marcador ASR válido (el contador del drenaje
+    solo cuenta lo que la válvula podría subir de verdad)."""
+    from pipeline.narration_verify import mark_video_validated
+    p = tmp_path / name
+    p.write_bytes(b"fake-mp4")
+    mark_video_validated(p)
+    return str(p)
+
+
 def _mkdb(tmp_path, queued_by_channel: dict):
     """Build a temp DB with channels and queued native shorts rows.
 
     queued_by_channel: {channel_id: (slug, n_queued_native)} — se insertan
-    `n_queued_native` shorts native 'generated' con archivo para ese canal.
+    `n_queued_native` shorts native 'generated' con archivo (y certificado
+    ASR válido) para ese canal.
     """
     path = tmp_path / "drain.db"
     init_db(str(path))
@@ -86,10 +97,11 @@ def _mkdb(tmp_path, queued_by_channel: dict):
                 (cid, slug, slug, "{}"),
             )
             for i in range(n):
+                fp = _valid_short_file(tmp_path, f"drain-{cid}-{i}.mp4")
                 conn.execute(
                     "INSERT INTO shorts (channel_id, type, title, status, file_path) "
                     "VALUES (?, 'native', ?, 'generated', ?)",
-                    (cid, f"short-{cid}-{i}", f"/tmp/drain-{cid}-{i}.mp4"),
+                    (cid, f"short-{cid}-{i}", fp),
                 )
     return ExtendedDatabase(str(path))
 
@@ -107,8 +119,9 @@ def _point_db_path(tmp_path, monkeypatch):
     yield
 
 
-def test_backlog_solo_nativos_subibles(tmp_path, _point_db_path):
+def test_backlog_solo_nativos_subibles(tmp_path, _point_db_path, monkeypatch):
     """El backlog ignora standalone y shorts sin archivo / ya subidos."""
+    monkeypatch.setenv("NARRATION_INTEGRITY_GATE", "true")
     path = tmp_path / "drain.db"
     init_db(str(path))
     with sqlite3.connect(str(path)) as conn:
@@ -134,12 +147,23 @@ def test_backlog_solo_nativos_subibles(tmp_path, _point_db_path):
             "INSERT INTO channels (id,name,slug,config_json,active) "
             "VALUES (1,'a','canalA','{}',1)"
         )
-        # 2 nativos subibles
+        # 2 nativos subibles (archivo + certificado ASR válido)
         for i in range(2):
+            fp = _valid_short_file(tmp_path, f"x-{i}.mp4")
             conn.execute(
                 "INSERT INTO shorts (channel_id,type,status,file_path) "
-                "VALUES (1,'native','generated','/tmp/x.mp4')"
+                "VALUES (1,'native','generated',?)",
+                (fp,),
             )
+        # 1 native generado SIN certificado ASR -> no debe contar (la válvula
+        # lo retendría: no está drenando nada)
+        p_nomarker = tmp_path / "nomarker.mp4"
+        p_nomarker.write_bytes(b"fake-mp4")
+        conn.execute(
+            "INSERT INTO shorts (channel_id,type,status,file_path) "
+            "VALUES (1,'native','generated',?)",
+            (str(p_nomarker),),
+        )
         # 1 standalone generated (no subible por válvula) -> no debe contar
         conn.execute(
             "INSERT INTO shorts (channel_id,type,status,file_path) "
