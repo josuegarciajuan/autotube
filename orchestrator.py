@@ -1200,11 +1200,30 @@ class PipelineOrchestrator:
             logger.debug("[%s] pillar context unavailable: %s", self.canal, exc)
             return [], {}
 
+    def _record_script_route(self, route: str) -> None:
+        """Cuenta por día la ruta/fuente que produjo (o difirió) el guion (F6)."""
+        try:
+            import json as _json_route
+            day = self._ranking_day_key()
+            key = f"script_route_{day}"
+            cur = self.db.get_system_state(key) or "{}"
+            try:
+                data = _json_route.loads(cur) if cur else {}
+            except Exception:  # noqa: BLE001
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data[route] = int(data.get(route, 0)) + 1
+            self.db.set_system_state(key, _json_route.dumps(data, ensure_ascii=False))
+        except Exception as _rr:  # noqa: BLE001
+            logger.debug("[%s] script route counter falló: %s", getattr(self, "canal", "?"), _rr)
+
     def _record_selection_provenance(self, result, route: str) -> None:
         """F3/F4: registra por qué se eligió el tema (auditable, fail-open)."""
         if not result or self.db is None:
             return
         route = getattr(self, "_provenance_route_override", None) or route
+        self._record_script_route(route)
         try:
             cid = self._get_channel_id()
             topic = ""
@@ -1461,6 +1480,7 @@ class PipelineOrchestrator:
                 )
                 self._emit_niche_defer_alert("tema fuera de nicho (semántico)")
                 self._script_deferred = True
+                self._record_script_route("deferred:niche")
                 return True
             if decision == "off_niche":
                 self._niche_decision = "off_niche"
@@ -1471,6 +1491,7 @@ class PipelineOrchestrator:
                 )
                 self._emit_niche_defer_alert("tema fuera de nicho")
                 self._script_deferred = True
+                self._record_script_route("deferred:niche")
                 return True
             sem_decision = str(sem.get("decision") or "on_niche")
             decision = "stretch" if (
@@ -1496,6 +1517,7 @@ class PipelineOrchestrator:
             self.canal, decision, self._niche_score, str(title)[:90])
         self._emit_niche_defer_alert("tema fuera de nicho")
         self._script_deferred = True
+        self._record_script_route("deferred:niche")
         return True
 
     def _get_viral_scraper(self):
