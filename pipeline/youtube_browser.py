@@ -1423,49 +1423,87 @@ class YouTubeBrowser:
             human_delay(2.0, 4.0, "endscreen: post-overlay")
 
             # -- Enter edit mode if needed --
-            edit_clicked = self._enter_edit_mode(page)
-            logger.info("[ES] Edit mode entry: %s", "clicked" if edit_clicked else "not needed")
+            edit_ready = self._enter_edit_mode(page)
+            if not edit_ready:
+                logger.error("[ES] Aborting: could not enter or confirm end screen edit mode")
+                page.close()
+                return False
+            logger.info("[ES] Edit mode ready")
             human_delay(2.0, 4.0, "endscreen: edit mode settle")
 
             # -- Check if end screens already exist --
             existing = self._check_existing_elements(page)
             logger.info("[ES] Existing end screen elements found: %d", existing)
-            if existing > 0:
+            if existing >= 2:
                 logger.info("[ES] Video %s: %d end screen elements already exist — verifying save", video_id, existing)
                 # Still try to ensure save if there are unsaved changes
                 if self._has_save_button(page):
                     logger.info("[ES] Save button visible — saving pending changes")
-                    return self._click_save(page, video_id)
+                    return self._click_save(page, video_id, min_elements=2)
                 logger.info("[ES] No save needed — elements already saved")
                 page.close()
                 return True
+            if existing == 1:
+                logger.error(
+                    "[ES] Aborting: only 1 end screen element found (expected Suscribirse + Vídeo); "
+                    "not marking success"
+                )
+                page.close()
+                return False
 
             # -- Add "Suscribirse" element --
             human_delay(1.0, 2.5, "endscreen: open menu for subscribe")
             logger.info("[ES] Clicking 'Add element' button (subscribe)")
-            self._click_add_button(page)
+            if not self._click_add_button(page):
+                logger.error("[ES] Aborting: add-element button not found/clickable for 'Suscribirse'")
+                page.close()
+                return False
             human_delay(1.5, 3.0, "endscreen: menu open")
             logger.info("[ES] Selecting 'Suscribirse' from menu")
-            self._click_menu_item(page, "Suscribirse")
-            logger.info("[ES] 'Suscribirse' element added")
+            if not self._click_menu_item(page, "Suscribirse"):
+                logger.error("[ES] Aborting: menu item 'Suscribirse' not found in add-element menu")
+                page.close()
+                return False
+            logger.info("[ES] 'Suscribirse' element clicked")
             human_delay(2.0, 4.0, "endscreen: subscribe added")
 
             # -- Add "Vídeo" element --
             human_delay(1.0, 2.5, "endscreen: open menu for video")
             logger.info("[ES] Clicking 'Add element' button (video)")
-            self._click_add_button(page)
+            if not self._click_add_button(page):
+                logger.error("[ES] Aborting: add-element button not found/clickable for 'Vídeo'")
+                page.close()
+                return False
             human_delay(1.5, 3.0, "endscreen: menu open for video")
             logger.info("[ES] Selecting 'Vídeo' from menu")
-            self._click_menu_item(page, "Vídeo")
+            if not self._click_menu_item(page, "Vídeo"):
+                logger.error("[ES] Aborting: menu item 'Vídeo' not found in add-element menu")
+                page.close()
+                return False
             logger.info("[ES] 'Vídeo' element selected — waiting for video picker")
             human_delay(8.0, 15.0, "endscreen: video picker loading")
-            self._handle_video_picker(page)
+            if not self._handle_video_picker(page):
+                logger.error("[ES] Aborting: video picker step failed (no selection confirmed)")
+                page.close()
+                return False
             logger.info("[ES] Video picker handled")
             human_delay(2.0, 4.0, "endscreen: video picker done")
 
+            # -- Verify both required elements actually exist before saving --
+            verified = self._wait_for_elements(page, min_count=2, attempts=5)
+            if verified < 2:
+                logger.error(
+                    "[ES] Aborting: expected 2 end screen elements (Suscribirse + Vídeo) after adding, "
+                    "found %d",
+                    verified,
+                )
+                page.close()
+                return False
+            logger.info("[ES] Verified %d end screen elements present", verified)
+
             # -- Save --
             logger.info("[ES] Attempting to save end screens...")
-            return self._click_save(page, video_id)
+            return self._click_save(page, video_id, min_elements=2)
 
         except PlaywrightTimeout as e:
             logger.error("[ES] End screen timeout for %s: %s", video_id, e)
@@ -1696,7 +1734,12 @@ class YouTubeBrowser:
             return False
 
     def _enter_edit_mode(self, page) -> bool:
-        """Click 'Editar' if visible to enter end screen edit mode."""
+        """Click 'Editar' if visible; otherwise verify the end screen editor is loaded.
+
+        Returns True only when edit mode is clicked or the end screen editor
+        controls are already present. Returns False when neither can be
+        confirmed (previously this assumed "already in editor" and continued).
+        """
         try:
             edit_btn = page.query_selector(SEL_EDIT_BTN)
             if edit_btn and edit_btn.is_visible():
@@ -1704,19 +1747,62 @@ class YouTubeBrowser:
                 edit_btn.click()
                 human_delay(2.0, 4.0, "edit mode enter")
                 return True
-        except Exception:
-            pass
-        logger.info("[ES] Edit mode not needed — already in editor")
+        except Exception as e:
+            logger.warning("[ES] Error clicking 'Editar': %s", e)
+
+        # No 'Editar' button: only accept if end screen editor controls are present.
+        try:
+            ready = page.evaluate("""/* es:editor-ready */ () => {
+                const addBtn = document.querySelector('#add-element-menu-button')
+                    || document.querySelector('#add-endscreen-icon-button');
+                return !!(addBtn && (addBtn.offsetParent || addBtn.getClientRects().length));
+            }""")
+        except Exception as e:
+            logger.warning("[ES] Error checking end screen editor readiness: %s", e)
+            ready = False
+        if not ready:
+            ready = self._check_existing_elements(page) > 0
+        if ready:
+            logger.info("[ES] No 'Editar' button — already in end screen editor")
+            return True
+        logger.error("[ES] Edit mode not available: 'Editar' absent and end screen editor not found")
         return False
 
     def _check_existing_elements(self, page) -> int:
-        """Count existing end screen elements on the timeline."""
+        """Count visible end screen element cards (not generic dropdowns).
+
+        End screen elements expose a ``ytcp-dropdown-trigger`` inside their card.
+        Generic dropdowns elsewhere (dialogs, menus, headers) are excluded, and
+        if end-screen-specific containers exist the count is scoped to them.
+        """
         try:
-            count = page.evaluate("""() => {
-                const triggers = document.querySelectorAll('ytcp-dropdown-trigger');
+            count = page.evaluate("""/* es:check-existing */ () => {
+                const isVisible = (el) => !!(el && (el.offsetParent || el.getClientRects().length));
+                const scopes = Array.from(document.querySelectorAll(
+                    'ytcp-endscreen-editor, ytcp-endscreen-element, ' +
+                    'ytcp-endscreen-element-editor, ytcp-video-end-screen-element, ' +
+                    '[id*="endscreen" i], [class*="endscreen" i]'
+                )).filter(isVisible);
+                let triggers = [];
+                if (scopes.length) {
+                    const seen = new Set();
+                    for (const scope of scopes) {
+                        for (const t of scope.querySelectorAll('ytcp-dropdown-trigger')) {
+                            if (!seen.has(t)) { seen.add(t); triggers.push(t); }
+                        }
+                    }
+                } else {
+                    triggers = Array.from(document.querySelectorAll('ytcp-dropdown-trigger'));
+                }
+                const seen = new Set();
                 let n = 0;
                 for (const t of triggers) {
-                    if (t.offsetParent) n++;
+                    if (seen.has(t) || !isVisible(t)) continue;
+                    seen.add(t);
+                    if (t.closest('[role="dialog"], tp-yt-paper-dialog, tp-yt-paper-listbox, ' +
+                                  'tp-yt-paper-menu, ytcp-dropdown-menu, ytcp-popup, ' +
+                                  'tp-yt-app-header, #header')) continue;
+                    n++;
                 }
                 return n;
             }""")
@@ -1724,55 +1810,92 @@ class YouTubeBrowser:
         except Exception:
             return 0
 
+    def _wait_for_elements(self, page, min_count: int = 2, attempts: int = 5) -> int:
+        """Poll existing end screen element count until min_count or attempts exhausted."""
+        count = 0
+        for i in range(attempts):
+            count = self._check_existing_elements(page)
+            if count >= min_count:
+                return count
+            if i < attempts - 1:
+                time.sleep(1)
+        return count
+
     def _has_save_button(self, page) -> bool:
         """Check if save button is visible and enabled."""
         try:
-            result = page.evaluate("""() => {
+            result = page.evaluate("""/* es:save-enabled */ () => {
                 const btn = document.querySelector('#save-button');
-                if (!btn || !btn.offsetParent) return false;
+                if (!btn || !(btn.offsetParent || btn.getClientRects().length)) return false;
                 return !(btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true');
             }""")
             return bool(result)
         except Exception:
             return False
 
-    def _click_add_button(self, page):
-        """Click the button to open the add-element menu."""
-        found = page.evaluate("""() => {
-            const btn = document.querySelector('#add-element-menu-button')
-                || document.querySelector('#add-endscreen-icon-button');
-            if (btn) { btn.click(); return true; }
-            return false;
-        }""")
-        logger.info("[ES] Add-element button %s", "clicked" if found else "NOT FOUND")
+    def _click_add_button(self, page) -> bool:
+        """Click the add-element button. Returns True only if it was found and clicked."""
+        try:
+            found = page.evaluate("""/* es:click-add */ () => {
+                const btn = document.querySelector('#add-element-menu-button')
+                    || document.querySelector('#add-endscreen-icon-button');
+                if (!btn) return false;
+                if (!(btn.offsetParent || btn.getClientRects().length)) return false;
+                if (btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') return false;
+                btn.click();
+                return true;
+            }""")
+        except Exception as e:
+            logger.error("[ES] Add-element button click error: %s", e)
+            return False
+        if found:
+            logger.info("[ES] Add-element button clicked")
+        else:
+            logger.error("[ES] Add-element button NOT FOUND or not clickable")
+        return bool(found)
 
-    def _click_menu_item(self, page, text: str):
-        """Click a menu item by exact text match (text-based, not ID-based)."""
-        found = page.evaluate("""(text) => {
-            const items = document.querySelectorAll('tp-yt-paper-item, paper-item');
-            for (const item of items) {
-                if ((item.textContent || '').trim() === text && item.offsetParent) {
-                    item.click();
-                    return true;
+    def _click_menu_item(self, page, text: str) -> bool:
+        """Click a menu item by exact text match. Returns True only if clicked."""
+        try:
+            found = page.evaluate("""/* es:click-menu-item */ (text) => {
+                const items = document.querySelectorAll('tp-yt-paper-item, paper-item');
+                for (const item of items) {
+                    const visible = !!(item.offsetParent || item.getClientRects().length);
+                    if ((item.textContent || '').trim() === text && visible) {
+                        item.click();
+                        return true;
+                    }
                 }
-            }
-            return false;
-        }""", text)
-        logger.info("[ES] Menu item '%s' %s", text, "clicked" if found else "NOT FOUND")
+                return false;
+            }""", text)
+        except Exception as e:
+            logger.error("[ES] Menu item '%s' click error: %s", text, e)
+            return False
+        if found:
+            logger.info("[ES] Menu item '%s' clicked", text)
+        else:
+            logger.error("[ES] Menu item '%s' NOT FOUND in menu", text)
+        return bool(found)
 
-    def _handle_video_picker(self, page):
-        """Handle the video picker dialog: select first option or close it."""
+    def _handle_video_picker(self, page) -> bool:
+        """Handle the video picker dialog: select first option.
+
+        Returns True only when the dialog was found and an option was actually
+        clicked. Missing dialog / vanished dialog / no options / click failure
+        all return False so the caller aborts instead of attempting to save.
+        """
         try:
             dlg = page.query_selector('[role="dialog"], ytcp-dialog')
             if not dlg or not dlg.is_visible():
-                logger.info("[ES] No video picker dialog — skipped")
-                return
+                logger.error("[ES] Video picker dialog NOT FOUND — cannot select a video")
+                return False
 
             human_delay(1.0, 2.0, "video picker visible")
             logger.info("[ES] Video picker dialog detected — waiting for options")
+            selected = False
             # Wait for content to load (up to 20s)
             for i in range(10):
-                option_count = page.evaluate("""() => {
+                option_count = page.evaluate("""/* es:picker-options */ () => {
                     const d = document.querySelector('[role="dialog"], ytcp-dialog');
                     if (!d || !d.offsetParent) return -1;
                     const items = d.querySelectorAll(
@@ -1784,25 +1907,36 @@ class YouTubeBrowser:
                     return n;
                 }""")
                 if option_count == -1:
-                    logger.info("[ES] Video picker dialog closed")
-                    break
+                    logger.error("[ES] Video picker dialog closed before selecting an option")
+                    return False
                 if option_count > 0:
                     logger.info("[ES] Video picker: %d options found, selecting first", option_count)
-                    page.evaluate("""() => {
-                        const d = document.querySelector('[role="dialog"]');
+                    clicked = page.evaluate("""/* es:picker-select */ () => {
+                        const d = document.querySelector('[role="dialog"], ytcp-dialog');
+                        if (!d) return false;
                         const items = d.querySelectorAll(
-                            '[role="radio"], [role="option"], tp-yt-paper-item');
+                            '[role="radio"], [role="option"], tp-yt-paper-item, paper-item');
                         for (const it of items) {
                             if (it.offsetParent && (it.textContent || '').trim().length > 3) {
                                 it.click();
-                                return;
+                                return true;
                             }
                         }
+                        return false;
                     }""")
+                    if not clicked:
+                        logger.error("[ES] Video picker option click failed")
+                        return False
+                    selected = True
+                    logger.info("[ES] Video picker option selected")
                     human_delay(1.0, 2.0, "video option selected")
                     break
                 logger.debug("[ES] Video picker: waiting for options... (round %d)", i + 1)
                 time.sleep(2)
+
+            if not selected:
+                logger.error("[ES] Video picker: no selectable options found")
+                return False
 
             # Dismiss dialog if still open
             human_delay(1.0, 2.0, "dismiss video picker")
@@ -1812,47 +1946,96 @@ class YouTubeBrowser:
                     close_btn.click()
                     logger.info("[ES] Video picker closed via 'Cerrar' button")
             except Exception:
-                page.keyboard.press("Escape")
-                logger.info("[ES] Video picker dismissed via Escape")
+                try:
+                    page.keyboard.press("Escape")
+                    logger.info("[ES] Video picker dismissed via Escape")
+                except Exception:
+                    pass
+            return True
 
         except Exception as e:
-            logger.debug("[ES] Video picker handling: %s", e)
+            logger.error("[ES] Video picker handling failed: %s", e)
             try: page.keyboard.press("Escape")
             except Exception: pass
+            return False
 
-    def _click_save(self, page, video_id: str) -> bool:
-        """Click the save button and verify success."""
+    def _click_save(self, page, video_id: str, min_elements: int = 0) -> bool:
+        """Click the save button, verify confirmation and element persistence."""
         human_delay(1.0, 2.0, "pre-save")
-        save_visible = page.evaluate("""() => {
-            const btn = document.querySelector('#save-button');
-            if (!btn || !btn.offsetParent) return false;
-            return !(btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true');
-        }""")
+        try:
+            save_visible = page.evaluate("""/* es:save-enabled */ () => {
+                const btn = document.querySelector('#save-button');
+                if (!btn || !(btn.offsetParent || btn.getClientRects().length)) return false;
+                return !(btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true');
+            }""")
+        except Exception as e:
+            logger.error("[ES] Save button check error for %s: %s", video_id, e)
+            save_visible = False
 
         if not save_visible:
-            logger.warning("[ES] Save button not available for %s", video_id)
+            logger.error("[ES] Save step failed: save button not available for %s", video_id)
             page.close()
             return False
 
         logger.info("[ES] Save button found and enabled — clicking...")
         human_delay(0.8, 2.0, "click save")
-        page.evaluate("document.querySelector('#save-button')?.click()")
+        try:
+            page.evaluate("document.querySelector('#save-button')?.click()")
+        except Exception as e:
+            logger.error("[ES] Save click failed for %s: %s", video_id, e)
+            page.close()
+            return False
         human_delay(8.0, 16.0, "save processing")
 
-        # Verify: save button disappears on success
+        # Verify save confirmation: save button disappears/disabled or toast confirms.
+        confirmed = ""
         for i in range(10):
-            gone = page.evaluate(
-                "() => !document.querySelector('#save-button')?.offsetParent"
-            )
-            if gone:
-                logger.info("[ES] ✅ End screens saved successfully for %s (confirmed at round %d)", video_id, i + 1)
-                page.close()
-                return True
+            try:
+                confirmed = page.evaluate("""/* es:save-confirm */ () => {
+                    const btn = document.querySelector('#save-button');
+                    const visible = !!(btn && (btn.offsetParent || btn.getClientRects().length));
+                    const enabled = visible && !(btn.hasAttribute('disabled')
+                        || btn.getAttribute('aria-disabled') === 'true');
+                    if (!enabled) return 'button';
+                    const toasts = document.querySelectorAll(
+                        'ytcp-toast, tp-yt-paper-toast, [role="status"], [role="alert"]');
+                    for (const t of toasts) {
+                        if (t.offsetParent && /guardado|saved/i.test((t.textContent || '').trim())) {
+                            return 'toast';
+                        }
+                    }
+                    return '';
+                }""")
+            except Exception as e:
+                logger.debug("[ES] Save confirmation check error: %s", e)
+                confirmed = ""
+            if confirmed:
+                logger.info("[ES] Save confirmed for %s (%s, round %d)", video_id, confirmed, i + 1)
+                break
             time.sleep(1)
 
-        logger.warning("[ES] Save button still visible after save for %s — may not have applied", video_id)
+        if not confirmed:
+            logger.error(
+                "[ES] Save step failed: no confirmation (save button still active) for %s",
+                video_id,
+            )
+            page.close()
+            return False
+
+        # Verify elements remain present after saving (persistence in editor state).
+        if min_elements > 0:
+            remaining = self._check_existing_elements(page)
+            if remaining < min_elements:
+                logger.error(
+                    "[ES] Save step failed: only %d/%d end screen elements remain after save for %s",
+                    remaining, min_elements, video_id,
+                )
+                page.close()
+                return False
+
+        logger.info("[ES] ✅ End screens saved successfully for %s", video_id)
         page.close()
-        return False
+        return True
 
     # ── Short → Long-form video linking ──────────────────────────────
 
