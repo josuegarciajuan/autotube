@@ -81,6 +81,7 @@ REPAIRABLE_TITLE_REASONS = frozenset({
 # ("sobre", "entre", "desde"…) que antes faltaban en la lista local y dejaban
 # títulos truncados sin reparar (p. ej. "...que lo").
 from pipeline.title_tokens import CONNECTOR_TAIL_WORDS as _CONNECTOR_TAIL_WORDS
+from pipeline.title_tokens import is_accented_complete_word as _is_accented_complete_word
 from pipeline.title_tokens import normalize as _normalize_token
 
 _DANGLING_TAIL_WORDS = _CONNECTOR_TAIL_WORDS
@@ -88,9 +89,13 @@ _DANGLING_TAIL_WORDS = _CONNECTOR_TAIL_WORDS
 
 def _strip_dangling_tail(text: str) -> str:
     words = text.split()
-    while words and _normalize_token(
-        words[-1].strip(".,;:·•–—-|¿?¡!»«\"'()[]")
-    ) in _DANGLING_TAIL_WORDS:
+    while words:
+        last = words[-1].strip(".,;:·•–—-|¿?¡!»«\"'()[]")
+        # No quitar cierres tónicos legítimos («…por qué», «…que él», «…cambió»).
+        if _is_accented_complete_word(last):
+            break
+        if _normalize_token(last) not in _DANGLING_TAIL_WORDS:
+            break
         words.pop()
     # No incluir ¿?¡! en el strip exterior: son puntuación legítima en español.
     return " ".join(words).strip(" .,;:·•–—-|")
