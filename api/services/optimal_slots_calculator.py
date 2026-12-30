@@ -989,80 +989,55 @@ class OptimalSlotsCalculator:
             busy_spacing_minutes=_global_spacing_minutes(self._db),
         )
 
-        # Calcular todos los destinos ANTES de tocar la tabla. Actualizar en
-        # caliente chocaba con el target antiguo de otra fila `pending` aún no
-        # procesada (UNIQUE index uq_active_planned_public_target) y abortaba
-        # el replan completo (bug oct 2026, canal5).
+        # Centralized, transaction-safe target rewrite. The helper:
+        #  * reads ALL active slots (pending + running) at apply time;
+        #  * releases every processed pending row with unique placeholders;
+        #  * resolves each desired target to a free one (never a running /
+        #    unprocessed target, never colliding with another assignment);
+        #  * preserves running slots and leaves unassigned pending rows intact;
+        #  * executes atomically under BEGIN IMMEDIATE.
         #
-        # Fix nov 2026: el allocator solo trata los targets de filas `running`
-        # como `busy` (soft). Si todas las franjas están ocupadas, reutiliza un
-        # timestamp que ya pertenece a un `running` y el UPDATE viola el índice
-        # único (canal4, 2026-11-12 08:00). Aquí se desplaza el destino en
-        # incrementos de 3 min hasta quedar libre tanto de `running` como del
-        # resto de asignaciones de este mismo replan.
-        assignments: list[tuple[int, str, datetime, int]] = []
-        used_targets: set[str] = set()
+        # strict_timestamps=True keeps the long-form invariant that two slots
+        # never share a timestamp even when their franja_dup_index differs.
+        from api.services.planned_slot_targets import (
+            apply_slot_target_updates,
+            begin_immediate_if_needed,
+        )
+
+        updates = []
         for row, slot in zip(pending, allocated):
-            when, iso, shift = resolve_noncolliding_target(
-                slot.when, hard_occupied, used_targets,
-            )
-            if shift:
-                logger.info(
-                    "Long-form replan ch%d: target %s shifted +%dmin to avoid "
-                    "a running/assigned slot (#%s → %s)",
-                    channel_id, slot.when.isoformat(), shift * 3,
-                    row["id"], iso,
-                )
-            if iso in hard_occupied:
-                logger.error(
-                    "Long-form replan ch%d: no free target near %s after %d "
-                    "shifts (running slot collision) — skipping row #%s",
-                    channel_id, slot.when.isoformat(), shift, row["id"],
-                )
-                continue
-            used_targets.add(iso)
-            assignments.append((
-                int(row["id"]), iso, when, int(slot.duplicate_index),
-            ))
+            updates.append({
+                "slot_id": int(row["id"]),
+                "target": slot.when.astimezone(dt_timezone.utc).isoformat(),
+                "franja_dup_index": int(slot.duplicate_index),
+            })
 
         updated = 0
-        with self._db._connect() as conn:
-            # Fase 1: liberar los targets de TODAS las filas pending con valores
-            # únicos temporales. Así ninguna actualización intermedia colisiona
-            # con el target antiguo de otra fila que todavía no se ha movido.
-            for row in pending:
-                placeholder = (
-                    datetime(1900, 1, 1, tzinfo=dt_timezone.utc)
-                    + timedelta(minutes=int(row["id"]))
-                ).isoformat()
-                conn.execute(
-                    """UPDATE planned_slots
-                       SET target_public_at = ?, franja_dup_index = 0
-                       WHERE id = ? AND status = 'pending'""",
-                    (placeholder, row["id"]),
+        if updates:
+            with self._db._connect() as conn:
+                begin_immediate_if_needed(conn)
+                resolutions, updated = apply_slot_target_updates(
+                    conn,
+                    channel_id,
+                    updates,
+                    strict_timestamps=True,
+                    step_minutes=3,
                 )
+                conn.commit()
 
-            # Fase 2: escribir los targets definitivos.
-            for slot_id, iso, _target_dt, dup_index in assignments:
-                conn.execute(
-                    """UPDATE planned_slots
-                       SET target_public_at = ?, franja_dup_index = ?
-                       WHERE id = ? AND status = 'pending'""",
-                    (iso, dup_index, slot_id),
-                )
-                updated += 1
-
-            # Si el asignador no cubrió alguna fila (caso excepcional), se
-            # restaura su target original para no dejarla sin programar.
-            assigned_ids = {slot_id for slot_id, _iso, _dt, _dup in assignments}
-            for row in pending:
-                if int(row["id"]) not in assigned_ids and row["target_public_at"]:
-                    conn.execute(
-                        """UPDATE planned_slots SET target_public_at = ?
-                           WHERE id = ? AND status = 'pending'""",
-                        (row["target_public_at"], row["id"]),
+            for res in resolutions:
+                if res.shifted and not res.skipped:
+                    logger.info(
+                        "Long-form replan ch%d: target shifted +%dmin to avoid "
+                        "a running/assigned slot (#%s → %s)",
+                        channel_id, res.shifted * 3, res.slot_id, res.target,
                     )
-            conn.commit()
+                elif res.skipped:
+                    logger.error(
+                        "Long-form replan ch%d: row #%s not moved (%s) — target %s kept",
+                        channel_id, res.slot_id, res.reason,
+                        res.original_target or "-",
+                    )
 
         logger.info("Long-form replan ch%d: %d pending slots updated", channel_id, updated)
         return updated
