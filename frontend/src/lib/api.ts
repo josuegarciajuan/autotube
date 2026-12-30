@@ -644,7 +644,7 @@ export const api = {
     if (channelId) params.set('channel_id', String(channelId))
     if (limit) params.set('limit', String(limit))
     const qs = params.toString()
-    return request<{alerts: any[]}>(`/monitor/alerts${qs ? `?${qs}` : ''}`)
+    return request<{alerts: any[]; total?: number}>(`/monitor/alerts${qs ? `?${qs}` : ''}`)
   },
   // Avisos de estado de las mejoras del plan (F9). Plano informativo.
   getImprovements: () => request<{ok: boolean; items: any[]; updated_at?: string}>('/monitor/improvements'),

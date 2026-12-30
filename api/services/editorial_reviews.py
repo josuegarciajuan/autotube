@@ -150,6 +150,55 @@ def classify_performance(stats: dict, cfg) -> dict:
     return {"classification": "healthy", "reason": "CTR y retención dentro de los umbrales."}
 
 
+# Marcas explícitas de que el vídeo ya no está disponible porque se retiró,
+# se hizo privado o no existe en YouTube. NO son errores operativos.
+_YT_REMOVAL_MARKERS = (
+    "video unavailable",
+    "this video isn't available anymore",
+    "this video is not available",
+    "video is unavailable",
+    "has been removed",
+    "removed for violating",
+    "removed by the uploader",
+    "private video",
+    "this video is private",
+    "does not exist",
+    "account associated with this video has been terminated",
+)
+# Errores de formato/petición/red/bot-check: NO demuestran que el vídeo falte.
+_YT_OPERATIONAL_MARKERS = (
+    "requested format is not available",
+    "format is not available",
+    "no video formats found",
+    "sign in to confirm",
+    "not a bot",
+    "http error",
+    "unable to download",
+    "unable to extract",
+    "timed out",
+    "timeout",
+    "connection",
+    "network",
+    "unsupported url",
+)
+
+
+def _classify_ytdlp_error(error_text: str) -> str:
+    """Clasifica un error de yt-dlp como 'removed' o estado desconocido.
+
+    Solo una señal explícita de vídeo no disponible/eliminado/privado/inexistente
+    se considera retirada. Un error de formato (p. ej. "Requested format is not
+    available"), petición, red o bot-check es un fallo operativo: el estado es
+    desconocido y nunca debe marcarse como removed.
+    """
+    text = str(error_text or "").lower()
+    if any(marker in text for marker in _YT_OPERATIONAL_MARKERS):
+        return "unknown"
+    if any(marker in text for marker in _YT_REMOVAL_MARKERS):
+        return "removed"
+    return "unknown"
+
+
 def fetch_external_video_state(video: dict) -> dict:
     """Read a video's public state with yt-dlp; no YouTube Data API calls.
 
@@ -186,10 +235,12 @@ def fetch_external_video_state(video: dict) -> dict:
             info = ydl.extract_info(video.get("yt_url") or video.get("yt_video_id"), download=False)
         return {"available": True, "visibility": "public", "title": info.get("title", "")}
     except Exception as exc:
-        text = str(exc).lower()
-        if any(term in text for term in ("not available", "removed", "private", "does not exist")):
+        state = _classify_ytdlp_error(str(exc))
+        if state == "removed":
             return {"available": False, "visibility": "removed", "error": str(exc)}
-        raise
+        # Fallo operativo (formato/petición/red/bot-check): estado desconocido,
+        # no evidencia de retirada. El review no debe inventar "removed".
+        return {"available": False, "visibility": "unknown", "error": str(exc)}
 
 
 def _integrity_findings(conn, video, external):
@@ -204,8 +255,13 @@ def _integrity_findings(conn, video, external):
         findings.append({"type": "orphan_local_record"})
     if not video["thumbnail_path"] or not Path(video["thumbnail_path"]).is_file():
         findings.append({"type": "thumbnail_missing"})
-    if external.get("visibility") != "public" or not external.get("available", True):
-        findings.append({"type": "external_state", "visibility": external.get("visibility", "unknown")})
+    visibility = (external or {}).get("visibility", "unknown") or "unknown"
+    if visibility in ("unknown", "error"):
+        # Estado desconocido/error operativo: no emitir external_state (y menos
+        # aún "removed"). Se reintentará en el próximo review.
+        return findings
+    if visibility != "public" or not (external or {}).get("available", True):
+        findings.append({"type": "external_state", "visibility": visibility})
     return findings
 
 

@@ -15,6 +15,7 @@ from api.services.lifecycle_monitor import (
     resolve_alert,
     resolve_all_alerts,
     check_all_health,
+    alert_category,
 )
 
 router = APIRouter()
@@ -474,8 +475,16 @@ def get_alerts(
     entity_type: Optional[str] = Query(None, description="video, short, system"),
     channel_id: Optional[int] = Query(None),
     limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    alert_type: Optional[str] = Query(None, description="Filter by exact alert_type"),
 ):
-    """Get pipeline alerts with optional filters."""
+    """Get pipeline alerts with optional filters and pagination.
+
+    Devuelve ``{alerts, total, limit, offset}``: ``total`` es el conteo real de
+    filas que cumplen los filtros (incluidas las silenciadas excluidas), con
+    independencia de ``limit``/``offset``. El formato ``{alerts: [...]}`` se
+    conserva para no romper clientes existentes.
+    """
     db = get_db()
     try:
         with db._connect() as conn:
@@ -483,26 +492,29 @@ def get_alerts(
             params = []
 
             if status == "active":
-                conditions.append("resolved = 0")
+                conditions.append("pa.resolved = 0")
             elif status == "acknowledged":
                 # "Reconocida" = vista por el operador pero AÚN ACTIVA. Antes
                 # incluía resueltas y una pestaña de reconocidas mostraba ruido
                 # histórico mezclado con trabajo pendiente.
-                conditions.append("acknowledged = 1 AND resolved = 0")
+                conditions.append("pa.acknowledged = 1 AND pa.resolved = 0")
             elif status == "unacknowledged":
-                conditions.append("acknowledged = 0 AND resolved = 0")
+                conditions.append("pa.acknowledged = 0 AND pa.resolved = 0")
             elif status == "resolved":
-                conditions.append("resolved = 1")
+                conditions.append("pa.resolved = 1")
 
             if severity:
-                conditions.append("severity = ?")
+                conditions.append("pa.severity = ?")
                 params.append(severity)
             if entity_type:
-                conditions.append("entity_type = ?")
+                conditions.append("pa.entity_type = ?")
                 params.append(entity_type)
             if channel_id:
-                conditions.append("channel_id = ?")
+                conditions.append("pa.channel_id = ?")
                 params.append(channel_id)
+            if alert_type:
+                conditions.append("pa.alert_type = ?")
+                params.append(alert_type)
 
             # ── Excluir tipos silenciados por el operador ──
             silenced = _get_silenced_alert_types(conn)
@@ -512,8 +524,13 @@ def get_alerts(
                 params.extend(sorted(silenced))
 
             where_clause = " AND ".join(conditions) if conditions else "1=1"
-            params.append(limit)
 
+            total = conn.execute(
+                f"SELECT COUNT(*) AS c FROM pipeline_alerts pa WHERE {where_clause}",
+                params,
+            ).fetchone()["c"]
+
+            page_params = [*params, limit, offset]
             rows = conn.execute(
                 f"""SELECT pa.*, 
                            CASE WHEN pa.entity_type = 'video' THEN v.titulo_final
@@ -527,15 +544,27 @@ def get_alerts(
                     WHERE {where_clause}
                     ORDER BY 
                         CASE pa.severity WHEN 'critical' THEN 1 WHEN 'warning' THEN 2 ELSE 3 END,
-                        pa.created_at DESC
-                    LIMIT ?""",
-                params,
+                        pa.created_at DESC, pa.id DESC
+                    LIMIT ? OFFSET ?""",
+                page_params,
             ).fetchall()
 
-            return {"alerts": [dict(r) for r in rows]}
+            alerts = []
+            for r in rows:
+                item = dict(r)
+                item["category"] = alert_category(
+                    item.get("alert_type"), item.get("severity")
+                )
+                alerts.append(item)
+            return {
+                "alerts": alerts,
+                "total": int(total or 0),
+                "limit": limit,
+                "offset": offset,
+            }
     except Exception as exc:
         logger.error("Get alerts error: %s", exc)
-        return {"alerts": [], "error": str(exc)}
+        return {"alerts": [], "total": 0, "limit": limit, "offset": offset, "error": str(exc)}
 
 
 @router.post("/monitor/alerts/{alert_id}/acknowledge")

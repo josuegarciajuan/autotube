@@ -1131,7 +1131,34 @@ def _run_tick(db, now=None, dry_run: bool = False) -> dict:
     if not dry_run:
         state["last_tick"] = at
         save_state(db, state)
+        # Un tick normal acaba de ejecutarse: la condición "tick atrasado" cesa
+        # (last_tick reciente). Cierra la alerta previa si estaba abierta.
+        _resolve_stale_tick_alert(db)
     return summary
+
+
+def _resolve_stale_tick_alert(db) -> int:
+    """Resuelve ``growth_experiment_tick_stale`` al ejecutarse un tick normal.
+
+    Best-effort: bases de datos mínimas (tests) pueden no tener
+    ``pipeline_alerts``; en ese caso no debe romper el tick.
+    """
+    try:
+        with db._connect() as conn:
+            cur = conn.execute(
+                """UPDATE pipeline_alerts
+                   SET resolved = 1, resolved_at = datetime('now'), acknowledged = 1,
+                       message = COALESCE(message, '') || ?
+                   WHERE resolved = 0
+                     AND alert_type = 'growth_experiment_tick_stale'""",
+                (" [Auto-resuelto: tick ejecutado]",),
+            )
+            if cur.rowcount:
+                conn.commit()
+            return cur.rowcount
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("No se pudo resolver alerta de tick atrasado: %s", exc)
+        return 0
 
 
 # ---------------------------------------------------------------------------

@@ -4320,6 +4320,9 @@ def _is_transient_failure(error_msg: str) -> bool:
         # es un fallo PERMANENTE del canal (no debe disparar el breaker).
         "llm no disponible", "no credits remaining", "insufficient balance",
         "sin saldo/cuota", "guion truncado",
+        # Diferimiento por capacidad (RAM / otro long-form activo): espera, no
+        # fallo permanente del canal (no debe disparar el breaker).
+        "local_fallback_deferred", "capacity_deferred",
     ]
     return any(p in error_msg for p in _TRANSIENT)
 
@@ -4533,6 +4536,8 @@ def _sync_running_slots(db):
         # reintentable, no cancela el slot ni cuenta para el breaker.
         "llm no disponible", "no credits remaining", "insufficient balance",
         "sin saldo/cuota", "guion truncado",
+        # Diferimiento por capacidad: reintentable, no cancela el slot.
+        "local_fallback_deferred", "capacity_deferred",
     ]
     
     for s in running_slots:

@@ -132,6 +132,82 @@ def _validate_repack_plan(
     return errors
 
 
+def _pre_resolve_planned_targets(
+    db,
+    channel_id: int,
+    changes: list[dict],
+    *,
+    force_yt: bool,
+    slug: str,
+) -> tuple[list[dict], dict]:
+    """Resolve planned_slots target collisions BEFORE touching YouTube/DB.
+
+    The plan target may already belong to another active planned slot (running,
+    an untouched pending slot, or another slot of the same video). Resolve each
+    applicable change sequentially against all active slots; if no free target
+    exists the item is excluded (no YouTube call, no DB write). The effective
+    target is propagated to ``item['new_target']`` before validation and apply.
+    """
+    from api.services.planned_slot_targets import (
+        canonical_target,
+        load_active_planned_slots,
+        resolve_video_target_updates,
+    )
+
+    applicable = [
+        item for item in changes
+        if item.get("changed") or (force_yt and item.get("requires_yt_update"))
+    ]
+    stats = {"target_conflict": 0, "target_shifted": 0}
+    if not applicable:
+        return changes, stats
+
+    try:
+        with db._connect() as conn:
+            active = load_active_planned_slots(conn, channel_id)
+    except Exception as exc:
+        logger.debug("[%s] planned_slots preflight skipped: %s", slug, exc)
+        return changes, stats
+
+    video_updates = [
+        {
+            "video_id": int(item["video_id"]),
+            "target": item["new_target"],
+            "old_target": item.get("old_target") or "",
+        }
+        for item in applicable
+    ]
+    results = resolve_video_target_updates(active, video_updates, strict_timestamps=False)
+    by_video = {int(r["video_id"]): r for r in results}
+    applicable_obj_ids = {id(item) for item in applicable}
+
+    kept: list[dict] = []
+    for item in changes:
+        if id(item) in applicable_obj_ids:
+            res = by_video.get(int(item["video_id"]))
+            if res and res.get("has_slots"):
+                if res.get("has_conflict") or not res.get("resolved_target"):
+                    stats["target_conflict"] += 1
+                    logger.warning(
+                        "[%s] repack: #%s excluido — planned_slots sin destino "
+                        "libre (%s)",
+                        slug, item.get("video_id"), res.get("skipped"),
+                    )
+                    continue
+                effective = res["resolved_target"]
+                if canonical_target(effective) != canonical_target(item["new_target"]):
+                    stats["target_shifted"] += 1
+                    logger.info(
+                        "[%s] repack: #%s target %s desplazado a %s para evitar "
+                        "colisión con planned_slots activo",
+                        slug, item.get("video_id"),
+                        str(item["new_target"])[:19], str(effective)[:19],
+                    )
+                    item["new_target"] = effective
+        kept.append(item)
+    return kept, stats
+
+
 def apply_publish_repack(
     db,
     channel_id: int,
@@ -298,8 +374,18 @@ def apply_publish_repack(
         "yt_attempted": 0, "yt_succeeded": 0, "yt_failed": 0,
         "yt_skipped_limit": 0, "yt_rollback": 0, "yt_db_mismatch": 0,
         "db_failed": 0, "quota_skipped": 0,
+        "target_conflict": 0, "target_shifted": 0,
         "details": [dict(c) for c in changes],
     }
+
+    # ── Resolver colisiones de planned_slots ANTES de YouTube/validar ──
+    changes, _target_stats = _pre_resolve_planned_targets(
+        db, channel_id, changes, force_yt=force_yt, slug=slug,
+    )
+    result["target_conflict"] = _target_stats["target_conflict"]
+    result["target_shifted"] = _target_stats["target_shifted"]
+    result["total"] = len(changes)
+    result["details"] = [dict(c) for c in changes]
 
     # ── Validar el plan COMPLETO antes de tocar YouTube/DB ──────────
     try:
@@ -449,7 +535,43 @@ def apply_publish_repack(
 
         # ── 3b. Actualizar DB ──
         try:
+            from api.services.planned_slot_targets import (
+                apply_video_target_update,
+                begin_immediate_if_needed,
+                canonical_target,
+            )
+
             with db._connect() as conn:
+                begin_immediate_if_needed(conn)
+                # Safe planned_slots update: releases ALL pending slots of the
+                # video together, preserves running slots and resolves target
+                # collisions atomically. If the effective target differs from
+                # the one already sent to YouTube (concurrent writer), abort the
+                # transaction so the caller rolls YouTube back: never leave a
+                # partial/mismatched state.
+                slot_res, _slot_rows = apply_video_target_update(
+                    conn,
+                    channel_id,
+                    {
+                        "video_id": int(video_id),
+                        "target": new_target,
+                        "old_target": item.get("old_target") or "",
+                    },
+                    strict_timestamps=False,
+                    step_minutes=3,
+                )
+                if slot_res.get("has_slots"):
+                    if slot_res.get("has_conflict") or not slot_res.get("resolved_target"):
+                        raise RuntimeError(
+                            f"planned_slots target conflict for video {video_id}: "
+                            f"{slot_res.get('skipped')}"
+                        )
+                    if canonical_target(slot_res["resolved_target"]) != canonical_target(new_target):
+                        raise RuntimeError(
+                            f"planned_slots target changed concurrently for video "
+                            f"{video_id}: {new_target} -> {slot_res['resolved_target']}"
+                        )
+
                 conn.execute(
                     "UPDATE videos SET target_public_at = ? WHERE id = ?",
                     (new_target, video_id),
@@ -459,10 +581,6 @@ def apply_publish_repack(
                         "UPDATE videos SET scheduled_upload_at = ? WHERE id = ?",
                         (item["adjusted_upload_at"], video_id),
                     )
-                conn.execute(
-                    "UPDATE planned_slots SET target_public_at = ? WHERE video_id = ?",
-                    (new_target, video_id),
-                )
                 conn.execute(
                     """UPDATE video_lifecycle_actions SET scheduled_for = ?
                        WHERE video_id = ? AND action_type = 'go_public'

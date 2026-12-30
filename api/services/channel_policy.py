@@ -559,3 +559,43 @@ def removal_is_confirmed(visibility: str, confirmations: int = 0) -> bool:
 def should_create_removal_alert(visibility: str, confirmations: int = 0) -> bool:
     """Guard alert/strike consumers against ambiguous visibility failures."""
     return removal_is_confirmed(visibility, confirmations)
+
+
+# Marcas de una retirada INTENCIONAL hecha por nuestro propio mantenimiento
+# (scripts/cleanup_yt_duplicates.py borra duplicados en YouTube y deja la fila
+# local en ``deleted_on_yt`` con ``progress_phase='cleanup_duplicate'`` y
+# ``error_message='Deleted as duplicate of canonical video on ...'``).
+# Una eliminación externa de YouTube no lleva estas marcas.
+_INTENTIONAL_REMOVAL_MARKERS = (
+    "deleted as duplicate of canonical video",
+    "duplicate of canonical video",
+)
+_INTENTIONAL_REMOVAL_PHASES = frozenset({"cleanup_duplicate"})
+
+
+def is_intentional_yt_removal(status=None, error_message="", progress_phase="",
+                              source_mode=None) -> bool:
+    """True si la fila describe una retirada intencional/canónica, no un strike.
+
+    Criterio (conservador, solo marca ``deleted_on_yt``):
+
+    - ``status == 'deleted_on_yt'`` **y**
+    - ``error_message`` contiene "deleted as duplicate of canonical video"
+      (o "duplicate of canonical video") **o** ``progress_phase`` es
+      ``cleanup_duplicate``.
+
+    ``source_mode`` describe el origen del contenido (``original`` / ``viral`` /
+    ``yt_scan``), no la intención del borrado; por tanto **no** se usa como
+    criterio (un vídeo viral borrado por YouTube sigue siendo una eliminación
+    externa real). Cualquier eliminación sin estas marcas —incluidas las hechas
+    por YouTube— devuelve ``False`` para que no se silencie.
+    """
+    if str(status or "").strip().lower() != "deleted_on_yt":
+        return False
+    message = str(error_message or "").lower()
+    phase = str(progress_phase or "").strip().lower()
+    if any(marker in message for marker in _INTENTIONAL_REMOVAL_MARKERS):
+        return True
+    if phase in _INTENTIONAL_REMOVAL_PHASES:
+        return True
+    return False

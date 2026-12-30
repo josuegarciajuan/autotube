@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-from pipeline.title_tokens import normalize
+from pipeline.title_tokens import is_accented_complete_word, normalize
 
 # Accent-insensitive, case-insensitive token extractor (letters + digits).
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -135,7 +135,10 @@ def _truncate_words(text: str, limit: int) -> str:
         if len(candidate) > limit:
             break
         words.append(word)
-    while words and normalize(words[-1].strip(".,;:!?¿¡()[]«»\"'")) in _DANGLING_TAIL:
+    while words:
+        last = words[-1].strip(".,;:!?¿¡()[]«»\"'")
+        if is_accented_complete_word(last) or normalize(last) not in _DANGLING_TAIL:
+            break
         words.pop()
     return " ".join(words).strip()
 
@@ -188,6 +191,8 @@ def line_is_dangling(text: str) -> bool:
     if not words:
         return False
     last = words[-1].strip(".,;:!?¿¡()[]«»\"'")
+    if is_accented_complete_word(last):
+        return False
     return normalize(last) in _DANGLING_TAIL
 
 
@@ -467,6 +472,8 @@ def title_is_complete(title: str, max_chars: int | None = None) -> bool:
         return False
     if text[-1] in _TERMINAL_PUNCT:
         return True
+    if is_accented_complete_word(text.split()[-1]):
+        return True
     return normalize(text.split()[-1]) not in _DANGLING_TAIL
 
 
@@ -494,6 +501,7 @@ def finalize_title(title: str, max_chars: int = 100) -> str:
 
     words = out.split()
     while words and words[-1][-1] not in _TERMINAL_PUNCT \
+            and not is_accented_complete_word(words[-1]) \
             and normalize(words[-1]) in _DANGLING_TAIL:
         words.pop()
     final = " ".join(words).strip()

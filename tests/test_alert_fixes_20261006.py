@@ -40,6 +40,9 @@ def test_preflight_cleanup_preserves_recent_files(monkeypatch, tmp_path):
         def get_error_video_media_paths(self, max_age_hours=48):
             return set()
 
+        def get_oldest_active_job_start_epoch(self):
+            return None
+
     monkeypatch.setattr("database.db_extended.ExtendedDatabase", lambda: _FakeDB())
 
     fpw._preflight_cleanup(logging.getLogger("test"))

@@ -114,6 +114,57 @@ def _dist_stall_is_fatal(*, status_seen: bool, inflight: int, pending: int,
     return inflight <= 0 and pending <= 0
 
 
+# Errores que indican espera por capacidad del entorno (otro long-form activo,
+# flota sin nodo disponible) y NO un timeout real de ejecución. No deben
+# consumir rondas de reparación: se espera con backoff acotado y se relanza.
+_CAPACITY_WAIT_ERROR_PATTERNS = (
+    "otro long-form",
+    "long-form(s) en curso",
+    "local_fallback_deferred",
+    "capacity_deferred",
+    "sin nodo compatible",
+    "no compatible node",
+    "sin nodos",
+    "no hay nodos",
+    "no nodes available",
+    "capacidad",
+    "capacity",
+    "busy",
+)
+
+
+def _is_capacity_wait_error(err: str | None) -> bool:
+    low = str(err or "").lower()
+    return any(p in low for p in _CAPACITY_WAIT_ERROR_PATTERNS)
+
+
+def _summary_progress(summary) -> tuple[int, int] | None:
+    """(accepted, generated) del motor si el resumen los publica."""
+    try:
+        p = (summary or {}).get("progress")
+        if isinstance(p, dict) and ("accepted" in p or "generated" in p):
+            return int(p.get("accepted") or 0), int(p.get("generated") or 0)
+    except Exception:
+        pass
+    return None
+
+
+def _dist_capacity_wait_sec() -> float:
+    try:
+        return max(0.0, float(
+            os.environ.get("AUTOTUBE_DIST_CAPACITY_WAIT_SEC", "60") or 60
+        ))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _dist_max_capacity_waits() -> int:
+    try:
+        return max(1, _env_int("AUTOTUBE_DIST_MAX_CAPACITY_WAITS", 6))
+    except Exception:
+        return 6
+
+
 class DistributedOrchestrator(PipelineOrchestrator):
     """Pipeline clásico + render de escenas repartido en la flota."""
 
@@ -155,10 +206,11 @@ class DistributedOrchestrator(PipelineOrchestrator):
                     "Se renderiza en local como hasta ahora.",
                     self.canal, type(exc).__name__, exc,
                 )
-        if dist_failed and "dist_repair_exhausted" in dist_failed:
-            # El fallback local solo es seguro si no hay otro long-form pesado
-            # en curso y hay RAM. Si no, se propaga un error retryable para
-            # reencolar el vídeo en vez de morir por OOM.
+        if dist_failed:
+            # El fallback local (render completo) solo es seguro si no hay otro
+            # long-form pesado en curso y hay RAM. Si no, se propaga un error
+            # retryable (`local_fallback_deferred`) para reencolar el vídeo en
+            # vez de lanzar un segundo render local / morir por OOM.
             self._assert_local_fallback_allowed("render", dist_failed)
         if _env_flag("AUTOTUBE_DIST_CONCAT", False):
             self._install_dist_concat()
@@ -620,7 +672,10 @@ class DistributedOrchestrator(PipelineOrchestrator):
     @staticmethod
     def _dist_with_repair(*, submit_fn, wait_fn, is_complete, phase: str,
                           canal: str, repair_rounds: int, obs_name: str,
-                          attempt_ctx: Optional[dict] = None) -> dict:
+                          attempt_ctx: Optional[dict] = None,
+                          capacity_wait_sec: Optional[float] = None,
+                          max_capacity_waits: Optional[int] = None,
+                          sleep_fn=None) -> dict:
         """``submit → wait`` con relanzamiento del exec COMPLETO antes de rendirse.
 
         El motor (``distengine.js::_maybeCombine``) falla el exec entero en cuanto
@@ -630,36 +685,106 @@ class DistributedOrchestrator(PipelineOrchestrator):
         **id nuevo**: el scheduler lo re-planifica entre los nodos elegibles y las
         unidades vuelven a tener intentos, normalmente en otro nodo.
 
+        Diferencias (dic 2026):
+          * Un fallo por **espera de capacidad** (otro long-form activo, flota sin
+            nodo compatible) NO es un timeout real: se espera con backoff acotado
+            y se relanza sin consumir rondas de reparación.
+          * Si un relanzamiento no aporta **ningún progreso medible** (misma
+            ``accepted``/``generated`` que la ronda anterior), no se queman más
+            rondas: se corta con ``dist_repair_exhausted``.
+          * Si se agotan las rondas por un fallo real, se conserva el marcador
+            ``dist_repair_exhausted`` para el fallback local/re-encolado.
+
         ``submit_fn(attempt) -> eid``, ``wait_fn(eid) -> summary``,
         ``is_complete(summary) -> bool``. Lanza ``ScenePlanError`` si se agotan
         las ``repair_rounds`` (el llamante cae entonces a la ruta local). Con
-        ``repair_rounds=0`` el comportamiento es el antiguo (un solo intento).
+        ``repair_rounds=0`` el comportamiento es el antiguo (un solo intento)
+        salvo las esperas de capacidad.
         """
         attempt = 0
+        capacity_waits = 0
         last_err = ""
+        last_progress: Optional[tuple[int, int]] = None
+        stale_progress_rounds = 0
+        cap_wait_sec = (
+            _dist_capacity_wait_sec() if capacity_wait_sec is None
+            else max(0.0, float(capacity_wait_sec))
+        )
+        cap_wait_max = (
+            _dist_max_capacity_waits() if max_capacity_waits is None
+            else max(1, int(max_capacity_waits))
+        )
+        _sleep = sleep_fn or time.sleep
+
+        def _exhausted(err: str, extra: str = "") -> ScenePlanError:
+            err = err or f"{phase} incompleto"
+            suffix = f" ({extra})" if extra else ""
+            # Marcador reconocible por el re-encolado del worker
+            # (`_auto_retry_if_transient`): el subproceso distribuido delegado
+            # falló tras agotar las rondas de reparación → el llamante caerá a
+            # local y, si éste también falla, el vídeo se reintenta desde cero.
+            logger.warning(
+                "[%s] %s: reparación distribuida agotada%s (%s) — "
+                "dist_repair_exhausted; fallback local y, si falla, re-encolado.",
+                canal, phase, suffix, err[:200],
+            )
+            return ScenePlanError(f"dist_repair_exhausted: {err}{suffix}")
+
         while True:
             eid = submit_fn(attempt)
+            progress_after = None
             try:
                 summary = wait_fn(eid)
+                progress_after = _summary_progress(summary)
                 if is_complete(summary):
                     return summary
                 last_err = f"{phase} {summary.get('status')}: {summary.get('error')}"
             except ScenePlanError as exc:
+                summary = None
                 last_err = str(exc)
-            if attempt >= repair_rounds:
-                err = last_err or f"{phase} incompleto"
-                # Marcador reconocible por el re-encolado del worker
-                # (`_auto_retry_if_transient`): el subproceso distribuido delegado
-                # falló tras agotar las rondas de reparación → el llamante caerá a
-                # local y, si éste también falla, el vídeo se reintenta desde cero.
-                # La ruta local sigue inmediatamente; solo es crítico si esa
-                # ruta también falla (el worker emitirá entonces el error real).
+
+            # ── Espera de capacidad (otro long-form / sin nodo) vs timeout real ──
+            if _is_capacity_wait_error(last_err):
+                if capacity_waits >= cap_wait_max:
+                    raise _exhausted(
+                        last_err,
+                        f"espera de capacidad agotada tras {capacity_waits} esperas",
+                    )
+                capacity_waits += 1
+                wait_s = cap_wait_sec * (2 ** (capacity_waits - 1))
                 logger.warning(
-                    "[%s] %s: reparación distribuida agotada tras %d rondas (%s) — "
-                    "dist_repair_exhausted; fallback local y, si falla, re-encolado.",
-                    canal, phase, attempt, err[:200],
+                    "[%s] %s espera de capacidad (no es timeout real): %s — "
+                    "esperando %.0fs y reintentando sin consumir ronda (%d/%d).",
+                    canal, phase, last_err[:160], wait_s, capacity_waits, cap_wait_max,
                 )
-                raise ScenePlanError(f"dist_repair_exhausted: {err}")
+                try:
+                    from pipeline.observability import obs_event
+                    obs_event(obs_name, channel=canal, exec_id=eid,
+                              attempt=attempt, capacity_wait=capacity_waits,
+                              reason=last_err[:200], **(attempt_ctx or {}))
+                except Exception:
+                    pass
+                if wait_s > 0:
+                    _sleep(wait_s)
+                continue
+
+            # ── Corte temprano: relanzar sin progreso medible no repara nada ──
+            if progress_after is not None:
+                if last_progress is not None and progress_after <= last_progress:
+                    stale_progress_rounds += 1
+                else:
+                    stale_progress_rounds = 0
+                if last_progress is None or progress_after > last_progress:
+                    last_progress = progress_after
+                if stale_progress_rounds >= 1 and attempt >= 1:
+                    raise _exhausted(
+                        last_err,
+                        f"sin progreso medible tras relanzar (progress={progress_after})",
+                    )
+
+            if attempt >= repair_rounds:
+                raise _exhausted(last_err)
+
             attempt += 1
             logger.warning(
                 "[%s] %s ronda %d incompleta (%s) — relanzando EXEC COMPLETO en la "
@@ -753,10 +878,13 @@ class DistributedOrchestrator(PipelineOrchestrator):
             )
 
         repair_rounds = _dist_repair_rounds()
+        _submit_seq = 0
 
         def _submit(attempt_index: int) -> str:
+            nonlocal _submit_seq
+            _submit_seq += 1
             exec_id = sanitize_id(
-                f"{base_id}-{nonce}-r{attempt_index}" if nonce
+                f"{base_id}-{nonce}-r{attempt_index}-s{_submit_seq}" if nonce
                 else f"{base_id}-{uuid.uuid4().hex[:8]}"
             )
             eid = dsl_client.submit(
@@ -964,10 +1092,13 @@ class DistributedOrchestrator(PipelineOrchestrator):
             )
 
         repair_rounds = _dist_repair_rounds()
+        _submit_seq = 0
 
         def _submit(attempt_index: int) -> str:
+            nonlocal _submit_seq
+            _submit_seq += 1
             exec_id = sanitize_id(
-                f"{base}-{nonce}-r{attempt_index}" if nonce
+                f"{base}-{nonce}-r{attempt_index}-s{_submit_seq}" if nonce
                 else f"{base}-{uuid.uuid4().hex[:8]}"
             )
             eid = dsl_client.submit(

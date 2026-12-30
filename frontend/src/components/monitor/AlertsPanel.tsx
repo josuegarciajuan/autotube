@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Bell, BellOff, CheckCircle, Eye, XCircle } from 'lucide-react'
 import { api, formatApiDate } from '../../lib/api'
+import { isInformationalAlert } from '../../lib/alertCategories'
 import type { MonitorUpdate } from '../../hooks/useMonitorWebSocket'
 
 interface Alert {
@@ -28,6 +29,8 @@ interface AlertsPanelProps {
 
 export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
   const [alerts, setAlerts] = useState<Alert[]>([])
+  // Total real de la API (respeta status). null si el backend no lo envía.
+  const [total, setTotal] = useState<number | null>(null)
   const [filter, setFilter] = useState<'active' | 'all'>('active')
   const [sevFilter, setSevFilter] = useState<SevFilter>('todas')
   const [silenced, setSilenced] = useState<string[]>([])
@@ -38,6 +41,7 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
       const status = filter === 'active' ? 'active' : undefined
       const res = await api.getMonitorAlerts(status)
       setAlerts(res.alerts || [])
+      setTotal(typeof res.total === 'number' ? res.total : null)
     } catch { /* silent */ }
   }, [filter])
 
@@ -62,18 +66,35 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
     }
   }, [lastUpdate, fetchAlerts])
 
-  const visible = alerts.filter(a =>
-    sevFilter === 'todas' || a.severity === sevFilter
-  )
+  const isInfo = (a: Alert) => isInformationalAlert(a.alert_type, a.severity)
+
+  // "Problemas" (todas) excluye los informativos/completados; esos viven solo
+  // en la pestaña Info y nunca cuentan como incidencia activa.
+  const visible = alerts.filter(a => {
+    if (sevFilter === 'info') return isInfo(a)
+    if (isInfo(a)) return false
+    if (sevFilter === 'todas') return true
+    return a.severity === sevFilter
+  })
 
   // Contadores SIEMPRE sobre alertas activas: antes "Todas" era alerts.length
   // (incluía resueltas) y las pestañas de severidad no, así que el mismo panel
   // mostraba dos universos distintos.
   const activeAlerts = alerts.filter(a => !a.resolved)
-  const critical = activeAlerts.filter(a => a.severity === 'critical').length
-  const warning = activeAlerts.filter(a => a.severity === 'warning').length
-  const info = activeAlerts.filter(a => a.severity === 'info').length
-  const unacked = activeAlerts.filter(a => !a.acknowledged).length
+  const activeProblems = activeAlerts.filter(a => !isInfo(a))
+  const activeInfo = activeAlerts.filter(isInfo)
+  const critical = activeProblems.filter(a => a.severity === 'critical').length
+  const warning = activeProblems.filter(a => a.severity === 'warning').length
+  const info = activeInfo.length
+  const unacked = activeProblems.filter(a => !a.acknowledged).length
+
+  const MAX_VISIBLE = 50
+  const shown = visible.slice(0, MAX_VISIBLE)
+  // Estado honesto: si la API da total y la pestaña "Problemas" coincide con
+  // el filtro del servidor, "X de total"; si no, al menos "X de visible".
+  const serverTotal = sevFilter === 'todas' ? total : null
+  const totalForTab = serverTotal != null ? Math.max(serverTotal, visible.length) : visible.length
+  const showCountNote = totalForTab > shown.length
 
   async function handleAck(id: number) {
     await api.acknowledgeMonitorAlert(id)
@@ -87,7 +108,7 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
 
   async function handleResolveAll() {
     const scope = sevFilter === 'todas'
-      ? 'TODAS las alertas activas'
+      ? 'TODAS las alertas activas (incluye informativas del servidor)'
       : `TODAS las alertas activas de severidad ${sevFilter}`
     if (!confirm(`¿Resolver ${scope}?`)) return
     // Respeta el filtro visible: antes resolvía también las alertas ocultas
@@ -112,6 +133,9 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
 
   /** Highlight special alert types with distinctive colors */
   function alertTypeBadge(a: Alert): string {
+    if (isInfo(a)) {
+      return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+    }
     if (a.alert_type === 'view_gap_detected') {
       return 'bg-orange-500/20 text-orange-400 border-orange-500/30'
     }
@@ -148,10 +172,10 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
   }
 
   const sevTabs: { key: SevFilter; label: string; count: number; cls: string }[] = [
-    { key: 'todas', label: 'Todas', count: activeAlerts.length, cls: 'text-gray-400' },
+    { key: 'todas', label: 'Problemas', count: activeProblems.length, cls: 'text-gray-400' },
     { key: 'critical', label: 'Críticas', count: critical, cls: 'text-red-400' },
     { key: 'warning', label: 'Avisos', count: warning, cls: 'text-amber-400' },
-    { key: 'info', label: 'Info', count: info, cls: 'text-blue-400' },
+    { key: 'info', label: 'Info', count: info, cls: 'text-emerald-400' },
   ]
 
   return (
@@ -161,11 +185,11 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
         <h3 className="text-sm font-semibold text-gray-300 flex items-center gap-2">
           <Bell size={14} className={critical > 0 ? 'text-red-400 animate-pulse' : 'text-gray-500'} />
           Alertas
-          {alerts.length > 0 && (
+          {(unacked > 0 || activeProblems.length > 0) && (
             <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
               unacked > 0 ? 'bg-red-500/20 text-red-400' : 'bg-gray-500/20 text-gray-500'
             }`}>
-              {unacked > 0 ? `${unacked} nuevas` : alerts.length}
+              {unacked > 0 ? `${unacked} nuevas` : activeProblems.length}
             </span>
           )}
         </h3>
@@ -239,11 +263,22 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
       {visible.length === 0 ? (
         <div className="text-center py-8">
           <CheckCircle size={28} className="mx-auto mb-2 text-emerald-600" />
-          <p className="text-gray-500 text-xs">Sin alertas {filter === 'active' ? 'activas' : ''}</p>
+          <p className="text-gray-500 text-xs">
+            {sevFilter === 'info'
+              ? 'Sin informativos'
+              : `Sin alertas ${filter === 'active' ? 'activas' : ''}`}
+          </p>
         </div>
       ) : (
+        <>
+        {showCountNote && (
+          <p className="mb-1.5 text-[10px] text-gray-500">
+            Mostrando {shown.length} de {totalForTab}
+            {sevFilter === 'todas' && serverTotal == null ? ' (lista filtrada)' : ''}
+          </p>
+        )}
         <div className="space-y-1 max-h-[500px] overflow-y-auto">
-          {visible.slice(0, 50).map(a => (
+          {shown.map(a => (
             <div
               key={a.id}
               className={`text-xs rounded-lg border transition-colors ${
@@ -305,6 +340,7 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
             </div>
           ))}
         </div>
+        </>
       )}
     </div>
   )

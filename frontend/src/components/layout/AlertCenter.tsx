@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { api, parseApiDate, formatApiDate, formatTime } from '../../lib/api'
 import { useQuotaStatus, useChannelRestrictions } from '../../hooks/useQueries'
+import { classifyAlert, SIGNAL_LABELS, type AlertCategory } from '../../lib/alertCategories'
 import ImprovementStatusStrip from '../monitor/ImprovementStatusStrip'
 
 // Persistencia del plegado: guardamos el CONJUNTO de identidades de los avisos
@@ -94,7 +95,7 @@ interface EnforcementAlert {
   resolved?: boolean
 }
 
-type SignalKind = 'removal' | 'strike' | 'internal' | 'global'
+type SignalKind = AlertCategory | 'global'
 
 interface Signal {
   id: string
@@ -106,6 +107,9 @@ interface Signal {
   source: string
   confidence: string
   timestamp: string
+  firstSeen?: string
+  lastSeen?: string
+  occurrences?: number
   scope: string
   status: string
   effect: string
@@ -128,31 +132,73 @@ function signalFromAlert(alert: EnforcementAlert, channelNames: Map<number, stri
   const metadata = readMetadata(alert.metadata)
   const evidence = readMetadata(metadata.evidence as EnforcementAlert['metadata'])
   const classification = asText(metadata.classification, '')
-  const isStrike = alert.alert_type === 'spam_strike' || classification === 'confirmed_strike'
-  const isRemoval = alert.alert_type === 'silent_removal' || alert.alert_type === 'channel_delivery_unavailable'
-  const kind: SignalKind = isStrike ? 'strike' : isRemoval ? 'removal' : 'internal'
+  // Cada alerta se clasifica por su naturaleza real: solo spam_strike (o
+  // classification=confirmed_strike) es strike y solo silent_removal /
+  // channel_delivery_unavailable es retirada. Un fallo técnico (failed,
+  // packaging_invalid, phase_nonfatal, narración, etc.) nunca es "enforcement".
+  const kind: SignalKind = classifyAlert({
+    alert_type: alert.alert_type,
+    severity: alert.severity,
+    classification,
+  })
   const channel = alert.channel_id ? (channelNames.get(alert.channel_id) || `Canal ${alert.channel_id}`) : 'Todos los canales'
-  const source = asText(metadata.source, isRemoval ? 'Reconciliador / YouTube' : kind === 'strike' ? 'Enforcement' : 'Autotube')
-  const confidence = asText(metadata.confidence || evidence.confidence, kind === 'removal' ? 'No confirmada' : 'Explícita')
+  const defaultSource: Record<SignalKind, string> = {
+    removal: 'Reconciliador / YouTube',
+    strike: 'Enforcement',
+    internal: 'Política de Autotube',
+    technical: 'Autotube',
+    info: 'Autotube',
+    global: 'Autotube',
+  }
+  const defaultConfidence: Record<SignalKind, string> = {
+    removal: 'No confirmada',
+    strike: 'Explícita',
+    internal: 'Determinista',
+    technical: 'Directa',
+    info: 'Informativa',
+    global: 'Confirmada',
+  }
+  const source = asText(metadata.source, defaultSource[kind])
+  const confidence = asText(metadata.confidence || evidence.confidence, defaultConfidence[kind])
   const scope = asText(metadata.scope, alert.channel_id ? `Canal ${channel}` : 'Global')
-  const status = alert.resolved ? 'Resuelto' : alert.acknowledged ? 'Reconocido' : 'Activo'
+  const status = alert.resolved ? 'Resuelto' : alert.acknowledged ? 'Reconocido' : kind === 'info' ? 'Completado' : 'Activo'
+
+  // Alertas agregadas: metadata trae count / first_seen / last_seen.
+  const firstSeen = asText(metadata.first_seen, alert.created_at)
+  const lastSeen = asText(metadata.last_seen, firstSeen)
+  const rawCount = metadata.count
+  const occurrences = typeof rawCount === 'number'
+    ? rawCount
+    : typeof rawCount === 'string' && rawCount.trim() && !Number.isNaN(Number(rawCount))
+      ? Number(rawCount)
+      : undefined
+
+  const defaultEffect = kind === 'strike'
+    ? 'Cadencia del canal bloqueada o reducida'
+    : kind === 'removal'
+      ? 'Revisar evidencia; no cambia el estado a strike'
+      : kind === 'info'
+        ? 'Evento informativo; no requiere acción'
+        : kind === 'internal'
+          ? 'Protección local aplicada'
+          : 'Fallo técnico detectado; revisar diagnóstico'
+
   return {
     id: `alert:${alert.id}`,
     kind,
-    label: kind === 'strike' ? 'Strike confirmado' : kind === 'removal' ? 'Retirada no confirmada' : 'Enforcement interno',
+    label: SIGNAL_LABELS[kind],
     title: alert.entity_title || alert.title,
     channel,
     video: alert.entity_title || asText(metadata.video_title, ''),
     source,
     confidence,
-    timestamp: alert.created_at,
+    timestamp: lastSeen,
+    firstSeen,
+    lastSeen,
+    occurrences,
     scope,
     status,
-    effect: kind === 'strike'
-      ? 'Cadencia del canal bloqueada o reducida'
-      : kind === 'removal'
-        ? 'Revisar evidencia; no cambia el estado a strike'
-        : asText(metadata.effect, alert.message || 'Protección local aplicada'),
+    effect: asText(metadata.effect, alert.message || defaultEffect),
   }
 }
 
@@ -227,6 +273,9 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
   const [applyingAll, setApplyingAll] = useState(false)
   const [sessionWarnings, setSessionWarnings] = useState<{ account: string; channels: string[] }[]>([])
   const [monitorAlerts, setMonitorAlerts] = useState<EnforcementAlert[]>([])
+  // Total real devuelto por la API (respeta filtros). Puede no venir en
+  // versiones antiguas del backend: en ese caso queda null y no se inventa.
+  const [monitorTotal, setMonitorTotal] = useState<number | null>(null)
   const { data: restrictions, refetch: refetchRestrictions } = useChannelRestrictions()
   const queryClient = useQueryClient()
   const { data: quotaStatus } = useQuotaStatus()
@@ -255,12 +304,23 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
   useEffect(() => {
     let cancelled = false
     api.getMonitorAlerts('active', undefined, undefined, undefined, 100)
-      .then(data => { if (!cancelled) setMonitorAlerts((data.alerts || []) as EnforcementAlert[]) })
-      .catch(() => { if (!cancelled) setMonitorAlerts([]) })
+      .then(data => {
+        if (cancelled) return
+        setMonitorAlerts((data.alerts || []) as EnforcementAlert[])
+        setMonitorTotal(typeof data.total === 'number' ? data.total : null)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setMonitorAlerts([])
+        setMonitorTotal(null)
+      })
     return () => { cancelled = true }
   }, [restrictions?.generated_at])
 
-  const signals = useMemo(() => {
+  // Las señales se separan en incidencias (técnicas, retiradas, strikes y
+  // protección interna) e informativas/completadas. Solo las primeras cuentan
+  // como aviso de estado y pueden disparar la auto-expansión.
+  const { incidentSignals, infoSignals } = useMemo(() => {
     const fromAlerts = monitorAlerts.map(a => signalFromAlert(a, channelNames))
     const observedRemovals = channels
       .map(signalFromRemoval)
@@ -270,7 +330,7 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
       .map(c => ({
         id: `internal:${c.channel_id}`,
         kind: 'internal' as const,
-        label: 'Enforcement interno',
+        label: SIGNAL_LABELS.internal,
         title: c.verdict.label,
         channel: c.name || c.slug,
         source: 'Política de Autotube',
@@ -281,7 +341,11 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
         effect: c.verdict.detail,
       }))
     const merged = [...fromAlerts, ...observedRemovals, ...internalSignals]
-    return merged.filter((signal, index, all) => all.findIndex(item => item.id === signal.id) === index)
+      .filter((signal, index, all) => all.findIndex(item => item.id === signal.id) === index)
+    return {
+      incidentSignals: merged.filter(s => s.kind !== 'info'),
+      infoSignals: merged.filter(s => s.kind === 'info'),
+    }
   }, [monitorAlerts, channelNames, channels, restrictions?.generated_at])
 
   const quotaProjects: QuotaProject[] = useMemo(() => {
@@ -344,7 +408,9 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
     })),
   ], [quotaProjects, sessionWarnings])
 
-  const allSignals = useMemo(() => [...signals, ...globalSignals], [signals, globalSignals])
+  const allSignals = useMemo(() => [...incidentSignals, ...globalSignals], [incidentSignals, globalSignals])
+  // Solo incidencias reales cuentan como "avisos de estado"; los informativos
+  // (completados, heartbeats, checkpoints) no inflan el total.
   const totalAvisos = Math.max(allSignals.length, actionable.length)
 
   // Identidades de los avisos actuales (para auto-expansión solo ante algo nuevo).
@@ -392,6 +458,7 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
       ])
       const data = await api.getMonitorAlerts('active', undefined, undefined, undefined, 100)
       setMonitorAlerts((data.alerts || []) as EnforcementAlert[])
+      setMonitorTotal(typeof data.total === 'number' ? data.total : null)
     } catch { /* noop */ }
     setBusy(null)
   }
@@ -472,6 +539,11 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
               {sessionWarnings.length} sesión{sessionWarnings.length > 1 ? 'es' : ''} caducada{sessionWarnings.length > 1 ? 's' : ''}
             </span>
           )}
+          {infoSignals.length > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 font-medium whitespace-nowrap">
+              {infoSignals.length} informativo{infoSignals.length !== 1 ? 's' : ''}
+            </span>
+          )}
         </span>
 
         <span className="ml-auto flex items-center gap-1.5 text-gray-400 whitespace-nowrap flex-shrink-0">
@@ -501,16 +573,36 @@ export default function AlertCenter({ onOpenReport }: AlertCenterProps) {
           <ImprovementStatusStrip />
 
           {/* Registro de señales: cada origen tiene una etiqueta propia. En
-              particular, una retirada observada nunca se presenta como strike. */}
+              particular, una retirada observada nunca se presenta como strike
+              y un error técnico nunca se presenta como enforcement. */}
           {allSignals.length > 0 && (
             <section aria-labelledby="alert-center-signals" className="rounded-lg border border-surface-border px-3 py-2 bg-dark-800/60">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <HelpCircle size={14} className="text-gray-300" />
-                <h2 id="alert-center-signals" className="font-semibold text-sm text-gray-200">Señales y enforcement</h2>
+                <h2 id="alert-center-signals" className="font-semibold text-sm text-gray-200">Señales y eventos</h2>
                 <span className="text-[10px] text-gray-500">evidencia separada de la protección interna</span>
+                {monitorTotal != null && (
+                  <span className="ml-auto text-[10px] text-gray-500 whitespace-nowrap">
+                    mostrando {monitorAlerts.length} de {monitorTotal} alerta{monitorTotal !== 1 ? 's' : ''}
+                  </span>
+                )}
               </div>
               <div className="mt-2 space-y-2">
                 {allSignals.map(signal => <SignalRow key={signal.id} signal={signal} />)}
+              </div>
+            </section>
+          )}
+
+          {/* Información y completados: no son incidencias ni cuentan en el total. */}
+          {infoSignals.length > 0 && (
+            <section aria-labelledby="alert-center-info" className="rounded-lg border border-emerald-500/20 px-3 py-2 bg-dark-800/50">
+              <div className="flex items-center gap-2 flex-wrap">
+                <CheckCircle2 size={14} className="text-emerald-300 flex-shrink-0" />
+                <h2 id="alert-center-info" className="font-semibold text-sm text-emerald-200">Información y completados</h2>
+                <span className="text-[10px] text-gray-500">no cuentan como incidencia activa</span>
+              </div>
+              <div className="mt-2 space-y-2">
+                {infoSignals.map(signal => <SignalRow key={signal.id} signal={signal} />)}
               </div>
             </section>
           )}
@@ -717,7 +809,11 @@ function ChannelCard({ c, busy, onOpenReport, onRestore, onUnblock, onStudioScan
               <span className="font-medium text-amber-300/80">Discrepancias BD↔YouTube:</span>
               {c.youtube.discrepancies.map((d, i) => (
                 <span key={i} className="bg-dark-700 px-1.5 py-0.5 rounded text-gray-300">
-                  {d.type === 'bd_published_yt_removed' ? '⚠ BD dice publicado pero está ELIMINADO' : 'BD dice publicado pero YouTube lo tiene programado/privado'}
+                  {d.type.endsWith('_removed')
+                    ? '⚠ BD dice publicado pero está ELIMINADO'
+                    : d.type.endsWith('_age_restricted')
+                      ? '⚠ BD dice publicado pero tiene RESTRICCIÓN DE EDAD'
+                      : 'BD dice publicado pero YouTube lo tiene programado/privado'}
                   {d.publish_at ? ` · ${fmtDate(d.publish_at)}` : ''} · {d.title}
                 </span>
               ))}
@@ -787,14 +883,29 @@ function SignalRow({ signal }: { signal: Signal }) {
     removal: { border: 'border-amber-500/30', badge: 'bg-amber-500/15 text-amber-200 border-amber-500/30' },
     strike: { border: 'border-red-500/35', badge: 'bg-red-500/15 text-red-200 border-red-500/35' },
     internal: { border: 'border-cyan-500/25', badge: 'bg-cyan-500/10 text-cyan-200 border-cyan-500/25' },
+    technical: { border: 'border-orange-500/25', badge: 'bg-orange-500/10 text-orange-200 border-orange-500/25' },
+    info: { border: 'border-emerald-500/20', badge: 'bg-emerald-500/10 text-emerald-200 border-emerald-500/25' },
     global: { border: 'border-sky-500/25', badge: 'bg-sky-500/10 text-sky-200 border-sky-500/25' },
   }
   const style = styles[signal.kind]
+  const firstSeen = signal.firstSeen || signal.timestamp
+  const lastSeen = signal.lastSeen || signal.timestamp
+  const isAggregated = (signal.occurrences ?? 0) > 1 || (!!firstSeen && !!lastSeen && firstSeen !== lastSeen)
   return (
     <article className={`rounded-md border ${style.border} bg-dark-900/35 px-3 py-2`}>
       <div className="flex items-start gap-2 flex-wrap">
         <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${style.badge}`}>{signal.label}</span>
         <span className="font-medium text-sm text-gray-100 min-w-0">{signal.title}</span>
+        {signal.occurrences != null && signal.occurrences > 1 && (
+          <span className="px-1.5 py-0.5 rounded bg-dark-700 text-[10px] text-gray-300 whitespace-nowrap">
+            ×{signal.occurrences} ocurrencias
+          </span>
+        )}
+        {isAggregated && lastSeen && (
+          <span className="text-[10px] text-gray-500 whitespace-nowrap">
+            actualizada {fmtDate(lastSeen)}
+          </span>
+        )}
         <span className="ml-auto text-[10px] text-gray-500">{signal.status}</span>
       </div>
       <dl className="mt-1.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-1 text-[10px]">
@@ -802,7 +913,13 @@ function SignalRow({ signal }: { signal: Signal }) {
         {signal.video && <SignalField label="Vídeo" value={signal.video} />}
         <SignalField label="Fuente" value={signal.source} />
         <SignalField label="Confianza" value={signal.confidence} />
-        <SignalField label="Detectado" value={fmtDate(signal.timestamp) || 'Sin timestamp'} />
+        {isAggregated && firstSeen && (
+          <SignalField label="Primera detección" value={fmtDate(firstSeen) || 'Sin timestamp'} />
+        )}
+        <SignalField
+          label={isAggregated ? 'Última detección' : 'Detectado'}
+          value={fmtDate(lastSeen) || 'Sin timestamp'}
+        />
         <SignalField label="Alcance" value={signal.scope} />
         <div className="sm:col-span-2"><SignalField label="Efecto" value={signal.effect} /></div>
       </dl>

@@ -67,3 +67,37 @@ def test_egress_agents_missing_file(tmp_path, monkeypatch):
     monkeypatch.setattr(reg, "_db_channel", lambda slug: None)
     assert ec.is_egress_managed("canal2") is False
     assert ec.get_egress_client("canal2") is None
+
+
+def test_healthz_bypasses_down_flag_but_business_ops_stay_fail_closed(agents_file, monkeypatch):
+    """El monitor debe poder detectar recuperación con egress_down=1."""
+    import database.db_extended as db_ext
+
+    class _DownDB:
+        def __init__(self, *a, **k):
+            pass
+
+        def get_system_state(self, key):
+            return "1" if key == "egress_down_canal_managed" else None
+
+    monkeypatch.setattr(db_ext, "ExtendedDatabase", _DownDB)
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True, "egress_ok": True, "egress_ip": "1.2.3.4"}
+
+    called = []
+    monkeypatch.setattr(ec.requests, "get", lambda *a, **k: called.append((a, k)) or _Resp())
+    monkeypatch.setattr(
+        ec.requests, "post",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no debe llamar post")),
+    )
+    client = ec.get_egress_client("canal_managed")
+    assert client.healthz()["ok"] is True
+    assert called, "healthz debe contactar con el gateway pese al flag egress_down"
+
+    import pytest
+    with pytest.raises(ec.EgressAgentUnavailableError):
+        client.ytdlp("classify", {"yt_id": "abc"})

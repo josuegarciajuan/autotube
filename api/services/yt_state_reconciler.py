@@ -355,6 +355,31 @@ def reconcile_recent_shorts(db=None) -> dict:
     return summary
 
 
+def _recent_video_rows(db, since: str) -> list[dict]:
+    """Filas de vídeos recientes, tolerando esquemas sin columnas opcionales."""
+    base_cols = ("id, channel_id, yt_video_id, status, privacy_status, "
+                 "yt_visibility, yt_checked_at, titulo_final, uploaded_at, created_at")
+    extended_cols = base_cols + ", error_message, progress_phase, source_mode"
+    where = """FROM videos WHERE yt_video_id IS NOT NULL AND yt_video_id != ''
+                 AND COALESCE(uploaded_at, created_at) >= ?"""
+    try:
+        with db._connect() as conn:
+            rows = conn.execute(f"SELECT {extended_cols} {where}", (since,)).fetchall()
+        return [dict(r) if isinstance(r, dict) else dict(r) for r in rows]
+    except Exception:
+        pass
+    with db._connect() as conn:
+        rows = conn.execute(f"SELECT {base_cols} {where}", (since,)).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        item.setdefault("error_message", "")
+        item.setdefault("progress_phase", "")
+        item.setdefault("source_mode", None)
+        out.append(item)
+    return out
+
+
 def reconcile_recent_videos(db=None, lookback_days: int = 45) -> dict:
     """Cache quota-free external visibility for long-form videos.
 
@@ -368,13 +393,8 @@ def reconcile_recent_videos(db=None, lookback_days: int = 45) -> dict:
     summary = {"checked": 0, "updated": 0, "alerts": 0, "errors": 0}
     acked_ids = _acked_mismatch_video_ids(db)
     since = (now - timedelta(days=lookback_days)).isoformat()
-    with db._connect() as conn:
-        rows = conn.execute(
-            """SELECT id, channel_id, yt_video_id, status, privacy_status,
-                      yt_visibility, yt_checked_at, titulo_final
-               FROM videos WHERE yt_video_id IS NOT NULL AND yt_video_id != ''
-                 AND COALESCE(uploaded_at, created_at) >= ?""", (since,)
-        ).fetchall()
+    rows = _recent_video_rows(db, since)
+    from api.services.channel_policy import is_intentional_yt_removal
     for raw in rows:
         video = dict(raw)
         checked = _parse_iso(video.get("yt_checked_at"))
@@ -397,9 +417,17 @@ def reconcile_recent_videos(db=None, lookback_days: int = 45) -> dict:
             summary["updated"] += 1
 
             # Un vídeo cuya retirada YA está registrada canónicamente
-            # (deleted_on_yt por el sweep) no necesita una alerta de mismatch:
-            # sería ruido redundante y crítico sobre un hecho ya conocido.
+            # (deleted_on_yt por el sweep) o es una retirada intencional por
+            # duplicado canónico no necesita una alerta de mismatch: sería
+            # ruido redundante y crítico sobre un hecho ya conocido.
             if (video.get("status") or "") in ("deleted_on_yt", "removed"):
+                continue
+            if is_intentional_yt_removal(
+                status=video.get("status"),
+                error_message=video.get("error_message") or "",
+                progress_phase=video.get("progress_phase") or "",
+                source_mode=video.get("source_mode"),
+            ):
                 continue
 
             expected = (video.get("privacy_status") or "").strip().lower()

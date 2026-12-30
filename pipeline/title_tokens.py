@@ -100,13 +100,51 @@ CONNECTOR_TAIL_WORDS: frozenset[str] = frozenset(normalize(w) for w in (
     "entre", "desde", "hacia", "su", "sus", "mi", "tu", "al", "se", "lo",
     "ni", "pero", "porque", "cuando", "donde", "si", "no", "mas", "muy",
     "tan", "como", "anda", "the", "of", "to", "in", "and", "or",
+    # Ya estaban en ``title_guard._DANGLING_TAILS``; se centralizan aquí para
+    # que ambos guardias coincidan en el veredicto.
+    "tras", "hasta", "solo",
 ))
 
-# Pronombres tónicos que se escriben con tilde y que, al normalizar la tilde
-# («él» → «el», «tú» → «tu», «mí» → «mi»), colisionan con artículos/posesivos
-# de CONNECTOR_TAIL_WORDS. SÍ pueden cerrar una frase completa
-# («…que soñó la misma vida que él»). Se comparan SIN normalizar.
+# Palabras tónicas que se escriben con tilde y que, al normalizar la tilde,
+# colisionan con conectores/artículos/posesivos de CONNECTOR_TAIL_WORDS o con
+# los verbos «apertura» de APERTURE_VERBS (ver más abajo). SÍ pueden cerrar una
+# frase completa y se comparan SIN normalizar (se preserva la tilde):
+#   «…que soñó la misma vida que él»      (él ≠ el)
+#   «…nadie sabe por qué»                 (qué ≠ que)
+#   «El día que todo cambió»              (cambió ≠ cambio)
+# Un cierre con la forma átona («…nadie sabe que», «…por que», «…cambia») se
+# sigue rechazando como conector/verbo colgante.
 ACCENTED_PRONOUN_TAILS: frozenset[str] = frozenset({"él", "tú", "mí", "sí"})
+
+# Interrogativos/exclamativos tónicos y otras colisiones de tilde con la lista
+# de conectores (más/sé/dé/sólo/aún/porqué) o con verbos apertura en pretérito
+# («cambió» normaliza a «cambio», que está en APERTURE_VERBS).
+ACCENTED_TONIC_TAILS: frozenset[str] = frozenset({
+    # Interrogativos tónicos (qué/quien/cómo/cuándo/dónde/cuál/cuánto...).
+    "qué", "quién", "quiénes", "cómo", "cuándo", "dónde", "adónde",
+    "cuál", "cuáles", "cuánto", "cuánta", "cuántos", "cuántas",
+    # Otras palabras con tilde diacrítica que colisionan con conectores.
+    # («aún» NO se incluye: el guardia trata «aun/aún» final como adverbio
+    # colgante, p. ej. «…enigmas que aún».)
+    "más", "sé", "dé", "sólo", "porqué",
+    # Pretéritos perfectos simples que colisionan con APERTURE_VERBS.
+    "cambió", "logró", "desafió", "permitió", "convirtió", "provocó",
+    "reveló", "ocultó", "causó", "desapareció", "sobrevivió",
+    "necesitó", "explicó", "descubrió", "requirió",
+})
+
+# Vocabulario completo de cierres tónicos legítimos (se comprueba tal cual,
+# en minúsculas y con la tilde intacta, antes de normalizar).
+ACCENTED_COMPLETE_WORDS: frozenset[str] = (
+    ACCENTED_PRONOUN_TAILS | ACCENTED_TONIC_TAILS
+)
+
+
+def is_accented_complete_word(word: str) -> bool:
+    """True if *word* is a tonic accented closing word that must not be
+    mistaken for its accent-stripped connector/verb homograph."""
+    cleaned = str(word or "").strip("«»\"'()[]¿?¡!.,;:…").lower()
+    return cleaned in ACCENTED_COMPLETE_WORDS
 
 # Trailing punctuation that signals an obviously cut/injected title.
 _DANGLING_PUNCT = ("—", "–", "-", "|", "(", "[", ",", ":", "«", '"', "'", "/")
@@ -131,7 +169,9 @@ def has_dangling_tail(text: str) -> bool:
     if not core:
         return True
     last_word = core.split()[-1]
-    if last_word.strip("«»\"'()[]").lower() in ACCENTED_PRONOUN_TAILS:
+    # Comprobar la palabra con su tilde ANTES de normalizar: «qué»/«por qué»
+    # no son el conector «que», «él» no es «el», «cambió» no es «cambio».
+    if is_accented_complete_word(last_word):
         return False
     last_norm = normalize(last_word).strip("«»\"'()[]")
     return last_norm in CONNECTOR_TAIL_WORDS
@@ -182,7 +222,12 @@ def is_complete_title(text: str) -> tuple[bool, str]:
     if has_dangling_tail(raw):
         return False, "dangling_tail"
     core = raw.rstrip(_SENTENCE_END).strip()
-    last_norm = normalize(core.split()[-1] if core.split() else "").strip("«»\"'()[]")
+    last_word = core.split()[-1] if core.split() else ""
+    # Un cierre tónico con tilde («…por qué», «…que él», «…todo cambió»,
+    # «…y aún») es una frase completa; no debe colisionar con la forma átona.
+    if is_accented_complete_word(last_word):
+        return True, ""
+    last_norm = normalize(last_word).strip("«»\"'()[]")
     if last_norm in APERTURE_VERBS:
         return False, "aperture_verb"
     if last_norm in DANGLING_TAIL_EXTRA:

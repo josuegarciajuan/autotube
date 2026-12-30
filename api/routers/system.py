@@ -783,6 +783,7 @@ def channel_restrictions():
         youtube = {"shorts": [], "videos": [], "age_restricted": [], "removed": [],
                    "discrepancies": [], "checked_at": None}
         try:
+            from api.services.channel_policy import is_intentional_yt_removal
             with db._connect() as conn:
                 shorts = conn.execute(
                     """SELECT id, youtube_id, title, status, published_at, publish_at,
@@ -793,8 +794,7 @@ def channel_restrictions():
                     (cid,),
                 ).fetchall()
                 videos = conn.execute(
-                    """SELECT yt_video_id, titulo_final, status, uploaded_at
-                       FROM videos
+                    """SELECT * FROM videos
                        WHERE channel_id=? AND yt_video_id IS NOT NULL AND yt_video_id != ''
                        ORDER BY id DESC LIMIT 6""",
                     (cid,),
@@ -840,8 +840,52 @@ def channel_restrictions():
                             "type": "bd_published_yt_removed",
                             "youtube_id": s["youtube_id"], "title": entry["title"],
                         })
+            for v in videos:
+                vd = dict(v)
+                yt_id = vd.get("yt_video_id") or ""
+                if not yt_id:
+                    continue
+                vis = vd.get("yt_visibility") or "unknown"
+                vstatus = (vd.get("status") or "").strip().lower()
+                title = (vd.get("titulo_final") or "")[:60]
+                ventry = {
+                    "id": vd.get("id"), "youtube_id": yt_id,
+                    "title": title, "visibility": vis,
+                    "status": vd.get("status"),
+                    "published_at": vd.get("published_at"),
+                    "publish_at": vd.get("target_public_at"),
+                }
+                # Retirada intencional/canónica (duplicado borrado por nuestro
+                # cleanup) no es una discrepancia externa ni una alerta.
+                if is_intentional_yt_removal(
+                    status=vd.get("status"),
+                    error_message=vd.get("error_message") or "",
+                    progress_phase=vd.get("progress_phase") or "",
+                    source_mode=vd.get("source_mode"),
+                ):
+                    continue
+                if vis == "age_restricted":
+                    youtube["age_restricted"].append(ventry)
+                    if vstatus in ("published", "uploaded", "uploaded_private", "warming"):
+                        youtube["discrepancies"].append({
+                            "type": "bd_published_yt_age_restricted",
+                            "youtube_id": yt_id, "title": title,
+                            "publish_at": ventry.get("publish_at"),
+                        })
+                elif vis == "removed":
+                    youtube["removed"].append(ventry)
+                    if vstatus in ("published", "uploaded", "uploaded_private", "warming"):
+                        youtube["discrepancies"].append({
+                            "type": "bd_published_yt_removed",
+                            "youtube_id": yt_id, "title": title,
+                        })
             youtube["videos"] = [dict(v) for v in videos]
             checked = [s["yt_checked_at"] for s in shorts if s["yt_checked_at"]]
+            checked += [
+                v["yt_checked_at"] for v in
+                (dict(row) for row in videos)
+                if v.get("yt_checked_at")
+            ]
             youtube["checked_at"] = max(checked) if checked else None
         except Exception:
             pass

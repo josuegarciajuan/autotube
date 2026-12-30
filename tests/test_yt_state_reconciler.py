@@ -251,3 +251,49 @@ def test_longform_mismatch_without_ack_alerts(monkeypatch):
     summary, calls = _run_longform_mismatch(monkeypatch, [])
     assert summary["alerts"] == 1
     assert calls and calls[0]["alert_type"] == rec.ALERT_TYPE_LONGFORM_MISMATCH
+
+
+class _IntentionalVideosDB:
+    def __init__(self):
+        import sqlite3
+
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute(
+            """CREATE TABLE videos (
+                 id INTEGER PRIMARY KEY, channel_id INTEGER, yt_video_id TEXT,
+                 status TEXT, privacy_status TEXT, yt_visibility TEXT,
+                 yt_checked_at TEXT, yt_checked_source TEXT, titulo_final TEXT,
+                 uploaded_at TEXT, created_at TEXT, error_message TEXT,
+                 progress_phase TEXT, source_mode TEXT)"""
+        )
+        self.conn.execute(
+            """INSERT INTO videos (id, channel_id, yt_video_id, status, privacy_status,
+                   uploaded_at, error_message, progress_phase, source_mode)
+               VALUES (4020, 3, 'DUP4020', 'deleted_on_yt', 'public', ?,
+                       'Deleted as duplicate of canonical video on 2026-12-01',
+                       'cleanup_duplicate', 'original')""",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
+        self.conn.commit()
+
+    def _connect(self):
+        return self.conn
+
+    def get_system_state(self, key):
+        return None
+
+
+def test_reconcile_does_not_recreate_mismatch_for_intentional_duplicate(monkeypatch):
+    db = _IntentionalVideosDB()
+    monkeypatch.setattr(rec, "classify_video_visibility", lambda yt: "removed")
+    monkeypatch.setattr(rec, "_feed_public_ids", lambda db_, cid: {})
+    calls = []
+    monkeypatch.setattr(
+        "api.services.lifecycle_monitor.emit_alert",
+        lambda db_, **kw: calls.append(kw) or 1,
+    )
+    summary = rec.reconcile_recent_videos(db)
+    assert summary["checked"] == 1
+    assert summary["alerts"] == 0
+    assert calls == []

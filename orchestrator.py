@@ -100,6 +100,11 @@ class PipelineOrchestrator:
         # Fase 2 (search-first): candidatos de tema por demanda de búsqueda,
         # recolectados al inicio de la generación del guion.
         self._demand_candidates: list = []
+        # Queries normalizadas de candidatos de demanda ya consumidos/rechazados
+        # en esta instancia (cinturón en memoria; la verdad durable está en
+        # topic_demand_candidates.status). Evita que los fallbacks reintroduzcan
+        # un candidato descartado dentro del mismo intento.
+        self._demand_suppressed_queries: set = set()
         self._last_ranking: list = []  # Fase 4: desglose del último ranking
         # Soft niche guard state (persisted by the worker).
         self._niche_score: float = 0.0
@@ -781,12 +786,10 @@ class PipelineOrchestrator:
         # No bloquea por sí sola: solo descarta fuera-de-nicho cuando queda al
         # menos una fuente on-niche (evita la inanición del canal).
         try:
-            from pipeline.niche_guard import filter_on_niche
             _strict_niche = bool(getattr(self, "config", None)
                                  and getattr(self.config, "NICHE_GUARD_STRICT", False))
-            content_items, _niche_dropped = filter_on_niche(
+            content_items, _niche_dropped = self._filter_on_niche_marking_demand(
                 content_items,
-                lambda ci: f"{ci.get('title') or ''} {ci.get('text') or ''}"[:400],
                 getattr(self, "config", None),
                 strict=_strict_niche,
             )
@@ -797,9 +800,8 @@ class PipelineOrchestrator:
                 # dejar el canal seco.
                 _demand_items = self._demand_items_as_content(limit=_pool)
                 if _demand_items:
-                    content_items, _ = filter_on_niche(
+                    content_items, _ = self._filter_on_niche_marking_demand(
                         _demand_items,
-                        lambda ci: f"{ci.get('title') or ''} {ci.get('text') or ''}"[:400],
                         getattr(self, "config", None),
                         strict=True,
                     )
@@ -854,10 +856,7 @@ class PipelineOrchestrator:
                         continue
                     _sem_rejected += 1
                     _sem_last_reject = _ev
-                    try:
-                        self.db.mark_content_used(_ci.get("id"))
-                    except Exception:  # noqa: BLE001
-                        pass
+                    self._discard_candidate(_ci, demand_status="rejected")
                     continue
                 _sem_kept.append(_ci)
             content_items = _sem_kept
@@ -870,6 +869,13 @@ class PipelineOrchestrator:
                     _ev = self._semantic_niche_eval(_ctext)
                     if _ev.get("applied") and not _ev.get("allowed"):
                         self._set_niche_state_from_eval(_ev)
+                        # Clasificador caído: no se marca el candidato como
+                        # rechazado de forma permanente, sólo se evita
+                        # reintroducirlo en este intento.
+                        if _ev.get("reason") == "clasificador_fallo":
+                            self._suppress_demand_query(_ci.get("demand_query"))
+                        else:
+                            self._discard_candidate(_ci, demand_status="rejected")
                         continue
                     content_items.append(_ci)
             if not content_items:
@@ -935,7 +941,7 @@ class PipelineOrchestrator:
                             self.canal, (_ct_title or _ct)[:70], (_dup_label or "")[:70],
                         )
                         self._script_reject["dedup"] += 1
-                        self.db.mark_content_used(content_item.get("id"))
+                        self._discard_candidate(content_item, demand_status="used")
                         # La idea del banco que produjo este candidato se rechaza
                         # también: si sigue READY se vuelve a ofrecer en cada
                         # pasada (bucle READY → dedup → READY, canal2 dic-2026).
@@ -976,10 +982,7 @@ class PipelineOrchestrator:
                     self.canal, (_ct_title or _ct)[:80], _verdict.reason,
                 )
                 self._script_reject["safety"] += 1
-                try:
-                    self.db.mark_content_used(content_item.get("id"))
-                except Exception as _mcu:
-                    logger.warning(f"[{self.canal}] mark_content_used failed: {_mcu}")
+                self._discard_candidate(content_item, demand_status="rejected")
                 if content_item.get("idea_id"):
                     try:
                         from pipeline.ideas import selector as _ideas_sel2
@@ -1090,10 +1093,7 @@ class PipelineOrchestrator:
                         "[%s] Guion rechazado por seguridad (post-guion): '%s' — %s",
                         self.canal, _tit[:80], _post.reason,
                     )
-                    try:
-                        self.db.mark_content_used(content_item.get("id"))
-                    except Exception as _mcu2:
-                        logger.warning(f"[{self.canal}] mark_content_used failed: {_mcu2}")
+                    self._discard_candidate(content_item, demand_status="rejected")
                     # A safe source may still become unsafe after the LLM
                     # reframes it. Consume that candidate and continue with
                     # the next source instead of turning one rejection into
@@ -3158,24 +3158,126 @@ class PipelineOrchestrator:
         except Exception:
             return None
 
+    @staticmethod
+    def _norm_demand_query(query) -> str:
+        return " ".join(str(query or "").split()).lower()
+
+    def _demand_suppressed_set(self) -> set:
+        s = getattr(self, "_demand_suppressed_queries", None)
+        if not isinstance(s, set):
+            s = set()
+            self._demand_suppressed_queries = s
+        return s
+
+    def _suppress_demand_query(self, query) -> None:
+        """Filtra una query en memoria (mismo intento y siguientes del worker)."""
+        key = self._norm_demand_query(query)
+        if key:
+            self._demand_suppressed_set().add(key)
+
+    def _load_demand_suppressed_from_db(self) -> set:
+        suppressed: set = set()
+        try:
+            cid = self._get_channel_id()
+            getter = getattr(self.db, "get_suppressed_topic_demand_queries", None)
+            if cid is not None and callable(getter):
+                for q in (getter(cid) or []):
+                    key = self._norm_demand_query(q)
+                    if key:
+                        suppressed.add(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] load suppressed demand queries failed: %s",
+                         getattr(self, "canal", "?"), exc)
+        return suppressed
+
+    def _mark_demand_query_rejected(self, query, status: str = "rejected") -> None:
+        """Marca la query como usada/rechazada (memoria + DB, scope por canal)."""
+        norm = self._norm_demand_query(query)
+        if not norm:
+            return
+        self._demand_suppressed_set().add(norm)
+        try:
+            cid = self._get_channel_id()
+            if cid is None:
+                return
+            if status == "used":
+                method = getattr(self.db, "mark_topic_demand_used", None)
+            else:
+                method = getattr(self.db, "mark_topic_demand_rejected", None)
+            if not callable(method) and status != "used":
+                method = getattr(self.db, "mark_topic_demand_used", None)
+            if callable(method):
+                method(cid, " ".join(str(query or "").split()))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[%s] mark demand candidate %s failed: %s",
+                         getattr(self, "canal", "?"), status, exc)
+
+    def _discard_candidate(self, content_item: dict, demand_status: str = "rejected") -> None:
+        """Descarta un candidato: raw_content (si tiene id) y demanda persistida."""
+        if not isinstance(content_item, dict):
+            return
+        cid = content_item.get("id")
+        if cid is not None:
+            try:
+                self.db.mark_content_used(cid)
+            except Exception as _mcu:
+                logger.warning(f"[{self.canal}] mark_content_used failed: {_mcu}")
+        if str(content_item.get("source") or "") == "topic_demand":
+            q = content_item.get("demand_query") or content_item.get("text") or ""
+            self._mark_demand_query_rejected(q, status=demand_status)
+
+    def _filter_on_niche_marking_demand(self, items, cfg, strict: bool = False):
+        """filter_on_niche que además marca los candidatos de demanda descartados."""
+        from pipeline.niche_guard import filter_on_niche
+        items = list(items or [])
+        demand_items = [
+            ci for ci in items
+            if isinstance(ci, dict) and str(ci.get("source") or "") == "topic_demand"
+            and ci.get("demand_query")
+        ]
+        kept, dropped = filter_on_niche(
+            items,
+            lambda ci: f"{ci.get('title') or ''} {ci.get('text') or ''}"[:400],
+            cfg,
+            strict=strict,
+        )
+        if dropped and demand_items:
+            kept_ids = {id(ci) for ci in kept}
+            for ci in demand_items:
+                if id(ci) not in kept_ids:
+                    self._mark_demand_query_rejected(ci.get("demand_query"), status="rejected")
+        return kept, dropped
+
     def _demand_items_as_content(self, limit: int = 5) -> list[dict]:
         """Convierte candidatos de demanda (Fase 2) en content_items de respaldo.
 
         Permite guionar por demanda real cuando los scrapers externos están
         bloqueados y ``get_unused_content`` queda vacío, evitando dejar el canal
         seco. ``id`` es None (no son filas de raw_content); el consumo se marca
-        vía ``mark_topic_demand_used``.
+        vía ``mark_topic_demand_used`` / ``mark_topic_demand_rejected``.
         """
         items: list[dict] = []
         _rejected = 0
+        _seen: set[str] = set()
+        suppressed = self._demand_suppressed_set()
         for c in (getattr(self, "_demand_candidates", []) or []):
             q = " ".join(str(c.get("query") or "").split())
             if not q:
                 continue
+            norm = self._norm_demand_query(q)
+            if norm in suppressed or norm in _seen:
+                continue
+            _seen.add(norm)
             _ev = self._semantic_niche_eval(q)
             if _ev.get("applied") and not _ev.get("allowed"):
                 _rejected += 1
                 self._set_niche_state_from_eval(_ev)
+                if _ev.get("reason") == "clasificador_fallo":
+                    # Fallo del clasificador: no es rechazo definitivo; solo
+                    # no reofrecerlo en esta pasada.
+                    self._suppress_demand_query(q)
+                else:
+                    self._mark_demand_query_rejected(q, status="rejected")
                 continue
             items.append({
                 "id": None,
@@ -3199,15 +3301,25 @@ class PipelineOrchestrator:
     def _shorts_winner_items(self, limit: int = 3) -> list[dict]:
         """I-06: content_items a partir de candidatos sembrados desde shorts."""
         items: list[dict] = []
+        _seen: set[str] = set()
+        suppressed = self._demand_suppressed_set()
         for c in (getattr(self, "_demand_candidates", []) or []):
             if str(c.get("source") or "") != "shorts_winner":
                 continue
             q = " ".join(str(c.get("query") or "").split())
             if not q:
                 continue
+            norm = self._norm_demand_query(q)
+            if norm in suppressed or norm in _seen:
+                continue
+            _seen.add(norm)
             _ev = self._semantic_niche_eval(q)
             if _ev.get("applied") and not _ev.get("allowed"):
                 self._set_niche_state_from_eval(_ev)
+                if _ev.get("reason") == "clasificador_fallo":
+                    self._suppress_demand_query(q)
+                else:
+                    self._mark_demand_query_rejected(q, status="rejected")
                 continue
             items.append({
                 "id": None,
@@ -3225,22 +3337,29 @@ class PipelineOrchestrator:
         return items
 
     def _load_persisted_demand_candidates(self) -> list[dict]:
-        """Lee candidatos ``new`` ya persistidos en ``topic_demand_candidates``.
+        """Lee candidatos activos ya persistidos en ``topic_demand_candidates``.
 
-        Sin esto los temas sembrados por ``_seed_topics_from_shorts`` (I-06)
-        quedaban en la tabla y nunca llegaban al guion.
+        Excluye ``used``/``rejected`` en SQL para que los consumidos no ocupen
+        el ``LIMIT`` y los temas sembrados sigan llegando al guion.
         """
         try:
             cid = self._get_channel_id()
             if cid is None or not hasattr(self.db, "get_recent_topic_demand_candidates"):
                 return []
-            rows = self.db.get_recent_topic_demand_candidates(
-                cid, limit=50, min_score=0.0
-            ) or []
+            try:
+                rows = self.db.get_recent_topic_demand_candidates(
+                    cid, limit=50, min_score=0.0,
+                    exclude_statuses=("used", "rejected"),
+                ) or []
+            except TypeError:
+                rows = self.db.get_recent_topic_demand_candidates(
+                    cid, limit=50, min_score=0.0
+                ) or []
         except Exception as exc:  # noqa: BLE001
             logger.debug("[%s] persisted demand candidates error: %s", self.canal, exc)
             return []
         out: list[dict] = []
+        suppressed = self._demand_suppressed_set()
         for r in rows:
             if not isinstance(r, dict):
                 try:
@@ -3248,10 +3367,12 @@ class PipelineOrchestrator:
                 except Exception:  # noqa: BLE001
                     continue
             status = str(r.get("status") or "new").strip().lower()
-            if status == "used":
+            if status in ("used", "rejected"):
                 continue
             q = " ".join(str(r.get("query") or "").split())
             if not q:
+                continue
+            if self._norm_demand_query(q) in suppressed:
                 continue
             out.append({
                 "query": q,
@@ -3275,6 +3396,10 @@ class PipelineOrchestrator:
             if cid is None or cfg is None:
                 self._demand_candidates = []
                 return []
+            # Refrescar queries suprimidas del canal (usadas/rechazadas) para
+            # no reofrecerlas aunque el autocompletado las vuelva a sugerir.
+            self._demand_suppressed_set().update(self._load_demand_suppressed_from_db())
+            suppressed = self._demand_suppressed_set()
             try:
                 candidates = seed_channel(self.db, cid, cfg, persist=True) or []
             except Exception as exc:  # noqa: BLE001
@@ -3288,7 +3413,9 @@ class PipelineOrchestrator:
                 q = " ".join(str(c.get("query") or "").split())
                 if not q:
                     continue
-                key = q.lower()
+                key = self._norm_demand_query(q)
+                if key in suppressed:
+                    continue
                 cur = merged.get(key)
                 if cur is None:
                     merged[key] = dict(c)

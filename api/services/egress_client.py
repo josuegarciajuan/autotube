@@ -108,8 +108,13 @@ class EgressAgent:
             ) from None
         return data
 
-    def _get(self, path: str) -> dict:
-        self._check_egress_health()
+    def _get(self, path: str, enforce_health: bool = True) -> dict:
+        # Las comprobaciones de salud (healthz/egress-check) deben poder
+        # contactar con el gateway aunque ``egress_down_<slug>=1`` esté activo:
+        # es la única forma de que el monitor detecte la recuperación y limpie
+        # el flag. El resto de operaciones de negocio sigue fail-closed.
+        if enforce_health:
+            self._check_egress_health()
         try:
             resp = requests.get(f"{self.base_url}{path}", headers=self._headers(),
                                 timeout=self.timeout)
@@ -128,16 +133,16 @@ class EgressAgent:
 
     # ── operaciones de alto nivel ───────────────────────────────
     def ping(self) -> dict:
-        return self._get("/ping")
+        return self._get("/ping", enforce_health=False)
 
     def healthz(self) -> dict:
-        return self._get("/healthz")
+        return self._get("/healthz", enforce_health=False)
 
     def egress_check(self) -> dict:
-        return self._get("/egress-check")
+        return self._get("/egress-check", enforce_health=False)
 
     def egress_check_browser(self) -> dict:
-        return self._get("/egress-check-browser")
+        return self._get("/egress-check-browser", enforce_health=False)
 
     def browser_action(self, action: str, account: str = "", params: dict | None = None) -> dict:
         return self._post("/browser/action", {

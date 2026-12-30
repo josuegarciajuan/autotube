@@ -23,8 +23,8 @@ import logging
 import re
 
 from pipeline.title_tokens import (
-    ACCENTED_PRONOUN_TAILS,
     CONNECTOR_TAIL_WORDS,
+    is_accented_complete_word,
     is_complete_title,
     normalize,
 )
@@ -49,9 +49,11 @@ def _normalized_tail(title: str) -> str:
     if not words:
         return ""
     raw_last = words[-1].lower()
-    # «él»/«tú»/«mí»/«sí» con tilde son pronombres válidos al cierre; tras
-    # normalizar colisionarían con artículos/posesivos («el», «tu», «mi», «si»).
-    if raw_last in ACCENTED_PRONOUN_TAILS:
+    # Palabras tónicas con tilde («él»/«tú»/«mí»/«sí», interrogativos «qué»,
+    # «cómo»…, y pretéritos como «cambió») son cierres válidos; tras
+    # normalizar colisionarían con conectores/verbos átonos («el», «que»,
+    # «cambio») y se rechazarían como conector colgante.
+    if is_accented_complete_word(raw_last):
         return ""
     return normalize(words[-1])
 
