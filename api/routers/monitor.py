@@ -17,6 +17,11 @@ from api.services.lifecycle_monitor import (
     check_all_health,
     alert_category,
 )
+from api.services.alert_grouping import (
+    cause_key,
+    group_alerts,
+    summarize_groups,
+)
 
 router = APIRouter()
 logger = logging.getLogger("autotube.monitor")
@@ -468,6 +473,58 @@ def get_monitor_dashboard():
         return {"health_score": 0, "error": str(exc)}
 
 
+def _build_alert_filters(
+    conn,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    entity_type: Optional[str] = None,
+    channel_id: Optional[int] = None,
+    alert_type: Optional[str] = None,
+) -> tuple[str, list]:
+    """Construye el WHERE común de ``pipeline_alerts`` (alias ``pa``).
+
+    Aplica los mismos filtros que ``GET /monitor/alerts`` (estado, severidad,
+    entidad, canal, tipo y exclusión de tipos silenciados).
+    """
+    conditions = []
+    params: list = []
+
+    if status == "active":
+        conditions.append("pa.resolved = 0")
+    elif status == "acknowledged":
+        # "Reconocida" = vista por el operador pero AÚN ACTIVA. Antes
+        # incluía resueltas y una pestaña de reconocidas mostraba ruido
+        # histórico mezclado con trabajo pendiente.
+        conditions.append("pa.acknowledged = 1 AND pa.resolved = 0")
+    elif status == "unacknowledged":
+        conditions.append("pa.acknowledged = 0 AND pa.resolved = 0")
+    elif status == "resolved":
+        conditions.append("pa.resolved = 1")
+
+    if severity:
+        conditions.append("pa.severity = ?")
+        params.append(severity)
+    if entity_type:
+        conditions.append("pa.entity_type = ?")
+        params.append(entity_type)
+    if channel_id:
+        conditions.append("pa.channel_id = ?")
+        params.append(channel_id)
+    if alert_type:
+        conditions.append("pa.alert_type = ?")
+        params.append(alert_type)
+
+    # ── Excluir tipos silenciados por el operador ──
+    silenced = _get_silenced_alert_types(conn)
+    if silenced:
+        placeholders = ",".join("?" * len(silenced))
+        conditions.append(f"pa.alert_type NOT IN ({placeholders})")
+        params.extend(sorted(silenced))
+
+    where_clause = " AND ".join(conditions) if conditions else "1=1"
+    return where_clause, params
+
+
 @router.get("/monitor/alerts")
 def get_alerts(
     status: Optional[str] = Query(None, description="active, acknowledged, resolved"),
@@ -488,42 +545,14 @@ def get_alerts(
     db = get_db()
     try:
         with db._connect() as conn:
-            conditions = []
-            params = []
-
-            if status == "active":
-                conditions.append("pa.resolved = 0")
-            elif status == "acknowledged":
-                # "Reconocida" = vista por el operador pero AÚN ACTIVA. Antes
-                # incluía resueltas y una pestaña de reconocidas mostraba ruido
-                # histórico mezclado con trabajo pendiente.
-                conditions.append("pa.acknowledged = 1 AND pa.resolved = 0")
-            elif status == "unacknowledged":
-                conditions.append("pa.acknowledged = 0 AND pa.resolved = 0")
-            elif status == "resolved":
-                conditions.append("pa.resolved = 1")
-
-            if severity:
-                conditions.append("pa.severity = ?")
-                params.append(severity)
-            if entity_type:
-                conditions.append("pa.entity_type = ?")
-                params.append(entity_type)
-            if channel_id:
-                conditions.append("pa.channel_id = ?")
-                params.append(channel_id)
-            if alert_type:
-                conditions.append("pa.alert_type = ?")
-                params.append(alert_type)
-
-            # ── Excluir tipos silenciados por el operador ──
-            silenced = _get_silenced_alert_types(conn)
-            if silenced:
-                placeholders = ",".join("?" * len(silenced))
-                conditions.append(f"pa.alert_type NOT IN ({placeholders})")
-                params.extend(sorted(silenced))
-
-            where_clause = " AND ".join(conditions) if conditions else "1=1"
+            where_clause, params = _build_alert_filters(
+                conn,
+                status=status,
+                severity=severity,
+                entity_type=entity_type,
+                channel_id=channel_id,
+                alert_type=alert_type,
+            )
 
             total = conn.execute(
                 f"SELECT COUNT(*) AS c FROM pipeline_alerts pa WHERE {where_clause}",
@@ -565,6 +594,61 @@ def get_alerts(
     except Exception as exc:
         logger.error("Get alerts error: %s", exc)
         return {"alerts": [], "total": 0, "limit": limit, "offset": offset, "error": str(exc)}
+
+
+@router.get("/monitor/alert-groups")
+def get_alert_groups(
+    status: Optional[str] = Query("active", description="active, acknowledged, unacknowledged, resolved"),
+    severity: Optional[str] = Query(None, description="critical, warning, info"),
+    channel_id: Optional[int] = Query(None),
+):
+    """Alertas activas agrupadas por causa (server-side).
+
+    Colapsa filas repetidas de la misma causa (p. ej. 89 ``phase_nonfatal`` de
+    pantallas finales) en un grupo. Respeta los tipos silenciados igual que
+    ``GET /monitor/alerts``. Sin LIMIT artificial (tope de seguridad 5000).
+
+    Respuesta: ``{groups, total_groups, problem_groups, critical_groups,
+    warning_groups, info_groups, total_alerts}``.
+    """
+    db = get_db()
+    empty = {
+        "groups": [],
+        "total_groups": 0,
+        "problem_groups": 0,
+        "critical_groups": 0,
+        "warning_groups": 0,
+        "info_groups": 0,
+        "total_alerts": 0,
+    }
+    try:
+        with db._connect() as conn:
+            where_clause, params = _build_alert_filters(
+                conn,
+                status=status,
+                severity=severity,
+                channel_id=channel_id,
+            )
+            rows = conn.execute(
+                f"""SELECT pa.*,
+                           CASE WHEN pa.entity_type = 'video' THEN v.titulo_final
+                                WHEN pa.entity_type = 'short' THEN s.title
+                                ELSE NULL END as entity_title,
+                           CASE WHEN pa.entity_type = 'video' THEN v.canal
+                                ELSE NULL END as entity_slug
+                    FROM pipeline_alerts pa
+                    LEFT JOIN videos v ON pa.entity_type = 'video' AND pa.entity_id = v.id
+                    LEFT JOIN shorts s ON pa.entity_type = 'short' AND pa.entity_id = s.id
+                    WHERE {where_clause}
+                    ORDER BY pa.created_at DESC, pa.id DESC
+                    LIMIT 5000""",
+                params,
+            ).fetchall()
+            groups = group_alerts([dict(r) for r in rows])
+            return summarize_groups(groups)
+    except Exception as exc:
+        logger.error("Get alert groups error: %s", exc)
+        return {**empty, "error": str(exc)}
 
 
 @router.post("/monitor/alerts/{alert_id}/acknowledge")
@@ -826,15 +910,24 @@ def get_status_bar():
             active_shorts = conn.execute(
                 "SELECT COUNT(*) as c FROM shorts WHERE status IN ('extracting','rendering','uploading')"
             ).fetchone()["c"]
-            # critical alerts (excluye tipos silenciados)
+            # critical alerts: nº de CAUSAS críticas activas (grupos), no filas.
+            # Excluye tipos silenciados igual que get_alerts.
             _silenced_crit = _get_silenced_alert_types(conn)
-            _crit_sql = "SELECT COUNT(*) as c FROM pipeline_alerts WHERE severity = 'critical' AND resolved = 0"
+            _crit_sql = (
+                "SELECT alert_type, message FROM pipeline_alerts "
+                "WHERE severity = 'critical' AND resolved = 0"
+            )
             _crit_params: list = []
             if _silenced_crit:
                 _ph = ",".join("?" * len(_silenced_crit))
                 _crit_sql += f" AND alert_type NOT IN ({_ph})"
                 _crit_params = sorted(_silenced_crit)
-            critical_alerts = conn.execute(_crit_sql, _crit_params).fetchone()["c"]
+            _crit_rows = conn.execute(_crit_sql, _crit_params).fetchall()
+            critical_alert_rows = len(_crit_rows)
+            critical_alerts = len({
+                cause_key({"alert_type": r["alert_type"], "message": r["message"]})
+                for r in _crit_rows
+            })
             # RAM (quick)
             from pipeline.ram_governor import available_mb
             ram_available = available_mb()
@@ -846,6 +939,7 @@ def get_status_bar():
                 "shorts_running": active_shorts,
                 "ram_available_mb": ram_free,
                 "critical_alerts": critical_alerts,
+                "critical_alert_rows": critical_alert_rows,
             }
             # ── Quota status (lightweight, reads system_state only) ──
             try:
