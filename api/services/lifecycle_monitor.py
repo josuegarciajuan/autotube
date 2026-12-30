@@ -133,9 +133,47 @@ WARNING_ALERT_RETENTION_DAYS = 7
 WARNING_ALERT_RETENTION_TYPES = (
     "short_dispatch_failed",
     "deploy_skipped",
-    "packaging_invalid",
+    # packaging_invalid NO se cierra por tiempo: es una condición vigente que
+    # solo debe resolverse cuando el vídeo sale de validation_failed (requeue).
     "ab_test_ctr_fetch_failed",
 )
+
+# ── Categoría conceptual de alertas (derivada, sin cambio de esquema) ──
+# Separa "informativo"/"completado" de "problema" para que el panel no trate
+# eventos históricos o avisos de estado como incidentes accionables.
+# Tipos "vigentes" que NUNCA deben cerrarse por tiempo (solo por condición):
+# egress_ip_down, narration_unverified/narration_truncated, packaging_invalid,
+# content_safety_starvation, phase_nonfatal.
+COMPLETED_ALERT_TYPES = frozenset({
+    "ia_backfill_complete",
+    "improvement_deployed",
+    "editorial_review_success",
+})
+COMPLETED_ALERT_TYPE_PREFIXES = ("recovery_checkpoint_",)
+INFORMATIONAL_ALERT_TYPES = frozenset({
+    "upload_pending",
+    "ia_mark_health_ok",
+    "editorial_review_success",
+    "recovery_checkpoint_",
+})
+
+
+def alert_category(alert_type: str, severity: Optional[str] = None) -> str:
+    """Clasifica una alerta como ``completed``, ``informational`` o ``problem``.
+
+    Función pura y derivada (no requiere columna nueva en DB). El frontend
+    puede seguir usando ``alert_type``; el API expone ``category``.
+    """
+    atype = str(alert_type or "")
+    if atype in COMPLETED_ALERT_TYPES or any(
+        atype.startswith(p) for p in COMPLETED_ALERT_TYPE_PREFIXES
+    ):
+        return "completed"
+    if str(severity or "").lower() == "info":
+        return "informational"
+    if atype in INFORMATIONAL_ALERT_TYPES:
+        return "informational"
+    return "problem"
 
 # ── Retención de alertas de observabilidad (error_*) ──────────
 # Los diagnósticos agregados `error_<módulo>` se emiten por cada ERROR de log y
@@ -210,6 +248,11 @@ TRANSIENT_SKIP_PATTERNS = (
     "re-test",
     "server restarted",
     "old process no longer exists",
+    # Diferimientos por capacidad (RAM / otro long-form activo): no son un
+    # fallo terminal del vídeo → nunca alerta crítica 'failed'.
+    "ram too low",
+    "local_fallback_deferred",
+    "capacity_deferred",
 )
 
 # Failed-video error messages that indicate an environment/resource problem
@@ -456,6 +499,8 @@ def check_all_health(db) -> dict:
     resolved += _auto_resolve_orphan_alerts(db)
     resolved += _auto_resolve_stale_error_alerts(db)
     resolved += _auto_resolve_condition_alerts(db)
+    resolved += _auto_resolve_upload_pending(db)
+    resolved += _auto_resolve_growth_tick_stale(db)
 
     # ── Check 7: Platform auth/token failures (Facebook, Rumble) ──
     created += _check_platform_auth_errors(db)
@@ -732,6 +777,114 @@ def _auto_resolve_condition_alerts(db) -> int:
     return resolved
 
 
+def _auto_resolve_upload_pending(db) -> int:
+    """Cierra ``upload_pending`` cuando hoy ya hay subidas o la condición cesó.
+
+    ``upload_pending`` (info) la crea ``scripts/daily_health_report.py`` cuando
+    hay 0 subidas hoy pero quedan vídeos ``awaiting_upload`` programados para
+    más tarde. Deja de aplicar en cuanto hoy hay alguna subida, o cuando el
+    backlog baja de 5 o ya no quedan pendientes para hoy.
+    """
+    try:
+        with db._connect() as conn:
+            open_alert = conn.execute(
+                """SELECT 1 FROM pipeline_alerts
+                   WHERE resolved = 0 AND alert_type = 'upload_pending' LIMIT 1"""
+            ).fetchone()
+            if not open_alert:
+                return 0
+
+            reason = None
+            try:
+                uploads_today = int(db.count_today_uploads() or 0)
+            except Exception:
+                uploads_today = 0
+            if uploads_today > 0:
+                reason = "hoy ya hay subidas"
+            else:
+                try:
+                    row = conn.execute(
+                        """SELECT
+                             (SELECT COUNT(*) FROM videos WHERE status='awaiting_upload') AS backlog,
+                             (SELECT COUNT(*) FROM videos
+                              WHERE status='awaiting_upload'
+                                AND (scheduled_upload_at IS NULL
+                                     OR scheduled_upload_at >= datetime('now'))) AS pending_due"""
+                    ).fetchone()
+                    backlog = int(row["backlog"] or 0)
+                    pending_due = int(row["pending_due"] or 0)
+                    if backlog < 5 or pending_due == 0:
+                        reason = "ya no hay subidas pendientes para hoy"
+                except Exception:
+                    # Esquemas mínimos sin scheduled_upload_at: no cerramos por
+                    # "condición cesó" si no podemos comprobarla.
+                    reason = None
+
+            if not reason:
+                return 0
+            cur = conn.execute(
+                """UPDATE pipeline_alerts
+                   SET resolved = 1, resolved_at = datetime('now'), acknowledged = 1,
+                       message = COALESCE(message, '') || ?
+                   WHERE resolved = 0 AND alert_type = 'upload_pending'""",
+                (f" [Auto-resuelto: {reason}]",),
+            )
+            if cur.rowcount:
+                conn.commit()
+            return cur.rowcount
+    except Exception as exc:
+        logger.warning("upload_pending auto-resolve failed: %s", exc)
+        return 0
+
+
+def _auto_resolve_growth_tick_stale(db) -> int:
+    """Cierra ``growth_experiment_tick_stale`` si ``last_tick`` es reciente.
+
+    El estado del experimento vive en ``system_state['growth_experiment_state_v1']``.
+    Si su ``last_tick`` está dentro del umbral de frescura, la condición de
+    "tick atrasado" ya cesó y la alerta se resuelve.
+    """
+    try:
+        with db._connect() as conn:
+            open_alert = conn.execute(
+                """SELECT 1 FROM pipeline_alerts
+                   WHERE resolved = 0
+                     AND alert_type = 'growth_experiment_tick_stale' LIMIT 1"""
+            ).fetchone()
+            if not open_alert:
+                return 0
+            raw = conn.execute(
+                "SELECT value FROM system_state WHERE key = 'growth_experiment_state_v1'"
+            ).fetchone()
+            if not raw or not raw["value"]:
+                return 0
+            try:
+                state = json.loads(raw["value"])
+            except (TypeError, ValueError):
+                return 0
+            last_tick = state.get("last_tick") if isinstance(state, dict) else None
+            if not last_tick:
+                return 0
+            from api.services.growth_controller import _tick_age_info
+            info = _tick_age_info(last_tick, None)
+            if info.get("tick_stale"):
+                return 0
+            cur = conn.execute(
+                """UPDATE pipeline_alerts
+                   SET resolved = 1, resolved_at = datetime('now'), acknowledged = 1,
+                       message = COALESCE(message, '') || ?
+                   WHERE resolved = 0
+                     AND alert_type = 'growth_experiment_tick_stale'""",
+                (" [Auto-resuelto: tick reciente]",),
+            )
+            if cur.rowcount:
+                conn.commit()
+            return cur.rowcount
+    except Exception as exc:
+        logger.warning("growth tick-stale auto-resolve failed: %s", exc)
+        return 0
+
+
 def _auto_resolve_orphan_alerts(db) -> int:
     """Resuelve alertas activas cuya entidad (video/short) ya no existe.
 
@@ -799,10 +952,13 @@ def create_alert(db, *,
                 (entity_type, entity_id, alert_type),
             ).fetchone()
             if existing:
-                # Update message if changed
+                # Reutiliza la alerta abierta: refresca título, mensaje y
+                # metadata, pero conserva created_at (primera detección).
                 conn.execute(
-                    "UPDATE pipeline_alerts SET message = ?, metadata_json = ? WHERE id = ?",
-                    (message, json.dumps(metadata) if metadata else None, existing["id"]),
+                    """UPDATE pipeline_alerts
+                       SET title = ?, message = ?, metadata_json = ?
+                       WHERE id = ?""",
+                    (title, message, json.dumps(metadata) if metadata else None, existing["id"]),
                 )
                 conn.commit()
                 return None  # Not new
@@ -2131,10 +2287,12 @@ def _maybe_create_alert(db, conn, entity_type, entity_id, channel_id,
         (entity_type, entity_id, alert_type, *title_param),
     ).fetchone()
     if existing:
-        # Update the existing alert
+        # Update the existing alert (título/mensaje/metadata; conserva created_at)
         conn.execute(
-            "UPDATE pipeline_alerts SET message = ?, metadata_json = ? WHERE id = ?",
-            (message, json.dumps(metadata) if metadata else None, existing["id"]),
+            """UPDATE pipeline_alerts
+               SET title = ?, message = ?, metadata_json = ?
+               WHERE id = ?""",
+            (title, message, json.dumps(metadata) if metadata else None, existing["id"]),
         )
         return 0
 

@@ -528,6 +528,40 @@ def test_status_exposes_tick_freshness(tmp_path):
     assert st["tick_stale"] is True
 
 
+def test_run_tick_resolves_stale_alert(tmp_path, enabled):
+    """Un tick normal cierra la alerta previa growth_experiment_tick_stale."""
+    db, path = _make_db(tmp_path)
+    _set_started(db)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE pipeline_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_type TEXT, entity_id INTEGER, channel_id INTEGER,
+            alert_type TEXT, severity TEXT, title TEXT, message TEXT,
+            metadata_json TEXT, acknowledged INTEGER DEFAULT 0,
+            resolved INTEGER DEFAULT 0, resolved_at TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO pipeline_alerts(entity_type, entity_id, alert_type, severity, title) "
+        "VALUES ('system', 0, 'growth_experiment_tick_stale', 'warning', 'tick')"
+    )
+    conn.commit()
+    conn.close()
+
+    gc.run_tick(db, now=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+
+    conn = sqlite3.connect(path)
+    resolved = conn.execute(
+        "SELECT resolved FROM pipeline_alerts WHERE alert_type='growth_experiment_tick_stale'"
+    ).fetchone()[0]
+    conn.close()
+    assert resolved == 1
+
+
 def test_cli_status_uses_api_then_dropin(monkeypatch, tmp_path):
     from scripts import growth_experiment_control as cli
 

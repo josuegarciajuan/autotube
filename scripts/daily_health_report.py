@@ -256,6 +256,7 @@ def main() -> int:
                    "Subidas estancadas",
                    f"0 subidas hoy con {backlog} vídeos en awaiting_upload "
                    f"(ninguno programado para hoy)")
+            _resolve("upload_pending", "ya no hay subidas pendientes para hoy")
         elif today_uploads == 0 and backlog >= 5 and pending_due > 0:
             _line(f"  ✓ {backlog} vídeos en awaiting_upload están programados para "
                   f"subirse más tarde hoy ({pending_due} pendientes) — no estancado")
@@ -268,10 +269,14 @@ def main() -> int:
                    "Backlog de subidas alto",
                    f"{backlog} vídeos en awaiting_upload, "
                    f"{actionable_backlog} vencen en ≤48 h")
+            # Si ya hubo subidas hoy o la condición de "pendientes para hoy"
+            # cambió, la alerta informativa upload_pending deja de aplicar.
+            _resolve("upload_pending", "subidas reanudadas o condición cambiada")
         else:
             _line("  ✓ subidas/backlog OK")
             _resolve("upload_stalled", "subidas reanudadas")
             _resolve("upload_backlog", "backlog normalizado")
+            _resolve("upload_pending", "subidas reanudadas o condición cambiada")
 
         # Fallos de upload
         if failed_uploads >= 5:
