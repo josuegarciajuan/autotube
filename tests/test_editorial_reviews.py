@@ -3,6 +3,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from api.services import editorial_reviews as reviews
 
 
@@ -158,3 +160,73 @@ def test_new_video_validation_blocks_only_when_channel_rules_match(tmp_path, mon
     monkeypatch.setattr(reviews, "get_channel_config", lambda slug: cfg)
     assert reviews.validate_new_video("canal4", "tema prohibido", "Título", str(thumbnail))["allowed"] is False
     assert reviews.validate_new_video("canal4", "tema seguro", "Título", str(thumbnail))["allowed"] is True
+
+
+class _ErrorYDL:
+    def __init__(self, message):
+        self._message = message
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def extract_info(self, *a, **k):
+        raise Exception(self._message)
+
+
+def test_format_error_is_unknown_not_removed(monkeypatch):
+    import yt_dlp
+    monkeypatch.setattr(
+        yt_dlp, "YoutubeDL",
+        lambda *a, **k: _ErrorYDL(
+            "ERROR: [youtube] abc123: Requested format is not available. "
+            "Use --list-formats-for-a-specific-video-or-client for a list of available formats"
+        ),
+    )
+    state = reviews.fetch_external_video_state({"yt_video_id": "abc123", "yt_url": "u"})
+    assert state["visibility"] == "unknown"
+    assert state["visibility"] != "removed"
+    assert not state["available"]
+
+
+@pytest.mark.parametrize("message", [
+    "ERROR: [youtube] x: Video unavailable. This video isn't available anymore",
+    "ERROR: [youtube] x: This video has been removed by the uploader",
+    "ERROR: [youtube] x: Private video. Sign in if you've been granted access",
+    "ERROR: [youtube] x: This video does not exist.",
+])
+def test_explicit_removal_errors_still_classify_removed(monkeypatch, message):
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", lambda *a, **k: _ErrorYDL(message))
+    state = reviews.fetch_external_video_state({"yt_video_id": "x", "yt_url": "u"})
+    assert state["visibility"] == "removed"
+    assert state["available"] is False
+
+
+def test_integrity_findings_do_not_report_removed_for_unknown_state(tmp_path):
+    db = make_db(tmp_path)
+    with db._connect() as conn:
+        video = conn.execute("SELECT * FROM videos WHERE id=10").fetchone()
+        unknown = reviews._integrity_findings(conn, video, {"visibility": "unknown", "available": False})
+        error = reviews._integrity_findings(conn, video, {"visibility": "error", "available": False})
+        removed = reviews._integrity_findings(conn, video, {"visibility": "removed", "available": False})
+    assert not [f for f in unknown if f["type"] == "external_state"]
+    assert not [f for f in error if f["type"] == "external_state"]
+    assert {"type": "external_state", "visibility": "removed"} in removed
+
+
+def test_managed_gateway_failure_stays_fail_closed(monkeypatch):
+    from api.services import egress_delegation, egress_policy
+
+    class _FailedClient:
+        def ytdlp(self, op, params=None):
+            return {"ok": False, "error": "agente caído"}
+
+    monkeypatch.setattr(egress_delegation, "egress_client_for", lambda slug: _FailedClient())
+    monkeypatch.setattr(egress_policy, "requires_gateway", lambda slug: True)
+    with pytest.raises(RuntimeError):
+        reviews.fetch_external_video_state(
+            {"canal": "canal6", "yt_video_id": "abc", "yt_url": "u"}
+        )

@@ -88,6 +88,43 @@ def _known_channel_slugs(db) -> set[str]:
         return set()
 
 
+def _inactive_channel_slugs(db) -> set[str]:
+    """Slugs de canales marcados como inactivos en ``channels.active``.
+
+    Si la consulta no se puede realizar (adaptador antiguo/tests) se devuelve
+    un conjunto vacío: preferimos comprobar de más antes que tratar un canal
+    activo como inactivo y silenciar una caída real.
+    """
+    try:
+        with db._connect() as conn:
+            rows = conn.execute("SELECT slug, active FROM channels").fetchall()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("egress monitor: no se pudo leer channels.active (%s)", exc)
+        return set()
+    inactive: set[str] = set()
+    for row in rows:
+        try:
+            if hasattr(row, "keys"):
+                slug = row["slug"]
+                active = row["active"] if "active" in row.keys() else 1
+            else:
+                slug = row[0] if len(row) > 0 else None
+                active = row[1] if len(row) > 1 else 1
+        except (TypeError, IndexError, KeyError):
+            continue
+        if not slug:
+            continue
+        if active is None:
+            continue
+        try:
+            is_active = int(active) != 0
+        except (TypeError, ValueError):
+            is_active = str(active).strip().lower() not in ("0", "false", "no")
+        if not is_active:
+            inactive.add(str(slug))
+    return inactive
+
+
 def _update_channel_status(db, slug: str, status: str, ip: str = "") -> None:
     """Persiste el estado del gateway en ``channels`` (best-effort)."""
     try:
@@ -127,6 +164,7 @@ def check_all_egress(db=None) -> dict:
 
     managed = sorted(get_managed_slugs(db))
     known = _known_channel_slugs(db)
+    inactive = _inactive_channel_slugs(db)
     results: dict[str, dict] = {}
 
     for slug in managed:
@@ -135,6 +173,22 @@ def check_all_egress(db=None) -> dict:
         if known and slug not in known:
             logger.debug("[%s] egress sin canal en DB — omitido (config obsoleta)", slug)
             _resolve_alert(db, slug)
+            continue
+
+        # Canal inactivo/retirado: no opera, así que no debe mantener alertas
+        # críticas ruidosas. Se resuelven las previas y se omite el chequeo.
+        # Se conserva egress_down=1 (fail-closed) para que, si el canal se
+        # reactiva, ninguna operación salga hasta que el monitor verifique su
+        # IP; el healthz del monitor puede leer el gateway aunque el flag esté
+        # activo y lo limpiará en cuanto la salud sea correcta.
+        if slug in inactive:
+            logger.debug("[%s] canal inactivo — sin alertas; se mantiene fail-closed", slug)
+            try:
+                db.set_system_state(EGRESS_DOWN_PREFIX + slug, "1")
+            except Exception:  # noqa: BLE001
+                pass
+            _resolve_alert(db, slug)
+            _update_channel_status(db, slug, "inactive")
             continue
 
         try:

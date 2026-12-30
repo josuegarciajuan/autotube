@@ -124,3 +124,92 @@ def test_incomplete_profile_marks_down(monkeypatch):
     assert results["canal2"]["ok"] is False
     assert db.get_system_state("egress_down_canal2") == "1"
     assert alerts  # alerta crítica creada
+
+
+class _Rows2:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+
+class _Conn2:
+    def __init__(self, fake):
+        self.fake = fake
+
+    def execute(self, sql, params=()):
+        if "SELECT slug, active FROM channels" in sql:
+            return _Rows2([
+                {"slug": slug, "active": active}
+                for slug, active in self.fake.channels.items()
+            ])
+        if "SELECT slug FROM channels" in sql:
+            return _Rows2([{"slug": slug} for slug in self.fake.channels])
+        self.fake.executed.append((sql, params))
+        return type("Cur", (), {"rowcount": 1})()
+
+    def commit(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeDB2:
+    def __init__(self, channels):
+        self.channels = channels
+        self.state = {}
+        self.executed = []
+
+    def _connect(self):
+        return _Conn2(self)
+
+    def get_system_state(self, key):
+        return self.state.get(key)
+
+    def set_system_state(self, key, value):
+        self.state[key] = value
+
+
+def test_inactive_channel_skips_alerts_and_stays_fail_closed(monkeypatch):
+    db = _FakeDB2({"canal6": 0})
+    monkeypatch.setattr(reg, "get_managed_slugs", lambda _db=None: {"canal6"})
+
+    def _raise(slug, db_row=None):
+        raise reg.EgressConfigurationError("perfil incompleto")
+
+    monkeypatch.setattr(reg, "get_profile", _raise)
+    alerts = []
+    import api.services.lifecycle_monitor as lm
+    monkeypatch.setattr(lm, "create_alert", lambda *a, **k: alerts.append(k))
+
+    results = egress_monitor.check_all_egress(db)
+    assert results == {}
+    assert alerts == []
+    # No se insinúa que pueda operar y sigue fail-closed.
+    assert db.state.get("egress_down_canal6") == "1"
+    assert any("UPDATE pipeline_alerts" in sql for sql, _ in db.executed)
+
+
+def test_reactivated_inactive_channel_is_checked_fail_closed(monkeypatch):
+    db = _FakeDB2({"canal6": 0})
+    monkeypatch.setattr(reg, "get_managed_slugs", lambda _db=None: {"canal6"})
+
+    def _raise(slug, db_row=None):
+        raise reg.EgressConfigurationError("perfil incompleto")
+
+    monkeypatch.setattr(reg, "get_profile", _raise)
+    alerts = []
+    import api.services.lifecycle_monitor as lm
+    monkeypatch.setattr(lm, "create_alert", lambda *a, **k: alerts.append(k))
+
+    assert egress_monitor.check_all_egress(db) == {}
+    db.channels["canal6"] = 1  # se reactiva
+    results = egress_monitor.check_all_egress(db)
+    assert results["canal6"]["ok"] is False
+    assert db.state.get("egress_down_canal6") == "1"
+    assert alerts, "un canal reactivado con gateway roto debe alertar/bloquear"

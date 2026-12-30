@@ -622,22 +622,67 @@ def ensure_spam_holds(db=None) -> dict:
     }
 
 
+def _deleted_yt_rows(db) -> list[dict]:
+    """Filas ``deleted_on_yt`` con los campos necesarios para clasificarlas.
+
+    Algunos esquemas/adaptadores antiguos (tests) pueden no tener todas las
+    columnas; se degrada seleccionando solo las disponibles sin ocultar filas.
+    """
+    candidates = (
+        ("id", "status", "error_message", "progress_phase", "source_mode"),
+        ("id", "status", "error_message", "progress_phase"),
+        ("id", "status", "error_message"),
+        ("id", "status"),
+    )
+    last_exc = None
+    with db._connect() as conn:
+        for cols in candidates:
+            sql = f"SELECT {', '.join(cols)} FROM videos WHERE status='deleted_on_yt'"
+            try:
+                rows = conn.execute(sql).fetchall()
+            except Exception as exc:  # noqa: BLE001 — columna ausente en adaptador
+                last_exc = exc
+                continue
+            out = []
+            for row in rows:
+                if hasattr(row, "keys"):
+                    out.append({k: row[k] for k in row.keys()})
+                else:
+                    out.append(dict(zip(cols, row)))
+            return out
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
 def check_deleted_yt_watchdog(db=None) -> dict:
     """Alerta temprana (antiban, ago 2026): si el nº de vídeos borrados por
     YouTube (status='deleted_on_yt') sube, avisa ANTES de que se acumulen
     strikes. Idempotente: guarda la última cifra vista en system_state y solo
     alerta cuando la cifra actual supera el baseline. Se llama en
     ensure_spam_holds (arranque de la API).
+
+    No cuentan las retiradas INTENCIONALES (duplicados canónicos borrados por
+    ``scripts/cleanup_yt_duplicates.py``): ver
+    ``channel_policy.is_intentional_yt_removal`` para el criterio. Las
+    eliminaciones externas reales (sin marca de duplicado canónico) sí cuentan.
     """
     if db is None:
         from database.db_extended import ExtendedDatabase
         db = ExtendedDatabase()
     try:
-        with db._connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) c FROM videos WHERE status='deleted_on_yt'"
-            ).fetchone()
-        current = int(row[0])
+        from api.services.channel_policy import is_intentional_yt_removal
+        rows = _deleted_yt_rows(db)
+        external_deleted = [
+            r for r in rows
+            if not is_intentional_yt_removal(
+                status=r.get("status"),
+                error_message=r.get("error_message") or "",
+                progress_phase=r.get("progress_phase") or "",
+                source_mode=r.get("source_mode"),
+            )
+        ]
+        current = len(external_deleted)
     except Exception:
         return {"ok": False, "deleted_on_yt": None}
 
@@ -652,6 +697,24 @@ def check_deleted_yt_watchdog(db=None) -> dict:
         return {"ok": True, "deleted_on_yt": current, "delta": 0, "alerted": False}
     if current > prev:
         db.set_system_state(baseline_key, str(current))
+        # Nunca crear una alerta nueva si el baseline ya está actualizado o si
+        # ya existe una alerta abierta que refleja exactamente este total (evita
+        # duplicados/ruido al re-ejecutar el watchdog o tras un reinicio).
+        try:
+            with db._connect() as conn:
+                already = conn.execute(
+                    """SELECT id FROM pipeline_alerts
+                       WHERE resolved = 0
+                         AND alert_type = 'deleted_yt_increased'
+                         AND json_extract(COALESCE(metadata_json, '{}'), '$.current') = ?
+                       LIMIT 1""",
+                    (current,),
+                ).fetchone()
+            if already:
+                return {"ok": True, "deleted_on_yt": current,
+                        "delta": 0, "alerted": False}
+        except Exception:
+            pass  # fail-open: el dedup de create_alert sigue protegiendo
         try:
             from api.services.lifecycle_monitor import create_alert
             create_alert(
