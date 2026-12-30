@@ -10480,13 +10480,26 @@ class ExtendedDatabase(Database):
                     q = " ".join(str(c.get("query") or "").split())
                     if not q:
                         continue
+                    q_stored = q[:300]
+                    # Idempotente por (channel_id, query): si ya existe una
+                    # fila (nueva, usada o rechazada) no se reinserta como
+                    # 'new', lo que resucitaría temas ya consumidos/rechazados
+                    # en cada pasada de seeding.
+                    exists = conn.execute(
+                        """SELECT 1 FROM topic_demand_candidates
+                           WHERE channel_id = ? AND LOWER(query) = LOWER(?)
+                           LIMIT 1""",
+                        (channel_id, q_stored),
+                    ).fetchone()
+                    if exists:
+                        continue
                     if has_cluster:
                         conn.execute(
                             """INSERT INTO topic_demand_candidates
                                (channel_id, query, source, demand_score, status,
                                 experiment_cluster_id)
                                VALUES (?, ?, ?, ?, 'new', ?)""",
-                            (channel_id, q[:300],
+                            (channel_id, q_stored,
                              str(c.get("source") or source)[:40],
                              float(c.get("demand_score") or 0.0),
                              str(c.get("experiment_cluster_id") or "")[:120]),
@@ -10496,7 +10509,7 @@ class ExtendedDatabase(Database):
                             """INSERT INTO topic_demand_candidates
                                (channel_id, query, source, demand_score, status)
                                VALUES (?, ?, ?, ?, 'new')""",
-                            (channel_id, q[:300],
+                            (channel_id, q_stored,
                              str(c.get("source") or source)[:40],
                              float(c.get("demand_score") or 0.0)),
                         )
@@ -10509,8 +10522,15 @@ class ExtendedDatabase(Database):
 
     def get_recent_topic_demand_candidates(self, channel_id: int,
                                            limit: int = 20,
-                                           min_score: float = 0.0) -> list[dict]:
-        """Candidatos de demanda de un canal (mayor demanda primero)."""
+                                           min_score: float = 0.0,
+                                           exclude_statuses: tuple | list | None = None
+                                           ) -> list[dict]:
+        """Candidatos de demanda de un canal (mayor demanda primero).
+
+        ``exclude_statuses`` opcional permite pedir solo candidatos vivos
+        (p. ej. excluir ``used`` y ``rejected``) sin que éstos consuman el
+        ``LIMIT`` antes de filtrar en Python.
+        """
         try:
             with self._connect() as conn:
                 existing_cols = {
@@ -10522,14 +10542,22 @@ class ExtendedDatabase(Database):
                 cluster_sel = (
                     "experiment_cluster_id" if has_cluster else "'' AS experiment_cluster_id"
                 )
+                where = "channel_id = ? AND demand_score >= ?"
+                params: list = [channel_id, float(min_score)]
+                excluded = [str(s).strip().lower() for s in (exclude_statuses or []) if str(s).strip()]
+                if excluded:
+                    placeholders = ",".join("?" for _ in excluded)
+                    where += f" AND LOWER(COALESCE(status, 'new')) NOT IN ({placeholders})"
+                    params.extend(excluded)
+                params.append(int(limit))
                 rows = conn.execute(
                     f"""SELECT id, query, source, demand_score, status, created_at,
                                {cluster_sel}
                         FROM topic_demand_candidates
-                        WHERE channel_id = ? AND demand_score >= ?
+                        WHERE {where}
                         ORDER BY demand_score DESC, created_at DESC
                         LIMIT ?""",
-                    (channel_id, float(min_score), int(limit)),
+                    tuple(params),
                 ).fetchall()
             return [dict(r) for r in rows]
         except Exception as exc:  # noqa: BLE001
@@ -10558,14 +10586,52 @@ class ExtendedDatabase(Database):
             with self._connect() as conn:
                 cur = conn.execute(
                     "UPDATE topic_demand_candidates SET status='used' "
-                    "WHERE channel_id=? AND query=? AND status!='used'",
-                    (channel_id, str(query)[:200]),
+                    "WHERE channel_id=? AND LOWER(query)=LOWER(?) AND status!='used'",
+                    (channel_id, str(query)[:300]),
                 )
                 conn.commit()
                 return cur.rowcount
         except Exception as exc:  # noqa: BLE001
             logger.debug("mark_topic_demand_used failed: %s", exc)
             return 0
+
+    def mark_topic_demand_rejected(self, channel_id: int, query: str) -> int:
+        """Marca como 'rejected' un candidato de demanda descartado.
+
+        Se usa para rechazos deterministas (seguridad de contenido, nicho
+        semántico): el candidato no debe volver a ofrecerse al canal.
+        Idempotente y con scope por canal.
+        """
+        if not query:
+            return 0
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE topic_demand_candidates SET status='rejected' "
+                    "WHERE channel_id=? AND LOWER(query)=LOWER(?) "
+                    "AND LOWER(COALESCE(status,'new')) NOT IN ('used','rejected')",
+                    (channel_id, str(query)[:300]),
+                )
+                conn.commit()
+                return cur.rowcount
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("mark_topic_demand_rejected failed: %s", exc)
+            return 0
+
+    def get_suppressed_topic_demand_queries(self, channel_id: int) -> list[str]:
+        """Queries de demanda ya consumidas o rechazadas para un canal."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """SELECT query FROM topic_demand_candidates
+                       WHERE channel_id = ? AND LOWER(COALESCE(status,'new'))
+                             IN ('used','rejected')""",
+                    (channel_id,),
+                ).fetchall()
+            return [str(r["query"]) for r in rows if r["query"]]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_suppressed_topic_demand_queries failed: %s", exc)
+            return []
 
     def record_selection_provenance(
         self, *, channel_id: int, entity_type: str = "script",
