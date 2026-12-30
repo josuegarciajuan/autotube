@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Bell, BellOff, CheckCircle, Eye, XCircle } from 'lucide-react'
-import { api, formatApiDate } from '../../lib/api'
+import { api, formatApiDate, type AlertGroup, type AlertGroupItem } from '../../lib/api'
 import { isInformationalAlert } from '../../lib/alertCategories'
 import type { MonitorUpdate } from '../../hooks/useMonitorWebSocket'
 
@@ -22,6 +22,22 @@ interface Alert {
 
 type SevFilter = 'todas' | 'critical' | 'warning' | 'info'
 
+interface AlertGroupStats {
+  total_groups: number
+  problem_groups: number
+  critical_groups: number
+  warning_groups: number
+  info_groups: number
+  total_alerts: number
+}
+
+function isGroupInfo(g: AlertGroup): boolean {
+  const cat = (g.category || '').toLowerCase()
+  if (cat === 'info' || cat === 'informational' || cat === 'completed' || g.severity === 'info') return true
+  if (g.items?.length) return g.items.every(i => isInformationalAlert(i.alert_type, i.severity))
+  return false
+}
+
 interface AlertsPanelProps {
   /** Eventos del WebSocket único de la página Monitor (el padre es el dueño). */
   lastUpdate?: MonitorUpdate | null
@@ -29,17 +45,45 @@ interface AlertsPanelProps {
 
 export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
   const [alerts, setAlerts] = useState<Alert[]>([])
+  const [groups, setGroups] = useState<AlertGroup[]>([])
+  const [groupStats, setGroupStats] = useState<AlertGroupStats | null>(null)
   // Total real de la API (respeta status). null si el backend no lo envía.
   const [total, setTotal] = useState<number | null>(null)
   const [filter, setFilter] = useState<'active' | 'all'>('active')
   const [sevFilter, setSevFilter] = useState<SevFilter>('todas')
   const [silenced, setSilenced] = useState<string[]>([])
+  const [expandedGroupKey, setExpandedGroupKey] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<number | null>(null)
 
-  const fetchAlerts = useCallback(async () => {
+  // Pestaña "Activas": una fila por CAUSA (grupo), nunca una por alerta cruda.
+  const fetchGroups = useCallback(async () => {
     try {
-      const status = filter === 'active' ? 'active' : undefined
-      const res = await api.getMonitorAlerts(status)
+      const res = await api.getMonitorAlertGroups('active')
+      const list = res.groups || []
+      setGroups(list)
+      const problems = list.filter(g => !isGroupInfo(g))
+      setGroupStats({
+        total_groups: typeof res.total_groups === 'number' ? res.total_groups : list.length,
+        problem_groups: typeof res.problem_groups === 'number' ? res.problem_groups : problems.length,
+        critical_groups: typeof res.critical_groups === 'number'
+          ? res.critical_groups
+          : problems.filter(g => g.severity === 'critical').length,
+        warning_groups: typeof res.warning_groups === 'number'
+          ? res.warning_groups
+          : problems.filter(g => g.severity === 'warning').length,
+        info_groups: typeof res.info_groups === 'number' ? res.info_groups : list.filter(isGroupInfo).length,
+        total_alerts: typeof res.total_alerts === 'number'
+          ? res.total_alerts
+          : list.reduce((n, g) => n + (g.count || 0), 0),
+      })
+    } catch { /* silent */ }
+  }, [])
+
+  // Pestaña "Todas" sigue usando la lista cruda de alertas.
+  const fetchAlerts = useCallback(async () => {
+    if (filter !== 'all') return
+    try {
+      const res = await api.getMonitorAlerts(undefined)
       setAlerts(res.alerts || [])
       setTotal(typeof res.total === 'number' ? res.total : null)
     } catch { /* silent */ }
@@ -52,6 +96,11 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
     } catch { /* silent */ }
   }, [])
 
+  const refresh = useCallback(async () => {
+    await Promise.all([fetchGroups(), fetchAlerts()])
+  }, [fetchGroups, fetchAlerts])
+
+  useEffect(() => { fetchGroups() }, [fetchGroups])
   useEffect(() => { fetchAlerts() }, [fetchAlerts])
   useEffect(() => { fetchSilenced() }, [fetchSilenced])
 
@@ -62,48 +111,62 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
       lastUpdate?.type === 'health_update'
       && ((lastUpdate.alerts_created || 0) > 0 || (lastUpdate.alerts_resolved || 0) > 0)
     ) {
-      fetchAlerts()
+      refresh()
     }
-  }, [lastUpdate, fetchAlerts])
+  }, [lastUpdate, refresh])
 
-  const isInfo = (a: Alert) => isInformationalAlert(a.alert_type, a.severity)
+  const isInfo = (a: Alert | AlertGroupItem) => isInformationalAlert(a.alert_type, a.severity)
 
-  // "Problemas" (todas) excluye los informativos/completados; esos viven solo
-  // en la pestaña Info y nunca cuentan como incidencia activa.
-  const visible = alerts.filter(a => {
+  // Pestaña "Activas": filas = GRUPOS (causas). Filtro de severidad/categoría
+  // en cliente sobre los grupos activos.
+  const visibleGroups = groups.filter(g => {
+    if (sevFilter === 'info') return isGroupInfo(g)
+    if (isGroupInfo(g)) return false
+    if (sevFilter === 'todas') return true
+    return g.severity === sevFilter
+  })
+
+  // Pestaña "Todas": lista cruda de alertas (comportamiento previo).
+  const visibleAlerts = alerts.filter(a => {
     if (sevFilter === 'info') return isInfo(a)
     if (isInfo(a)) return false
     if (sevFilter === 'todas') return true
     return a.severity === sevFilter
   })
 
-  // Contadores SIEMPRE sobre alertas activas: antes "Todas" era alerts.length
-  // (incluía resueltas) y las pestañas de severidad no, así que el mismo panel
-  // mostraba dos universos distintos.
-  const activeAlerts = alerts.filter(a => !a.resolved)
-  const activeProblems = activeAlerts.filter(a => !isInfo(a))
-  const activeInfo = activeAlerts.filter(isInfo)
-  const critical = activeProblems.filter(a => a.severity === 'critical').length
-  const warning = activeProblems.filter(a => a.severity === 'warning').length
-  const info = activeInfo.length
-  const unacked = activeProblems.filter(a => !a.acknowledged).length
+  // Contadores de pestañas SIEMPRE en GRUPOS activos (causas), nunca en filas.
+  const groupProblems = groups.filter(g => !isGroupInfo(g))
+  const problemCount = groupStats?.problem_groups ?? groupProblems.length
+  const critical = groupStats?.critical_groups
+    ?? groupProblems.filter(g => g.severity === 'critical').length
+  const warning = groupStats?.warning_groups
+    ?? groupProblems.filter(g => g.severity === 'warning').length
+  const info = groupStats?.info_groups ?? groups.filter(isGroupInfo).length
+  // "nuevas" = grupos con algún aviso sin reconocer ni resolver (no filas).
+  const unacked = groupProblems.filter(g =>
+    (g.items || []).some(item => !item.resolved && !item.acknowledged)
+  ).length
 
   const MAX_VISIBLE = 50
-  const shown = visible.slice(0, MAX_VISIBLE)
-  // Estado honesto: si la API da total y la pestaña "Problemas" coincide con
-  // el filtro del servidor, "X de total"; si no, al menos "X de visible".
+  const shownAlerts = visibleAlerts.slice(0, MAX_VISIBLE)
+  // Estado honesto para "Todas": si la API da total y la pestaña "Problemas"
+  // coincide con el filtro del servidor, "X de total"; si no, "X de visible".
   const serverTotal = sevFilter === 'todas' ? total : null
-  const totalForTab = serverTotal != null ? Math.max(serverTotal, visible.length) : visible.length
-  const showCountNote = totalForTab > shown.length
+  const totalForTab = serverTotal != null ? Math.max(serverTotal, visibleAlerts.length) : visibleAlerts.length
+  const showCountNote = totalForTab > shownAlerts.length
+  // Total honesto de causas (sin límite de filas): se muestra el total_groups.
+  const totalGroups = groupStats?.total_groups ?? groups.length
+  const totalAlertsInGroups = groupStats?.total_alerts
+    ?? groups.reduce((n, g) => n + (g.count || 0), 0)
 
   async function handleAck(id: number) {
     await api.acknowledgeMonitorAlert(id)
-    fetchAlerts()
+    refresh()
   }
 
   async function handleResolve(id: number) {
     await api.resolveMonitorAlert(id)
-    fetchAlerts()
+    refresh()
   }
 
   async function handleResolveAll() {
@@ -114,12 +177,12 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
     // Respeta el filtro visible: antes resolvía también las alertas ocultas
     // por la pestaña de severidad, incluidas críticas no revisadas.
     await api.resolveAllMonitorAlerts(sevFilter === 'todas' ? undefined : sevFilter)
-    fetchAlerts()
+    refresh()
   }
 
   async function handleSilenceType(alertType: string, isSilenced: boolean) {
     await api.silenceAlertType(alertType, !isSilenced)
-    await Promise.all([fetchSilenced(), fetchAlerts()])
+    await Promise.all([fetchSilenced(), refresh()])
   }
 
   function severityBadge(s: string) {
@@ -132,7 +195,7 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
   }
 
   /** Highlight special alert types with distinctive colors */
-  function alertTypeBadge(a: Alert): string {
+  function alertTypeBadge(a: Alert | AlertGroupItem): string {
     if (isInfo(a)) {
       return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
     }
@@ -157,7 +220,7 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
     return severityBadge(a.severity)
   }
 
-  function alertTypeIcon(a: Alert): string {
+  function alertTypeIcon(a: Alert | AlertGroupItem): string {
     if (a.alert_type === 'view_gap_detected') return 'view_gap'
     if (a.alert_type.startsWith('platform_token_expired')) return 'token_expired'
     if (a.alert_type === 'llm_credit_exhausted') return 'credit_exhausted'
@@ -171,8 +234,15 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
     } catch { return iso }
   }
 
+  function groupBadge(g: AlertGroup): string {
+    if (isGroupInfo(g)) return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+    const first = g.items?.[0]
+    if (first) return alertTypeBadge(first)
+    return severityBadge(g.severity)
+  }
+
   const sevTabs: { key: SevFilter; label: string; count: number; cls: string }[] = [
-    { key: 'todas', label: 'Problemas', count: activeProblems.length, cls: 'text-gray-400' },
+    { key: 'todas', label: 'Problemas', count: problemCount, cls: 'text-gray-400' },
     { key: 'critical', label: 'Críticas', count: critical, cls: 'text-red-400' },
     { key: 'warning', label: 'Avisos', count: warning, cls: 'text-amber-400' },
     { key: 'info', label: 'Info', count: info, cls: 'text-emerald-400' },
@@ -185,11 +255,11 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
         <h3 className="text-sm font-semibold text-gray-300 flex items-center gap-2">
           <Bell size={14} className={critical > 0 ? 'text-red-400 animate-pulse' : 'text-gray-500'} />
           Alertas
-          {(unacked > 0 || activeProblems.length > 0) && (
+          {(unacked > 0 || problemCount > 0) && (
             <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
               unacked > 0 ? 'bg-red-500/20 text-red-400' : 'bg-gray-500/20 text-gray-500'
             }`}>
-              {unacked > 0 ? `${unacked} nuevas` : activeProblems.length}
+              {unacked > 0 ? `${unacked} nuevas` : problemCount}
             </span>
           )}
         </h3>
@@ -259,26 +329,151 @@ export default function AlertsPanel({ lastUpdate }: AlertsPanelProps) {
         </div>
       )}
 
-      {/* Alert list */}
-      {visible.length === 0 ? (
+      {/* Lista: una fila por GRUPO (causa) en "Activas"; alertas crudas en "Todas" */}
+      {filter === 'active' ? (
+        visibleGroups.length === 0 ? (
+          <div className="text-center py-8">
+            <CheckCircle size={28} className="mx-auto mb-2 text-emerald-600" />
+            <p className="text-gray-500 text-xs">
+              {sevFilter === 'info' ? 'Sin informativos' : 'Sin alertas activas'}
+            </p>
+          </div>
+        ) : (
+          <>
+            <p className="mb-1.5 text-[10px] text-gray-500">
+              {visibleGroups.length < totalGroups
+                ? `Mostrando ${visibleGroups.length} de ${totalGroups} causas`
+                : `${totalGroups} causa${totalGroups !== 1 ? 's' : ''}`}
+              {' · '}{totalAlertsInGroups} aviso{totalAlertsInGroups !== 1 ? 's' : ''}
+            </p>
+            <div className="space-y-1 max-h-[500px] overflow-y-auto">
+              {visibleGroups.map(g => {
+                const isOpen = expandedGroupKey === g.key
+                const items = g.items || []
+                return (
+                  <div
+                    key={g.key}
+                    className="text-xs rounded-lg border border-surface-border/40 transition-colors hover:bg-dark-600/30"
+                  >
+                    {/* Fila del grupo (causa) */}
+                    <div className="flex items-center gap-2 px-2.5 py-1.5">
+                      <span className={`shrink-0 w-1 h-1 rounded-full ${
+                        g.severity === 'critical' ? 'bg-red-400' : g.severity === 'warning' ? 'bg-amber-400' : 'bg-blue-400'
+                      }`} />
+                      <span className={`shrink-0 text-[10px] px-1 rounded font-medium border ${groupBadge(g)}`}>
+                        {isGroupInfo(g) ? 'info' : (items[0] ? alertTypeIcon(items[0]) : (g.severity || 'alerta'))}
+                      </span>
+                      <button
+                        className="text-gray-200 font-medium truncate text-left flex-1 hover:underline"
+                        onClick={() => setExpandedGroupKey(isOpen ? null : g.key)}
+                        aria-expanded={isOpen}
+                      >
+                        {g.label}
+                      </button>
+                      <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-dark-700 text-gray-300 whitespace-nowrap">
+                        ×{g.count} aviso{g.count !== 1 ? 's' : ''}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-gray-500 whitespace-nowrap">
+                        {g.entity_count} entidad{g.entity_count !== 1 ? 'es' : ''}
+                      </span>
+                      <span className="text-gray-600 shrink-0">{fmtTime(g.latest_at)}</span>
+                    </div>
+                    {/* Detalle del grupo: filas individuales SOLO dentro del grupo */}
+                    {isOpen && (
+                      <div className="px-2.5 pb-2 pt-1.5 border-t border-surface-border/20 space-y-1">
+                        {g.message && (
+                          <div className="text-[10px] text-gray-500">{g.message}</div>
+                        )}
+                        {items.map(a => {
+                          const itemTitle = a.entity_title && a.entity_title !== a.title
+                            ? `${a.entity_title} — ${a.title}`
+                            : a.title
+                          return (
+                            <div
+                              key={a.id}
+                              className={`rounded border border-surface-border/20 bg-dark-900/30 ${a.resolved ? 'opacity-50' : ''}`}
+                            >
+                              <div className="flex items-center gap-2 px-2 py-1">
+                                <span className={`shrink-0 w-1 h-1 rounded-full ${
+                                  a.severity === 'critical' ? 'bg-red-400' : a.severity === 'warning' ? 'bg-amber-400' : 'bg-blue-400'
+                                }`} />
+                                <span className={`shrink-0 text-[10px] px-1 rounded font-medium border ${alertTypeBadge(a)}`}>
+                                  {alertTypeIcon(a)}
+                                </span>
+                                <button
+                                  className="text-gray-300 font-medium truncate text-left flex-1 hover:underline"
+                                  onClick={() => setExpandedId(expandedId === a.id ? null : a.id)}
+                                >
+                                  {itemTitle}
+                                </button>
+                                <span className="text-gray-600 shrink-0">{fmtTime(a.created_at)}</span>
+                                <button
+                                  onClick={() => handleSilenceType(a.alert_type, false)}
+                                  className="shrink-0 p-0.5 text-gray-600 hover:text-gray-300 rounded"
+                                  title={`Silenciar tipo '${a.alert_type}' (ocultar del panel)`}
+                                >
+                                  <BellOff size={11} />
+                                </button>
+                                {!a.resolved && !a.acknowledged && (
+                                  <button
+                                    onClick={() => handleAck(a.id)}
+                                    className="shrink-0 p-0.5 text-amber-400 hover:bg-amber-500/10 rounded"
+                                    title="Visto"
+                                  >
+                                    <Eye size={11} />
+                                  </button>
+                                )}
+                                {!a.resolved && (
+                                  <button
+                                    onClick={() => handleResolve(a.id)}
+                                    className="shrink-0 p-0.5 text-emerald-400 hover:bg-emerald-500/10 rounded"
+                                    title="Resolver"
+                                  >
+                                    <CheckCircle size={11} />
+                                  </button>
+                                )}
+                              </div>
+                              {expandedId === a.id && a.message && (
+                                <div className="px-3 pb-1.5 text-[10px] text-gray-500 border-t border-surface-border/20 pt-1.5">
+                                  {a.message}
+                                  {a.entity_title && (
+                                    <span className="ml-2 text-gray-600">
+                                      [{a.entity_type}: {a.entity_title}]
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                        {items.length === 0 && !g.message && (
+                          <div className="text-[10px] text-gray-500">Sin detalle de avisos.</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </>
+        )
+      ) : visibleAlerts.length === 0 ? (
         <div className="text-center py-8">
           <CheckCircle size={28} className="mx-auto mb-2 text-emerald-600" />
           <p className="text-gray-500 text-xs">
-            {sevFilter === 'info'
-              ? 'Sin informativos'
-              : `Sin alertas ${filter === 'active' ? 'activas' : ''}`}
+            {sevFilter === 'info' ? 'Sin informativos' : 'Sin alertas'}
           </p>
         </div>
       ) : (
         <>
         {showCountNote && (
           <p className="mb-1.5 text-[10px] text-gray-500">
-            Mostrando {shown.length} de {totalForTab}
+            Mostrando {shownAlerts.length} de {totalForTab}
             {sevFilter === 'todas' && serverTotal == null ? ' (lista filtrada)' : ''}
           </p>
         )}
         <div className="space-y-1 max-h-[500px] overflow-y-auto">
-          {shown.map(a => (
+          {shownAlerts.map(a => (
             <div
               key={a.id}
               className={`text-xs rounded-lg border transition-colors ${
