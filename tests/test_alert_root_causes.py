@@ -207,7 +207,7 @@ def test_inprocess_auto_retry_sets_video_queued_retry(monkeypatch):
     class FakeDB:
         def get_job(self, job_id):
             return {"id": job_id, "status": "failed",
-                    "error_msg": "local_fallback_deferred: render timeout"}
+                    "error_msg": "ScenePlanError: render timeout"}
 
         def increment_retry(self, job_id):
             events.append(("retry", job_id))

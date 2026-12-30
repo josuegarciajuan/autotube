@@ -1412,7 +1412,26 @@ def _auto_retry_if_transient(job_id: int, video_id: int):
     if not job or job.get("status") != "failed":
         return  # not failed or already handled
     
-    error_msg = (job.get("error_msg") or "").lower()
+    raw_error = job.get("error_msg") or ""
+    error_msg = raw_error.lower()
+
+    # ── Diferimiento por capacidad (RAM / otro long-form activo) ──
+    # No es un fallo de ejecución: se re-encola con su propio presupuesto sin
+    # consumir retry_count (si no, #4066/#4072 agotaban MAX_RETRY_ATTEMPTS por
+    # timeouts distribuidos y quedaban muertos).
+    from api.services.capacity_deferral import (
+        defer_job, is_capacity_deferral_error,
+    )
+    if is_capacity_deferral_error(error_msg):
+        if defer_job(db, job_id, video_id, raw_error, phase="local_fallback"):
+            return
+        logger.warning(
+            "Job #%d: diferimientos por capacidad agotados — dejando error terminal. "
+            "Error: %s",
+            job_id, raw_error[:200],
+        )
+        return
+
     TRANSIENT_PATTERNS = [
         "timeout", "memory guard", "broken pipe", "brokenpipe",
         "orphaned: process lost", "memory", "abortado: memoria",
@@ -4044,8 +4063,26 @@ async def start_generation_job_subprocess(
     _lf_limit = settings.effective_max_concurrent_longform_jobs()
     active_count = db.count_running_longform_jobs()
     if active_count > _lf_limit:
+        reason = (
+            f"global concurrency guard: {active_count} active job(s) "
+            f"(limit {_lf_limit})"
+        )
+        from api.services.capacity_deferral import defer_job
+        if defer_job(db, job_id, video_id, reason, phase="concurrency_guard"):
+            logger.info(
+                "Subprocess spawn deferred by concurrency guard (requeued): %s",
+                reason,
+            )
+            await _broadcast_progress(
+                job_id, 0, "queued",
+                f"Generación diferida por capacidad: {active_count}/{_lf_limit} en curso.",
+                "queued", video_id,
+                detail="Se reintentará automáticamente cuando haya hueco",
+            )
+            return None
         logger.warning(
-            "Subprocess spawn blocked: %d active job(s) running (limit %d)",
+            "Subprocess spawn blocked: %d active job(s) running (limit %d) "
+            "— presupuesto de diferimientos agotado",
             active_count, _lf_limit,
         )
         await _broadcast_progress(
@@ -4087,9 +4124,26 @@ async def start_generation_job_subprocess(
         if avail_gb is None:
             avail_gb = 99  # assume OK if we can't check
         if avail_gb < 2.5:
+            reason = (
+                f"ram too low: {active_count} active + {avail_gb:.1f} GB free "
+                f"(need >= 2.5 GB)"
+            )
             logger.warning(
                 "Subprocess spawn deferred: %d active + only %.1f GB free RAM (need ≥ 3 GB)",
                 active_count, avail_gb,
+            )
+            from api.services.capacity_deferral import defer_job
+            if defer_job(db, job_id, video_id, reason, phase="ram_guard"):
+                await _broadcast_progress(
+                    job_id, 0, "queued",
+                    "Generación diferida por RAM insuficiente — se reintentará sola.",
+                    "queued", video_id,
+                    detail=reason,
+                )
+                return None
+            logger.warning(
+                "RAM guard: job #%d — presupuesto de diferimientos agotado; fallo terminal",
+                job_id,
             )
             db.update_job(job_id, status="failed",
                           error_msg=f"RAM too low: {active_count} active + {avail_gb:.1f} GB free")

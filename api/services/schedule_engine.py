@@ -797,6 +797,7 @@ def _sync_running_slots(db):
         "timeout", "memory guard", "broken pipe", "brokenpipe",
         "orphaned: process lost", "memory", "abortado: memoria",
         "ram too low", "ram insuficiente",
+        "local_fallback_deferred", "capacity_deferred",
     ]
 
     for s in running_slots:

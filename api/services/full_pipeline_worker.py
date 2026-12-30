@@ -948,6 +948,23 @@ def _maybe_requeue_transient(db, job_id: int, video_id: int,
         if not any(p in low for p in _TRANSIENT_ERROR_PATTERNS):
             return False
 
+        # ── Diferimiento por capacidad (otro long-form activo / RAM) ──
+        # No es un fallo de ejecución: se re-encola con presupuesto propio sin
+        # consumir retry_count. El queue consumer aplica el backoff (tick) y los
+        # gates reales (concurrencia + RAM) antes de relanzar el worker. Así
+        # #4066/#4072 no agotan reintentos por `local_fallback_deferred`.
+        from api.services.capacity_deferral import (
+            defer_job, is_capacity_deferral_error,
+        )
+        if is_capacity_deferral_error(low):
+            if defer_job(db, job_id, video_id, reason, phase="local_fallback"):
+                return True
+            logger.warning(
+                "Job #%d: diferimientos por capacidad agotados — no se reencola. "
+                "Error: %s", job_id, reason[:200],
+            )
+            return False
+
         from config.settings import MAX_RETRY_ATTEMPTS
         max_retries = max(1, int(MAX_RETRY_ATTEMPTS))
         retries = db.increment_retry(job_id)
