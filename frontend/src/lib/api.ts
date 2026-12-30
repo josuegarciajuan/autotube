@@ -170,6 +170,46 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json();
 }
 
+export interface AlertGroupItem {
+  id: number
+  alert_type: string
+  severity: string
+  title: string
+  message: string
+  created_at: string
+  entity_type: string | null
+  entity_id: number | null
+  channel_id: number | null
+  acknowledged: boolean
+  resolved: boolean
+  entity_title: string | null
+  entity_slug: string | null
+}
+
+export interface AlertGroup {
+  key: string
+  label: string
+  category: string
+  severity: string
+  count: number
+  entity_count: number
+  first_at: string
+  latest_at: string
+  alert_types: string[]
+  message: string
+  items: AlertGroupItem[]
+}
+
+export interface AlertGroupsResponse {
+  groups: AlertGroup[]
+  total_groups: number
+  problem_groups: number
+  critical_groups: number
+  warning_groups: number
+  info_groups: number
+  total_alerts: number
+}
+
 export const api = {
   // Pacing (strike mode profile)
   getPacingProfile: () => request<any>(`/pacing/profile`),
@@ -645,6 +685,14 @@ export const api = {
     if (limit) params.set('limit', String(limit))
     const qs = params.toString()
     return request<{alerts: any[]; total?: number}>(`/monitor/alerts${qs ? `?${qs}` : ''}`)
+  },
+  getMonitorAlertGroups: (status?: string, severity?: string, channelId?: number) => {
+    const params = new URLSearchParams()
+    if (status) params.set('status', status)
+    if (severity) params.set('severity', severity)
+    if (channelId) params.set('channel_id', String(channelId))
+    const qs = params.toString()
+    return request<AlertGroupsResponse>(`/monitor/alert-groups${qs ? `?${qs}` : ''}`)
   },
   // Avisos de estado de las mejoras del plan (F9). Plano informativo.
   getImprovements: () => request<{ok: boolean; items: any[]; updated_at?: string}>('/monitor/improvements'),
